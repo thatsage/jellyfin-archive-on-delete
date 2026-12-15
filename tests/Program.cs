@@ -3264,6 +3264,38 @@ Test("S29 v1.0.9: bulk fully-tombstoned container - entry removed entry-only, co
     Check("S29 tombstones intact", EntryState(env.Reg, e1.Path) == "deleted" && EntryState(env.Reg, e2.Path) == "deleted");
 });
 
+Test("S30 v1.0.9: bulk equivalent of S27 - a gone child does not veto purging; stub+gone container removed entry-only via bulk", () =>
+{
+    var data = Path.Combine(tmpRoot, "s30-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E2"; e2.ParentId = season.Id;
+    e2.Path = BigFile(Path.Combine(showDir, "S01E02.mkv"), 400000);
+    var children = new List<BaseItem> { e1, e2 };
+    var deletes = new List<BaseItem>(); var delOpts = new List<DeleteOptions>();
+    var env = MakeEnv(item: season, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season.Id ? (object)season : children.FirstOrDefault(c => c.Id == g)) : null;
+        if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); delOpts.Add((DeleteOptions)a[1]); return null; }
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    var (ok1, _) = env.Svc.StubItemCoreForUser(e1, env.User.Id.ToString());
+    var (ok2, _) = env.Svc.StubItemCoreForUser(e2, env.User.Id.ToString());
+    var (ok3, _) = env.Svc.PurgeItemForUser(e2.Id.ToString(), env.User.Id.ToString()); // e2 -> tombstoned, file gone
+    Check("S30 setup: e1 vouched stub, e2 tombstoned/file-gone", ok1 && ok2 && ok3 && StubFormat.Inspect(e1.Path).IsConfirmedStub && !File.Exists(e2.Path) && EntryState(env.Reg, e2.Path) == "deleted");
+    var http = MakeHttpContext(env.Svc, "/Items/", "DELETE", season.Id.ToString(), userId: env.User.Id);
+    var r = RunFilterDelete(env.Svc, http, "DELETE");
+    Check("S30 bulk: remaining stub purged, container entry removed entry-only, no native",
+        r.Status == 204 && !r.NextCalled && deletes.Count == 1 && deletes[0].Id == season.Id && !delOpts[0].DeleteFileLocation
+        && !File.Exists(e1.Path) && EntryState(env.Reg, e1.Path) == "deleted",
+        "st=" + r.Status + " next=" + r.NextCalled + " del=" + deletes.Count);
+});
+
 Test("S2 exclusions always win: same id in allow+exclude lists, and excluded library nested inside a covered root", () =>
 {
     var dataA = Path.Combine(tmpRoot, "s2a-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(dataA);

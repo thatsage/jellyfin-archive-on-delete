@@ -2592,7 +2592,6 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
         // pre-request state; the single-class-per-file plan makes the guarantee structural).
         var plan = ClassifyContainerChildren(children, user);
         var nRegular = plan.Count(x => x.Class == ClsArchive);
-        var nArchived = plan.Count(x => x.Class == ClsArchived);
         var nKeep = plan.Count(x => x.Class == ClsKeep);
         // Purge-only mode is POSITIVELY established only when EVERY
         // child is an affirmatively vouched stub (a same-file dedupe skip included) or a
@@ -2600,7 +2599,7 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
         // NEUTRAL, it must not veto purging the remaining verified stubs). Any
         // protected, skipped, failed or unvouched child makes the selection mixed: the
         // regular videos archive and the stubs are PRESERVED.
-        var purgeMode = allowPurge && nArchived > 0 && plan.All(x => x.Class == ClsArchived || x.Class == ClsDup || x.Class == ClsGone);
+        var purgeMode = allowPurge && AllChildrenPurgeEligible(plan);
 
         // One provider-lookup cache for the whole batch: the children of a season/series
         // share the same Radarr/Sonarr listings - re-scanning them per child is the single
@@ -2640,6 +2639,14 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
             container.Name, archived, already, purged, skipped.Count, failed.Count, pending.Count);
         return (archived, already, purged, skipped, failed, pending);
     }
+
+    /// <summary>Shared purge-eligibility predicate: at least one vouched stub AND every
+    /// child is a vouched stub, a same-file dedupe skip, or a confirmed ClsGone residue
+    /// (neutral - tombstoned, nothing on disk). Used by ArchiveContainer's purge mode AND
+    /// ContainerAllArchived so the two decisions can never diverge.</summary>
+    private static bool AllChildrenPurgeEligible(List<(BaseItem Child, string Label, int Class, string Reason)> plan)
+        => plan.Any(x => x.Class == ClsArchived)
+           && plan.All(x => x.Class == ClsArchived || x.Class == ClsDup || x.Class == ClsGone);
 
     private IReadOnlyList<BaseItem> ContainerChildren(BaseItem container)
     {
@@ -2827,8 +2834,7 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
         try { children = ContainerChildren(container); }
         catch { return false; }
         var plan = ClassifyContainerChildren(children, user);
-        return plan.Any(x => x.Class == ClsArchived)
-            && plan.All(x => x.Class == ClsArchived || x.Class == ClsDup);
+        return AllChildrenPurgeEligible(plan);
     }
     // ---------- per-batch provider lookup caches (delete-path performance) ----------
     // A season/bulk delete re-resolves the SAME Radarr/Sonarr listings for every child:
