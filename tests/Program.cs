@@ -2994,7 +2994,7 @@ Test("S18 v1.0.9: nested container media enumerated recursively - real nested vi
         StubFormat.Inspect(nestedReal.Path).IsConfirmedStub && StubFormat.Inspect(nestedStub.Path).IsConfirmedStub);
 });
 
-Test("S21 v1.0.9: HasRestoredDescendant - false when all descendant files absent, true when one reappeared (fail-closed probe)", () =>
+Test("S21 v1.0.9: restored-descendant guard - unit level (probe-based) and through the real container-delete filter", () =>
 {
     var data = Path.Combine(tmpRoot, "s21-" + Guid.NewGuid().ToString("N"));
     var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
@@ -3004,20 +3004,103 @@ Test("S21 v1.0.9: HasRestoredDescendant - false when all descendant files absent
     var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E2"; e2.ParentId = season.Id;
     e2.Path = BigFile(Path.Combine(showDir, "S01E02.mkv"), 400000);
     var children = new List<BaseItem> { e1, e2 };
+    bool guardPhase = false; // only the filter's second delete may inject the race
+    var deletes = new List<BaseItem>();
     var env = MakeEnv(item: season, data: data, libOverride: (m, a) =>
     {
-        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemList")
+        {
+            // RACE injection: during the second delete's GUARD enumeration both stubs are
+            // already purged (files absent) - E1's media reappears at that exact moment.
+            if (guardPhase && !File.Exists(e1.Path) && !File.Exists(e2.Path)) BigFile(e1.Path, 400000);
+            return children;
+        }
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season.Id ? (object)season : children.FirstOrDefault(c => c.Id == g)) : null;
+        if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); return null; }
         if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
         { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
         return null;
     });
-    File.Delete(e1.Path); File.Delete(e2.Path); // purged state
-    Check("S21 all absent -> false (safe to remove entries)", !env.Svc.HasRestoredDescendant(season));
-    BigFile(e2.Path, 400000); // one descendant's media reappeared
-    Check("S21 one reappeared -> true (entries must be kept)", env.Svc.HasRestoredDescendant(season));
-    File.Delete(e2.Path);
-    Check("S21 absent again -> false", !env.Svc.HasRestoredDescendant(season));
+    // unit level: probe-based (only CONFIRMED absence counts; uncertain fails closed via the seam)
+    File.Delete(e1.Path); File.Delete(e2.Path);
+    Check("S21 unit: all confirmed-absent -> false", !env.Svc.HasRestoredDescendant(season));
+    BigFile(e2.Path, 400000);
+    Check("S21 unit: one present -> true", env.Svc.HasRestoredDescendant(season));
+    var prevSeam = ArchiveFileProbe.TestSeam;
+    ArchiveFileProbe.TestSeam = p => p == e1.Path ? ArchiveFileState.Uncertain : ArchiveFileState.VerifiedMissing;
+    Check("S21 unit: uncertain storage fails closed -> true", env.Svc.HasRestoredDescendant(season));
+    ArchiveFileProbe.TestSeam = prevSeam;
+    File.Delete(e1.Path); File.Delete(e2.Path);
+    Check("S21 unit: absent again -> false", !env.Svc.HasRestoredDescendant(season));
+    // filter level: restore the media, first delete archives both, second delete must KEEP the container entry
+    BigFile(e1.Path, 400000); BigFile(e2.Path, 400000);
+    var h1 = MakeHttpContext(env.Svc, "/Items/" + season.Id, "DELETE", userId: env.User.Id);
+    var r1 = RunFilterDelete(env.Svc, h1, "DELETE");
+    Check("S21 filter: first delete archived both episodes", r1.Status == 204 && StubFormat.Inspect(e1.Path).IsConfirmedStub && StubFormat.Inspect(e2.Path).IsConfirmedStub && deletes.Count == 0, "st=" + r1.Status);
+    guardPhase = true;
+    var h2 = MakeHttpContext(env.Svc, "/Items/" + season.Id, "DELETE", userId: env.User.Id);
+    var r2 = RunFilterDelete(env.Svc, h2, "DELETE");
+    Check("S21 filter: reappeared descendant -> 409, entries kept, no DeleteItem", r2.Status == 409 && !r2.NextCalled && deletes.Count == 0, "st=" + r2.Status + " next=" + r2.NextCalled + " del=" + deletes.Count);
+    Check("S21 filter: reappeared media untouched, tombstones kept", File.Exists(e1.Path) && new FileInfo(e1.Path).Length == 400000 && EntryState(env.Reg, e1.Path) == "deleted" && EntryState(env.Reg, e2.Path) == "deleted");
+});
+
+Test("S25 v1.0.9: bulk fully-purged container - container entry removed entry-only (reuses the single-item clean-branch logic)", () =>
+{
+    var data = Path.Combine(tmpRoot, "s25-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E2"; e2.ParentId = season.Id;
+    e2.Path = BigFile(Path.Combine(showDir, "S01E02.mkv"), 400000);
+    var children = new List<BaseItem> { e1, e2 };
+    var deletes = new List<BaseItem>(); var delOpts = new List<DeleteOptions>();
+    var env = MakeEnv(item: season, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season.Id ? (object)season : children.FirstOrDefault(c => c.Id == g)) : null;
+        if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); delOpts.Add((DeleteOptions)a[1]); return null; }
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    var h1 = MakeHttpContext(env.Svc, "/Items/" + season.Id, "DELETE", userId: env.User.Id);
+    var r1 = RunFilterDelete(env.Svc, h1, "DELETE");
+    Check("S25 first delete archived both (container kept)", r1.Status == 204 && StubFormat.Inspect(e1.Path).IsConfirmedStub && StubFormat.Inspect(e2.Path).IsConfirmedStub && deletes.Count == 0, "st=" + r1.Status);
+    var h2 = MakeHttpContext(env.Svc, "/Items/", "DELETE", season.Id.ToString(), userId: env.User.Id);
+    var r2 = RunFilterDelete(env.Svc, h2, "DELETE");
+    Check("S25 bulk: purged + container entry removed entry-only, no native", r2.Status == 204 && !r2.NextCalled && deletes.Count == 1 && deletes[0].Id == season.Id && !delOpts[0].DeleteFileLocation, "st=" + r2.Status + " next=" + r2.NextCalled + " del=" + deletes.Count);
+    Check("S25 stubs purged + tombstoned", !File.Exists(e1.Path) && !File.Exists(e2.Path) && EntryState(env.Reg, e1.Path) == "deleted" && EntryState(env.Reg, e2.Path) == "deleted");
+});
+
+Test("S26 v1.0.9: bulk all-archived selection - every purged item's entry removed entry-only", () =>
+{
+    var data = Path.Combine(tmpRoot, "s26-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
+    var p1 = BigFile(Path.Combine(data, "M1.mkv"), 400000);
+    var p2 = BigFile(Path.Combine(data, "M2.mkv"), 400000);
+    var m1 = MovieFile(p1, "M1"); var m2 = MovieFile(p2, "M2");
+    var deletes = new List<BaseItem>(); var delOpts = new List<DeleteOptions>();
+    var lib = new Dictionary<Guid, BaseItem> { [m1.Id] = m1, [m2.Id] = m2 };
+    var env = MakeEnv(item: m1, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return new List<BaseItem> { m1, m2 };
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g && lib.TryGetValue(g, out var it) ? it : null;
+        if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); delOpts.Add((DeleteOptions)a[1]); return null; }
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    var h1 = MakeHttpContext(env.Svc, "/Items/", "DELETE", m1.Id + "," + m2.Id, userId: env.User.Id);
+    var r1 = RunFilterDelete(env.Svc, h1, "DELETE");
+    Check("S26 first bulk archived both", r1.Status == 204 && StubFormat.Inspect(p1).IsConfirmedStub && StubFormat.Inspect(p2).IsConfirmedStub && deletes.Count == 0, "st=" + r1.Status);
+    var h2 = MakeHttpContext(env.Svc, "/Items/", "DELETE", m1.Id + "," + m2.Id, userId: env.User.Id);
+    var r2 = RunFilterDelete(env.Svc, h2, "DELETE");
+    Check("S26 second bulk: purged + BOTH entries removed entry-only, no native",
+        r2.Status == 204 && !r2.NextCalled && deletes.Count == 2
+        && deletes.Select(x => x.Id).ToHashSet().SetEquals(new[] { m1.Id, m2.Id })
+        && delOpts.All(o => !o.DeleteFileLocation),
+        "st=" + r2.Status + " next=" + r2.NextCalled + " del=" + deletes.Count);
+    Check("S26 files gone + tombstoned", !File.Exists(p1) && !File.Exists(p2) && EntryState(env.Reg, p1) == "deleted" && EntryState(env.Reg, p2) == "deleted");
 });
 
 Test("S22 v1.0.9: bulk tombstoned retry - leftover entry removed entry-only, never native, honest 204", () =>

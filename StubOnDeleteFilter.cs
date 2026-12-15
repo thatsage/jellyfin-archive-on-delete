@@ -449,7 +449,7 @@ public class StubOnDeleteFilter : IAsyncActionFilter
         }
         var purgeSelection = archivedSel > 0 && regular == 0 && blocked == 0;
         // phase 2: act on the decided mode
-        int archived = 0, already = 0, purged = 0, failed = 0, pending = 0, entriesRemoved = 0;
+        int archived = 0, already = 0, purged = 0, failed = 0, pending = 0, entriesRemoved = 0, containersRemoved = 0;
         var report = new List<string>();
         var notes = new List<string>(); // archived-but-persistence-pending: honest, never "kept"
         var seenPaths = new HashSet<string>(StringComparer.Ordinal);
@@ -487,7 +487,14 @@ public class StubOnDeleteFilter : IAsyncActionFilter
                     try
                     {
                         var (ok, msg) = svc.PurgeItemForUser(v.ItemId, CurrentUserId(http));
-                        if (ok) purged++;
+                        if (ok)
+                        {
+                            purged++;
+                            // Same entry-only removal as the single-item purge path: the
+                            // tombstone stays for re-request, the entry goes with it.
+                            if (!svc.RemoveEntryOnly(v.Item))
+                                report.Add(name + ": purged (tombstoned, re-requestable) but library entry kept - retry the delete to finish");
+                        }
                         else { failed++; report.Add(name + ": " + msg); }
                     }
                     catch (Exception ex) { failed++; report.Add(name + ": " + ex.Message); }
@@ -498,6 +505,15 @@ public class StubOnDeleteFilter : IAsyncActionFilter
                     foreach (var line in sk) report.Add(name + " > " + line);
                     foreach (var line in fl) report.Add(name + " > " + line);
                     foreach (var line in pp) notes.Add(name + " > " + line);
+                    // Fully purged container (same clean rule as the single-item path):
+                    // remove its entry entry-only - reuse the existing logic, no new mechanism.
+                    if (purgeSelection && sk.Count == 0 && fl.Count == 0 && pp.Count == 0)
+                    {
+                        if (svc.HasRestoredDescendant(v.Item))
+                            report.Add(name + ": media reappeared under the container - entry kept (delete again to re-archive)");
+                        else if (svc.RemoveEntryOnly(v.Item)) containersRemoved++;
+                        else report.Add(name + ": purged but container entry kept - retry the delete to finish");
+                    }
                     break;
                 case VerdictKind.EntryRemove:
                     // Tombstoned retry in a bulk selection: remove the leftover entry
@@ -517,11 +533,12 @@ public class StubOnDeleteFilter : IAsyncActionFilter
         var mode = purgeSelection ? "all-archived: purge" : (archivedSel > 0 ? "mixed: keep stubs" : "regular: archive");
         log.LogInformation("Archive on Delete: bulk batch ({Mode}) - archived {A}, already {Al}, purged {Pu}, failed {F}, pending {P}, report {R} line(s)",
             mode, archived, already, purged, failed, pending, report.Count);
-        var clean = archived + already + purged + entriesRemoved > 0 && report.Count == 0 && notes.Count == 0;
+        var clean = archived + already + purged + entriesRemoved + containersRemoved > 0 && report.Count == 0 && notes.Count == 0;
         var summary = "Archive on Delete bulk: archived " + archived +
             (already > 0 ? ", already archived and kept " + already : "") +
             (purged > 0 ? ", purged " + purged + " verified archive(s) - stub removed, tombstoned and re-requestable" : "") +
             (entriesRemoved > 0 ? ", removed " + entriesRemoved + " leftover entr" + (entriesRemoved == 1 ? "y" : "ies") + " of tombstoned item(s)" : "") +
+            (containersRemoved > 0 ? ", removed " + containersRemoved + " fully purged container entr" + (containersRemoved == 1 ? "y" : "ies") : "") +
             (pending > 0 ? " (" + pending + " file(s) replaced but registry persistence pending recovery)" : "") +
             ", kept/failed " + report.Count + ". Real media was never permanently deleted through this request; " +
             "library entries and watch history are preserved." +

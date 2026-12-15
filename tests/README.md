@@ -24,7 +24,7 @@ dotnet run --project tests -v q -p:JfDir="<Jellyfin server dir>"   # server asse
 Expected output ends with:
 
 ```
-=== 836 passed, 0 failed ===    (839 on Linux - platform checks exercise the real host filesystem)
+=== 912 passed, 0 failed ===    (Linux differs slightly - platform checks exercise the real host filesystem)
 ```
 
 Exit code is 0 only when everything passes (usable in CI — `.github/workflows/ci.yml`
@@ -33,7 +33,7 @@ runs this on ubuntu-latest and windows-latest).
 ## What is covered
 
 - **Delete-to-stub lifecycle:** stub creation under the path lock, op-id revalidation,
-  second-delete purge + persisted tombstones, journal commit/quarantine, crash
+  second-delete purge + entry-only removal + persisted tombstones (incl. tombstoned retries and bulk), journal commit/quarantine, crash
   reconciliation (recovered stubs, missing ≠ restored, foreign temp files preserved).
 - **Authorization & scope:** admin vs non-admin delete semantics, tri-state auth probes,
   library-scope resolution (id + physical roots, case-aware boundaries), fail-closed

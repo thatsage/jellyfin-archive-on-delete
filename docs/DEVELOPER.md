@@ -11,7 +11,7 @@ overrides the SDK; `-p:JfDir="<server dir>"` compiles against a specific server'
 
 ## Tests
 
-`tests/` is a synthetic regression harness (836 checks on Windows, 839 on Linux): faked
+`tests/` is a synthetic regression harness (912 checks on Windows; Linux differs slightly - platform checks exercise the real host filesystem): faked
 Jellyfin interfaces + disposable temp files, no server needed. CI runs it on
 ubuntu-latest and windows-latest on every push.
 
@@ -43,7 +43,18 @@ the caller's existing native delete permission.
   size alone; the magic prefix must not change.
 - **Fail-closed probe:** only a confirmed absence (FileNotFound) authorizes a
   native delete; DirectoryNotFound, permission errors, offline volumes and probe
-  failures read "uncertain" and refuse.
+  failures read "uncertain" and refuse. The same probe guards entry removal
+  (uncertain storage keeps the entry).
+- **Two-delete lifecycle:** first delete archives; the second delete purges
+  verified stubs and removes the library entry entry-only
+  (`DeleteItem(item, DeleteFileLocation=false)` - verified that Jellyfin then
+  cascades descendant entry removal with per-child events and internal-metadata
+  cleanup while skipping ALL media-file deletion). Tombstoned/missing-file
+  retries (single and bulk) remove the leftover entry entry-only - never a
+  native fall-through. Entry-removal failures are reported honestly (entry
+  kept, retryable). Media that reappeared under a container keeps its entries
+  (guard, fail closed). Purged directories are intentionally retained - no
+  directory cleanup of any kind.
 - **Indicators:** ` [Archived]` suffix, `Archived` tag and a fixed description notice —
   applied idempotently, re-applied after refreshes, removed on verified restore
   (only a plugin-added tag goes; user tags/description untouched). The notice
@@ -71,7 +82,7 @@ the caller's existing native delete permission.
 2. Finish the wizard, install the plugin (catalog, or drop dll + meta.json into
    `/srv/jellyfin/config/plugins/ArchiveOnDelete/`) and restart.
 3. Add a library on `/data/media`, delete a movie → stub + `registry.json`; delete again →
-   purge. Replace the container (same volumes) → library, history, stubs intact.
+   purge + entry removal (tombstone kept, re-requestable). Replace the container (same volumes) → library, history, stubs intact.
 
 Gotchas: the container user must write `/config` and the media mount; give Jellyfin and the
 providers the same media path for the same host folder; never delete the config

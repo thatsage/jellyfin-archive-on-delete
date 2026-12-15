@@ -2668,7 +2668,13 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
         try
         {
             foreach (var child in ContainerChildren(container))
-                if (child != null && !string.IsNullOrEmpty(child.Path) && File.Exists(child.Path)) return true;
+            {
+                if (child == null || string.IsNullOrEmpty(child.Path)) continue; // record-only child
+                var fs = ArchiveFileProbe.Probe(child.Path);
+                // Only a CONFIRMED absence means "no media here"; uncertain storage fails
+                // closed (treated as restored) - File.Exists==false is not proof.
+                if (fs != ArchiveFileState.VerifiedMissing) return true;
+            }
             return false;
         }
         catch (Exception ex)
@@ -2693,10 +2699,16 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
         if (item == null) return false;
         try
         {
-            if (!string.IsNullOrEmpty(item.Path) && File.Exists(item.Path))
+            if (!string.IsNullOrEmpty(item.Path))
             {
-                _log.LogInformation("Archive on Delete: '{Name}' has a file at its path again - library entry kept", item.Name);
-                return false;
+                var fs = ArchiveFileProbe.Probe(item.Path);
+                // Only a CONFIRMED absence allows entry removal; uncertain storage fails
+                // closed (entry kept) - File.Exists==false is not proof.
+                if (fs != ArchiveFileState.VerifiedMissing)
+                {
+                    _log.LogInformation("Archive on Delete: '{Name}' has media (or uncertain storage) at its path - library entry kept", item.Name);
+                    return false;
+                }
             }
             _library.DeleteItem(item, EntryOnlyDelete);
             return true;

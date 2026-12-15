@@ -9,7 +9,8 @@
 
 Delete a title and Archive on Delete replaces its media file with a tiny (~3 kB)
 stub — the library item, metadata and watch history stay. Delete it again to
-remove the archived placeholder for good. Press Play on an archived title to
+remove the archived placeholder and its library entry for good (the path-level
+tombstone stays, so the title remains re-requestable). Press Play on an archived title to
 request it back through Radarr, Sonarr or Seerr. Movies, TV shows, anime, whole
 seasons and entire series are supported, and no modified clients are needed:
 every standard Jellyfin app works as-is.
@@ -37,11 +38,14 @@ package installs), then restart Jellyfin.
 | Action | Result |
 | --- | --- |
 | Delete a title | File becomes a ~3 kB stub; space freed, item and history stay |
-| Delete an archived title again | Stub purged after verification (real media is never purged by accident); item and history stay, marked for re-request |
-| Delete a season or series | Batch: every eligible episode archived (or purged when already archived); container and episode histories stay |
+| Delete an archived title again | Stub purged after verification and the library entry removed (tombstone kept - still re-requestable); real media is never purged by accident |
+| Delete a season or series | Batch: every eligible episode archived; a fully archived container purges its stubs and has its entry removed on the second delete (histories/tombstones stay). Mixed selections keep everything |
 | Bulk / multi-select delete | Same per-file rules and batch behaviour |
 | Delete inside an excluded library | Normal Jellyfin delete |
 | Delete on storage the server cannot reach | Refused, never executed |
+
+Purged directories are intentionally retained: the plugin never removes directories or unrelated
+files, and empty or leftover directories never re-appear in the library after normal scans.
 
 Archived titles keep their metadata and watch history. The item page shows a fixed notice above the original description, an `Archived` tag, a ` [Archived]` title suffix, and an optional poster badge; indicators are re-applied after refreshes and removed on verified restore. Changes use Jellyfin's native library notifications (no rescan, no client changes).
 
@@ -77,7 +81,7 @@ The dashboard also lists archived/deleted titles with **Unarchive**, **Purge** a
 
 ## Development
 
-Build, server API and regression harness (902 checks on Windows and Linux, CI on every push): [docs/DEVELOPER.md](docs/DEVELOPER.md).
+Build, server API and regression harness (912 checks on Windows and Linux, CI on every push): [docs/DEVELOPER.md](docs/DEVELOPER.md).
 
 ## Licensing
 
@@ -88,4 +92,4 @@ Release zips include both license texts.
 
 ## AI-assisted development
 
-Built with AI assistance under human direction (code/tests/docs AI-drafted; maintainer reviews and approves). Each release is gated by the 902-check CI suite; artifacts are checksummed.
+Built with AI assistance under human direction (code/tests/docs AI-drafted; maintainer reviews and approves). Each release is gated by the 912-check CI suite; artifacts are checksummed.
