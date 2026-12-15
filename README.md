@@ -3,17 +3,17 @@
 [![Release](https://img.shields.io/github/v/release/thatsage/jellyfin-archive-on-delete?label=release)](https://github.com/thatsage/jellyfin-archive-on-delete/releases/latest)
 [![CI](https://github.com/thatsage/jellyfin-archive-on-delete/actions/workflows/ci.yml/badge.svg)](https://github.com/thatsage/jellyfin-archive-on-delete/actions/workflows/ci.yml)
 [![License: MIT (source)](https://img.shields.io/badge/license-MIT-blue)](LICENSE) [![Binaries: GPL-3.0](https://img.shields.io/badge/binaries-GPL--3.0-blue)](licenses/GPL-3.0.txt)
-[![Jellyfin 12.4+ / 13](https://img.shields.io/badge/Jellyfin-12.4%2B%20%C2%B7%20tested%20on%2013-success)](#compatibility)
+[![Jellyfin 12.4+ / 13](https://img.shields.io/badge/Jellyfin-12.4%2B%20%C2%B7%20tested%20on%2013-success)](#compatibility-and-limits)
 
 **Free up disk space without losing your Jellyfin collection.**
 
 Delete a title and Archive on Delete replaces its media file with a tiny (~3 kB)
 stub — the library item, metadata and watch history stay. Delete it again to
-remove the archived placeholder and its library entry for good (the path-level
-tombstone stays, so the title remains re-requestable). Press Play on an archived title to
-request it back through Radarr, Sonarr or Seerr. Movies, TV shows, anime, whole
-seasons and entire series are supported, and no modified clients are needed:
-every standard Jellyfin app works as-is.
+remove the archived placeholder and its library entry for good; a small deletion
+record remains, so the title can still be re-requested. Press Play on an archived
+title to request it back through Radarr, Sonarr or Seerr. Movies, TV shows, anime,
+whole seasons and entire series are supported; no modified clients are needed —
+standard Jellyfin apps work as-is.
 
 ![Library grid: archived titles carry a centered ARCHIVED badge on a darkened poster](docs/images/library-grid.png)
 
@@ -28,23 +28,27 @@ every standard Jellyfin app works as-is.
 Install **Archive on Delete** from the catalog and restart Jellyfin.
 
 **Manual:** download the zip from the [latest release](https://github.com/thatsage/jellyfin-archive-on-delete/releases/latest)
-and extract `Jellyfin.Plugin.ArchiveOnDelete.dll` and `meta.json` into
-`<data dir>/plugins/ArchiveOnDelete/` (`C:\ProgramData\Jellyfin\Server\plugins`
-on Windows, `/config/plugins` in Docker, `/var/lib/jellyfin/plugins` on Linux
-package installs), then restart Jellyfin.
+and extract `Jellyfin.Plugin.ArchiveOnDelete.dll` and `meta.json` into a folder of
+your choice under `<data dir>/plugins/` — e.g. `ArchiveOnDelete` —
+(`C:\ProgramData\Jellyfin\Server\plugins` on Windows, `/config/plugins` in Docker,
+`/var/lib/jellyfin/plugins` on Linux package installs), then restart Jellyfin. On
+Windows the plugin folder must stay writable by the service account: if the server
+fails to start with an `UnauthorizedAccessException` on `meta.json`, grant modify
+access to `NT AUTHORITY\NETWORK SERVICE` on that folder (the catalog installer
+handles this for you).
 
 ## What deleting does
 
 | Action | Result |
 | --- | --- |
 | Delete a title | File becomes a ~3 kB stub; space freed, item and history stay |
-| Delete an archived title again | Stub purged after verification and the library entry removed (tombstone kept - still re-requestable); real media is never purged by accident |
-| Delete a season or series | Batch: every eligible episode archived; a fully archived container purges its stubs and has its entry removed on the second delete (histories/tombstones stay). Mixed selections keep everything |
+| Delete an archived title again | The archived stub is removed after verification and the library entry is deleted (a deletion record remains — still re-requestable); real media is never removed by accident |
+| Delete a season or series | Batch: every eligible episode is archived; a fully archived season/series has its stubs removed and its entry deleted on the second delete (histories and deletion records stay). Mixed selections keep everything |
 | Bulk / multi-select delete | Same per-file rules and batch behaviour |
 | Delete inside an excluded library | Normal Jellyfin delete |
 | Delete on storage the server cannot reach | Refused, never executed |
 
-Purged directories are intentionally retained: the plugin does not remove directories or unrelated
+Cleared directories are intentionally retained: the plugin does not remove directories or unrelated
 files. In testing, empty or leftover directories were not re-indexed by normal library scans.
 
 Archived titles keep their metadata and watch history. The item page shows a fixed notice above the original description, an `Archived` tag, a ` [Archived]` title suffix, and an optional poster badge; indicators are re-applied after refreshes and removed on verified restore. Changes use Jellyfin's native library notifications (no rescan, no client changes).
@@ -54,7 +58,7 @@ Archived titles keep their metadata and watch history. The item page shows a fix
 ## Restoring
 
 - **Play to request:** a configured provider re-acquires the title (Radarr movies, Sonarr TV/anime; Seerr optional fallback). No provider configured = Play does nothing.
-- **Safe by default:** provider match is re-verified live; unknown/ambiguous matches fail closed. Repeat plays don't double-request.
+- **Conservative by default:** the provider match is re-verified live; unknown or ambiguous matches are refused rather than guessed. Repeated plays do not create duplicate requests.
 - Playback stays unavailable until the real file is back.
 
 ## Configuration
@@ -76,12 +80,12 @@ The dashboard also lists archived/deleted titles with **Unarchive**, **Purge** a
 ## Compatibility and limits
 
 - **Jellyfin 12.4+** (.NET 10). Tested on 12.4 and 13; CI runs on Windows and Linux.
-- **Standalone:** no integration required unless configured. Provider-path identity checks fail closed (all sides must see the same library paths).
+- **Standalone:** no integration required unless configured. Provider-path identity checks refuse ambiguous matches (all sides must see the same library paths).
 - **Limits:** a delayed delete retry can look like a second delete (delete once, wait for the response); archived titles are unplayable until restored.
 
 ## Development
 
-Build, server API and regression harness (943 checks on Windows and Linux, CI on every push): [docs/DEVELOPER.md](docs/DEVELOPER.md).
+Build, server API and regression harness (including CI coverage): [docs/DEVELOPER.md](docs/DEVELOPER.md).
 
 ## Licensing
 
@@ -92,4 +96,4 @@ Release zips include both license texts.
 
 ## AI-assisted development
 
-Built with AI assistance under human direction (code/tests/docs AI-drafted; maintainer reviews and approves). Each release is gated by the 943-check CI suite; artifacts are checksummed.
+Built with AI assistance under human direction (code/tests/docs AI-drafted; maintainer reviews and approves). Each release is gated by the CI regression suite; artifacts are checksummed.

@@ -4,8 +4,8 @@ Synthetic, dependency-free regression tests for the plugin: every Jellyfin servi
 a fake (`DispatchProxy` interfaces / `BaseItem` subclasses), every HTTP context is a
 synthetic `DefaultHttpContext`, and every file lives in a disposable temp directory.
 **Nothing here touches a real Jellyfin server, a real library, or production media** —
-passing these checks is regression coverage, NOT a live integration test (the main
-README's "Linux / Docker" section lists what remains unverified).
+passing these checks is regression coverage, NOT a live integration test (the
+"Not covered" section below lists what remains unverified).
 
 ## Requirements
 

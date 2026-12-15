@@ -5,15 +5,16 @@ Build, test, API and implementation notes. User-facing docs: [README](../README.
 ## Build
 
 `./build.ps1` — needs only the .NET 10 SDK; compiles against the official Jellyfin 12.4 NuGet
-packages by default. `JF_PLUGINS` copies the built dll into a plugins folder; `DOTNET` overrides the SDK; `-Package` builds `dist\ArchiveOnDelete_<version>.zip` (dll + meta.json + MIT LICENSE + licenses/GPL-3.0.txt)
-overrides the SDK; `-p:JfDir="<server dir>"` compiles against a specific server's assemblies
-(e.g. a Jellyfin 13 install). Restart Jellyfin after installing.
+packages by default. `DOTNET` overrides the SDK executable; `JF_PLUGINS` copies the built dll into
+a plugins folder; `-Package` builds `dist\ArchiveOnDelete_<version>.zip` (dll + meta.json + MIT
+LICENSE + licenses/GPL-3.0.txt); `-p:JfDir="<server dir>"` compiles against a specific server's
+assemblies (e.g. a Jellyfin 13 install). Restart Jellyfin after installing.
 
 ## Tests
 
-`tests/` is a synthetic regression harness (943 checks on Windows; Linux differs slightly - platform checks exercise the real host filesystem): faked
-Jellyfin interfaces + disposable temp files, no server needed. CI runs it on
-ubuntu-latest and windows-latest on every push.
+`tests/` is a synthetic regression harness: faked Jellyfin interfaces + disposable temp files,
+no server needed (expected output and platform differences: [tests/README.md](../tests/README.md)).
+CI runs it on ubuntu-latest and windows-latest for pushes to `main` and pull requests.
 
 ```
 dotnet run --project tests -v q                                # official 12.4 packages

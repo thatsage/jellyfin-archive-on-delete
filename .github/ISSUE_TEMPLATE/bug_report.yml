@@ -1,0 +1,36 @@
+name: Bug report
+description: Report a problem with Archive on Delete
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for filing a bug. For security issues, use private vulnerability reporting
+        instead (see SECURITY.md) — not a public issue.
+  - type: input
+    id: versions
+    attributes:
+      label: Jellyfin + plugin version
+      placeholder: "Jellyfin 13.0.0, Archive on Delete 1.1.0"
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you did (delete / archive / restore / purge / play), what you expected, and what actually happened.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log lines
+      description: Dashboard → Logs, lines mentioning "Archive on Delete". Redact any API keys.
+      render: text
+  - type: checkboxes
+    id: context
+    attributes:
+      label: Context
+      options:
+        - label: Radarr/Sonarr/Seerr are configured (or noted as none)
+        - label: The plugin binaries are unmodified (catalog or release zip)
