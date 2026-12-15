@@ -77,7 +77,7 @@ The dashboard also lists archived/deleted titles with **Unarchive**, **Purge** a
 
 ## Development
 
-Build, server API and regression harness (867 checks on Windows and Linux, CI on every push): [docs/DEVELOPER.md](docs/DEVELOPER.md).
+Build, server API and regression harness (882 checks on Windows and Linux, CI on every push): [docs/DEVELOPER.md](docs/DEVELOPER.md).
 
 ## Licensing
 
@@ -88,4 +88,4 @@ Release zips include both license texts.
 
 ## AI-assisted development
 
-Built with AI assistance under human direction (code/tests/docs AI-drafted; maintainer reviews and approves). Each release is gated by the 867-check CI suite; artifacts are checksummed.
+Built with AI assistance under human direction (code/tests/docs AI-drafted; maintainer reviews and approves). Each release is gated by the 882-check CI suite; artifacts are checksummed.

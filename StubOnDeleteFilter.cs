@@ -151,11 +151,13 @@ public class StubOnDeleteFilter : IAsyncActionFilter
                     if (ok)
                     {
                         // Purged: the stub file is gone and the registry entry is tombstoned
-                        // (re-requestable by path). Fall through so Jellyfin removes the now-empty
-                        // library entry natively - a single item needs no 3rd delete. Native
-                        // single-item delete does not sweep sibling/alternate-version files.
-                        log.LogInformation("Archive on Delete: repeat delete on verified archive '{Name}' - purged (tombstoned, re-requestable), falling through to native delete", verdict.Name);
-                        await next();
+                        // (re-requestable by path). Remove the library entry directly, entry-only
+                        // (DeleteFileLocation=false): Jellyfin's own delete resolves delete paths
+                        // that can include the containing directory, so we never hand a purged item
+                        // to native file-removing delete. No filesystem operation happens here.
+                        log.LogInformation("Archive on Delete: repeat delete on verified archive '{Name}' - purged (tombstoned, re-requestable), entry removed", verdict.Name);
+                        svc.RemoveEntryOnly(verdict.Item);
+                        context.Result = new StatusCodeResult(StatusCodes.Status204NoContent);
                         return;
                     }
                     else
@@ -212,19 +214,15 @@ public class StubOnDeleteFilter : IAsyncActionFilter
                     var cleanNoRemainingManaged = a == 0 && al == 0 && sk.Count == 0 && fl.Count == 0 && pp.Count == 0;
                     if (cleanNoRemainingManaged)
                     {
-                        // Fall through to Jellyfin's native container delete only when it is
-                        // provably safe: no skipped/failed/pending/kept-managed children (above),
-                        // and no remaining un-purged library video children, unresolved registry
-                        // entries, or real/unknown files in the container directory. Stale DB
-                        // children are allowed only when tombstoned and their file is gone.
-                        if (svc.ContainerSafeToNativeDelete(verdict.Item))
-                        {
-                            log.LogInformation("Archive on Delete: '{Name}' container clean ({A} archived, {Pu} purged) - falling through to native container delete", cname, a, pu);
-                            await next();
-                            return;
-                        }
-                        // Safety check blocked fall-through (remaining/unindexed media, unresolved
-                        // registry, or verification failure). Keep the conservative non-delete result.
+                        // Fully clean batch (nothing skipped/failed/pending/kept): remove the
+                        // container's library entries entry-only (DeleteFileLocation=false) -
+                        // no native recursive delete, no filesystem sweep. Truly-empty
+                        // directories are removed best-effort (non-recursive); any remaining
+                        // file (stub residue, sidecar, unrelated) keeps its directory alive.
+                        log.LogInformation("Archive on Delete: '{Name}' container clean ({A} archived, {Pu} purged) - entries removed (entry-only)", cname, a, pu);
+                        svc.RemovePurgedContainerEntries(verdict.Item);
+                        context.Result = new StatusCodeResult(StatusCodes.Status204NoContent);
+                        return;
                     }
                     if (nothingManaged)
                     {

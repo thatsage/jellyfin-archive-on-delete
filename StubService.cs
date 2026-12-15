@@ -2648,87 +2648,65 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
             IncludeItemTypes = new[] { BaseItemKind.Episode, BaseItemKind.Movie, BaseItemKind.Video, BaseItemKind.MusicVideo }
         };
         if (container is Series) query.AncestorIds = new[] { container.Id };
-        else query.ParentId = container.Id;
+        else { query.ParentId = container.Id; query.Recursive = true; } // nested media must not be missed
         return _library.GetItemList(query) ?? new List<BaseItem>();
     }
 
-    /// <summary>Conservative safety check before native container deletion fall-through.
-    /// Blocks when: library still has remaining video children that are not accounted for
-    /// as successfully purged (tombstoned + file gone), the registry has unresolved
-    /// (non-deleted) entries under the container path, or the container's directory still
-    /// contains real/unknown (non-stub, non-safe-sidecar) files. Fail closed.</summary>
-    public bool ContainerSafeToNativeDelete(BaseItem container)
+    /// <summary>Entry-only delete options: remove the library entry, NEVER touch files
+    /// (Jellyfin's DeleteItem otherwise resolves delete paths - including containing
+    /// directories for video items - and removes them recursively).</summary>
+    private static readonly DeleteOptions EntryOnlyDelete = new DeleteOptions { DeleteFileLocation = false };
+
+    /// <summary>Remove one already-purged library entry (no filesystem operation). Used by the
+    /// single-item purge path so a purged item needs no third delete.</summary>
+    public void RemoveEntryOnly(BaseItem item)
     {
-        if (container == null) return false;
-        try
-        {
-            var containerPath = container.Path ?? "";
-            var norm = string.IsNullOrEmpty(containerPath) ? "" : NormalizePath(containerPath);
-
-            IReadOnlyList<BaseItem> children;
-            try { children = ContainerChildren(container); }
-            catch { return false; } // couldn't enumerate -> fail closed
-            foreach (var child in children)
-            {
-                if (child == null) return false;
-                var entry = _registry.FindByItem(child.Id.ToString());
-                var tombstoned = entry != null && string.Equals(entry.State, "deleted", StringComparison.OrdinalIgnoreCase);
-                var childPath = child.Path ?? "";
-                var fileGone = !string.IsNullOrEmpty(childPath) && !File.Exists(childPath);
-                // Allow only stale DB children that correspond to successfully purged items
-                // (tombstoned registry entry) whose media file is already gone.
-                if (tombstoned && fileGone) continue;
-                return false; // remaining child not accounted for as a purged tombstone
-            }
-
-            if (!string.IsNullOrEmpty(containerPath))
-            {
-                // unresolved registry entries under this container (stubbed/stubbing/awaiting) block
-                foreach (var e in _registry.Snapshot())
-                {
-                    if (e == null || string.IsNullOrEmpty(e.Path)) continue;
-                    if (string.Equals(e.State, "deleted", StringComparison.OrdinalIgnoreCase)) continue;
-                    var ep = NormalizePath(e.Path);
-                    if (ep.Equals(norm, StringComparison.OrdinalIgnoreCase) || ep.StartsWith(norm + "/", StringComparison.OrdinalIgnoreCase))
-                        return false;
-                }
-
-                // filesystem: any real/ambiguous/unknown file that is not a confirmed stub and not a
-                // known-safe sidecar blocks. (Unknown extensions treated as unsafe - never rely on a
-                // video-extension allowlist alone.)
-                if (Directory.Exists(containerPath))
-                {
-                    foreach (var f in Directory.EnumerateFiles(containerPath, "*", SearchOption.AllDirectories))
-                    {
-                        string ext;
-                        try { ext = Path.GetExtension(f) ?? ""; } catch { return false; }
-                        if (IsSafeSidecarExtension(ext)) continue; // known non-media sidecar/artwork/metadata
-                        StubFormat.Inspection insp;
-                        try { insp = StubFormat.Inspect(f); } catch { return false; }
-                        if (insp.IsConfirmedStub) continue; // our stub residue - safe
-                        // Real/ambiguous/unknown (including unknown-extension) file: unsafe.
-                        return false;
-                    }
-                }
-            }
-            return true;
-        }
-        catch { return false; } // fail closed
+        if (item == null) return;
+        try { _library.DeleteItem(item, EntryOnlyDelete); }
+        catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: entry-only delete failed for '{Name}' - entry kept", item.Name); }
     }
 
-    private static bool IsSafeSidecarExtension(string ext)
+    /// <summary>Remove the library entries of a fully purged container (all descendant entries,
+    /// then the container itself) WITHOUT any filesystem deletion, then best-effort remove
+    /// directories that became truly empty (non-recursive only - files are never touched).
+    /// This is the container counterpart of RemoveEntryOnly: no third delete, no recursive
+    /// sweep, no dependence on native delete-path resolution.</summary>
+    public void RemovePurgedContainerEntries(BaseItem container)
     {
-        if (string.IsNullOrEmpty(ext)) return false;
-        return ext.Equals(".srt", StringComparison.OrdinalIgnoreCase) || ext.Equals(".sub", StringComparison.OrdinalIgnoreCase)
-            || ext.Equals(".ass", StringComparison.OrdinalIgnoreCase) || ext.Equals(".ssa", StringComparison.OrdinalIgnoreCase)
-            || ext.Equals(".vtt", StringComparison.OrdinalIgnoreCase) || ext.Equals(".idx", StringComparison.OrdinalIgnoreCase)
-            || ext.Equals(".sup", StringComparison.OrdinalIgnoreCase)
-            || ext.Equals(".nfo", StringComparison.OrdinalIgnoreCase) || ext.Equals(".xml", StringComparison.OrdinalIgnoreCase)
-            || ext.Equals(".json", StringComparison.OrdinalIgnoreCase) || ext.Equals(".txt", StringComparison.OrdinalIgnoreCase)
-            || ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase) || ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase)
-            || ext.Equals(".png", StringComparison.OrdinalIgnoreCase) || ext.Equals(".webp", StringComparison.OrdinalIgnoreCase)
-            || ext.Equals(".tbn", StringComparison.OrdinalIgnoreCase) || ext.Equals(".gif", StringComparison.OrdinalIgnoreCase)
-            || ext.Equals(".edl", StringComparison.OrdinalIgnoreCase) || ext.Equals(".bif", StringComparison.OrdinalIgnoreCase);
+        if (container == null) return;
+        try
+        {
+            var query = new InternalItemsQuery { Recursive = true, ParentId = container.Id };
+            // Series containers span seasons: enumerate every descendant entry, not just videos.
+            if (container is Series) query.AncestorIds = new[] { container.Id };
+            var descendants = _library.GetItemList(query) ?? new List<BaseItem>();
+            foreach (var child in descendants)
+                try { if (child != null) _library.DeleteItem(child, EntryOnlyDelete); }
+                catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: entry-only delete failed for child '{Name}'", child?.Name); }
+            _library.DeleteItem(container, EntryOnlyDelete);
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning(ex, "Archive on Delete: container entry removal failed for '{Name}' - entries kept", container.Name);
+            return;
+        }
+        TryRemoveEmptyDirectories(container.Path);
+    }
+
+    /// <summary>Post-order best-effort removal of TRULY empty directories only
+    /// (Directory.Delete non-recursive). Any file - stub, sidecar, unrelated - keeps its
+    /// directory alive. Never deletes a file.</summary>
+    private static void TryRemoveEmptyDirectories(string dir)
+    {
+        try { if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return; } catch { return; }
+        string[] subs;
+        try { subs = Directory.GetDirectories(dir); } catch { return; }
+        foreach (var sub in subs) TryRemoveEmptyDirectories(sub);
+        try
+        {
+            if (Directory.GetFileSystemEntries(dir).Length == 0) Directory.Delete(dir, false);
+        }
+        catch { }
     }
 
     // classification outcomes (Batch mode
