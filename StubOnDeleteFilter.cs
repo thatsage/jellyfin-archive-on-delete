@@ -505,14 +505,18 @@ public class StubOnDeleteFilter : IAsyncActionFilter
                     foreach (var line in sk) report.Add(name + " > " + line);
                     foreach (var line in fl) report.Add(name + " > " + line);
                     foreach (var line in pp) notes.Add(name + " > " + line);
-                    // Fully purged container (same clean rule as the single-item path):
-                    // remove its entry entry-only - reuse the existing logic, no new mechanism.
-                    if (purgeSelection && sk.Count == 0 && fl.Count == 0 && pp.Count == 0)
+                    // Fully clean container batch - same rule as the single-item path:
+                    // a fully purged selection (purgeSelection, nothing skipped/failed/
+                    // pending) OR an already-empty / fully-tombstoned container (nothing
+                    // managed at all) gets its entry removed entry-only. Mixed content
+                    // (skipped/failed/pending or regular children) never reaches here.
+                    var batchClean = sk.Count == 0 && fl.Count == 0 && pp.Count == 0;
+                    if (batchClean && (purgeSelection || (a == 0 && al == 0 && pu == 0)))
                     {
                         if (svc.HasRestoredDescendant(v.Item))
                             report.Add(name + ": media reappeared under the container - entry kept (delete again to re-archive)");
                         else if (svc.RemoveEntryOnly(v.Item)) containersRemoved++;
-                        else report.Add(name + ": purged but container entry kept - retry the delete to finish");
+                        else report.Add(name + ": container entry kept - retry the delete to finish");
                     }
                     break;
                 case VerdictKind.EntryRemove:

@@ -44,8 +44,8 @@ package installs), then restart Jellyfin.
 | Delete inside an excluded library | Normal Jellyfin delete |
 | Delete on storage the server cannot reach | Refused, never executed |
 
-Purged directories are intentionally retained: the plugin never removes directories or unrelated
-files, and empty or leftover directories never re-appear in the library after normal scans.
+Purged directories are intentionally retained: the plugin does not remove directories or unrelated
+files. In testing, empty or leftover directories were not re-indexed by normal library scans.
 
 Archived titles keep their metadata and watch history. The item page shows a fixed notice above the original description, an `Archived` tag, a ` [Archived]` title suffix, and an optional poster badge; indicators are re-applied after refreshes and removed on verified restore. Changes use Jellyfin's native library notifications (no rescan, no client changes).
 
@@ -81,7 +81,7 @@ The dashboard also lists archived/deleted titles with **Unarchive**, **Purge** a
 
 ## Development
 
-Build, server API and regression harness (912 checks on Windows and Linux, CI on every push): [docs/DEVELOPER.md](docs/DEVELOPER.md).
+Build, server API and regression harness (918 checks on Windows and Linux, CI on every push): [docs/DEVELOPER.md](docs/DEVELOPER.md).
 
 ## Licensing
 
@@ -92,4 +92,4 @@ Release zips include both license texts.
 
 ## AI-assisted development
 
-Built with AI assistance under human direction (code/tests/docs AI-drafted; maintainer reviews and approves). Each release is gated by the 912-check CI suite; artifacts are checksummed.
+Built with AI assistance under human direction (code/tests/docs AI-drafted; maintainer reviews and approves). Each release is gated by the 918-check CI suite; artifacts are checksummed.

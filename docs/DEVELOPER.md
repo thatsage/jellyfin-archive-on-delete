@@ -11,7 +11,7 @@ overrides the SDK; `-p:JfDir="<server dir>"` compiles against a specific server'
 
 ## Tests
 
-`tests/` is a synthetic regression harness (912 checks on Windows; Linux differs slightly - platform checks exercise the real host filesystem): faked
+`tests/` is a synthetic regression harness (918 checks on Windows; Linux differs slightly - platform checks exercise the real host filesystem): faked
 Jellyfin interfaces + disposable temp files, no server needed. CI runs it on
 ubuntu-latest and windows-latest on every push.
 

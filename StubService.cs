@@ -2595,10 +2595,12 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
         var nArchived = plan.Count(x => x.Class == ClsArchived);
         var nKeep = plan.Count(x => x.Class == ClsKeep);
         // Purge-only mode is POSITIVELY established only when EVERY
-        // child is an affirmatively vouched stub (a same-file dedupe skip included). Any
+        // child is an affirmatively vouched stub (a same-file dedupe skip included) or a
+        // confirmed tombstoned/file-gone residue (ClsGone: nothing on disk, no action -
+        // NEUTRAL, it must not veto purging the remaining verified stubs). Any
         // protected, skipped, failed or unvouched child makes the selection mixed: the
         // regular videos archive and the stubs are PRESERVED.
-        var purgeMode = allowPurge && nArchived > 0 && plan.All(x => x.Class == ClsArchived || x.Class == ClsDup);
+        var purgeMode = allowPurge && nArchived > 0 && plan.All(x => x.Class == ClsArchived || x.Class == ClsDup || x.Class == ClsGone);
 
         // One provider-lookup cache for the whole batch: the children of a season/series
         // share the same Radarr/Sonarr listings - re-scanning them per child is the single
