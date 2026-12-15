@@ -29,7 +29,7 @@ are regression checks, not integration tests.
 - `GET /ArchiveOnDelete/Candidates?all=false` — eligible titles available to archive
 - `GET /ArchiveOnDelete/List` — registry (archived / restored / tombstoned)
 - `POST /ArchiveOnDelete/Stub` / `StubBatch` — archive one title or a batch
-- `POST /ArchiveOnDelete/Unstub` — remove the stub; item awaits restoration; may re-monitor in Radarr/Sonarr, never searches
+- `POST /ArchiveOnDelete/Unstub` — remove the stub; item awaits restoration; re-marks in Radarr/Sonarr and presses the targeted search when configured
 - `POST /ArchiveOnDelete/Reacquire` — re-request a purged title (once per title)
 - `POST /ArchiveOnDelete/Purge`, `ResolveCorruption` — admin: remove / clear a registry-journal lockout
 - `GET /ArchiveOnDelete/Status` — plugin state incl. Seerr reachability
@@ -46,16 +46,14 @@ the caller's existing native delete permission.
   native delete; DirectoryNotFound, permission errors, offline volumes and probe
   failures read "uncertain" and refuse. The same probe guards entry removal
   (uncertain storage keeps the entry).
-- **Two-delete lifecycle:** first delete archives; the second delete purges
-  verified stubs and removes the library entry entry-only
-  (`DeleteItem(item, DeleteFileLocation=false)` - verified that Jellyfin then
-  cascades descendant entry removal with per-child events and internal-metadata
-  cleanup while skipping ALL media-file deletion). Tombstoned/missing-file
-  retries (single and bulk) remove the leftover entry entry-only - never a
-  native fall-through. Entry-removal failures are reported honestly (entry
-  kept, retryable). Media that reappeared under a container keeps its entries
-  (guard, fail closed). Purged directories are intentionally retained - no
-  directory cleanup of any kind.
+- **Two-delete lifecycle:** the first delete archives; the second purges verified
+  stubs and removes the library entry entry-only (`DeleteItem(item,
+  DeleteFileLocation=false)` — Jellyfin cascades descendant entry removal and
+  internal-metadata cleanup but skips all media-file deletion). Tombstoned/
+  missing-file retries remove the leftover entry entry-only; entry-removal
+  failures are reported honestly (entry kept, retryable); media that reappeared
+  under a container keeps its entries; purged directories are retained (no
+  directory cleanup).
 - **Indicators:** ` [Archived]` suffix, `Archived` tag and a fixed description notice —
   applied idempotently, re-applied after refreshes, removed on verified restore
   (only a plugin-added tag goes; user tags/description untouched). The notice
