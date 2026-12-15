@@ -185,7 +185,7 @@ public class SeerrClient
     }
 
     /// <summary>One season of a Seerr TV title: its number and - when Seerr states it -
-    /// its own requestable status (Season-level checks.</summary>
+    /// its own requestable status (used for season-level dedupe).</summary>
     public class SeerrSeason { public int Number; public int? Status; }
 
     /// <summary>GET media by TMDB id (movie or series - Seerr 3.x matches both by TMDB;
@@ -280,7 +280,7 @@ public class SeerrClient
         catch (Exception ex) { return (false, "Seerr request failed: " + ex.Message); }
     }
 
-    /// <summary>POST a SEASON request for a TV title (; TV + anime alike - Seerr and
+    /// <summary>POST a SEASON request for a TV title (TV + anime alike - Seerr and
     /// Sonarr both treat anime as TV). Same unified-route-first/legacy-404-fallback shape
     /// as movies; Seerr re-acquires the whole requested season (Seerr/Sonarr fetch every
     /// episode of it) - callers must say so. Seerr's permissions/approval rules apply.</summary>

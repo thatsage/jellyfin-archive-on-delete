@@ -6,7 +6,7 @@ namespace Jellyfin.Plugin.ArchiveOnDelete;
 /// <summary>Filesystem state as the delete filter and reconciliation must see it.</summary>
 public enum ArchiveFileState { Exists, VerifiedMissing, Uncertain }
 
-/// <summary>Three-state filesystem probe (hardened during development).
+/// <summary>Three-state filesystem probe.
 /// File.Exists alone cannot tell "genuinely absent" from "inaccessible right now"
 /// (offline volume, unmapped drive, permission blip, AV lock, device-not-ready):
 /// only a CONFIRMED absence may authorize the native-delete fall-through; every

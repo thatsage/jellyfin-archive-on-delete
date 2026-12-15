@@ -17,7 +17,7 @@ namespace Jellyfin.Plugin.ArchiveOnDelete;
 
 /// <summary>
 /// Archive-on-delete. Authorization mirrors Jellyfin's own LibraryController.DeleteItem /
-/// DeleteItems (verified against the installed  assemblies): NOT admin-only -
+/// DeleteItems: NOT admin-only -
 /// any authenticated user, resolved server-side, user-scoped item lookup, item.CanDelete(user).
 /// Archive on Delete never archives what the caller could not delete anyway: unauthenticated,
 /// inaccessible, unscoped or CanDelete-failing requests fall through so the core
@@ -38,12 +38,12 @@ namespace Jellyfin.Plugin.ArchiveOnDelete;
 ///   playing / uncertain / corrupt     -> refused (409/500), file kept (fail closed)
 ///   series/season containers          -> batch: every eligible episode is archived
 ///                                        through the existing per-file flow; the container
-///                                        item itself is never really deleted.: an
+///                                        item itself is never really deleted. An
 ///                                        all-archived container/selection purges its eligible
 ///                                        stubs instead; a mixed selection preserves stubs
 /// Bulk DELETE /Items?ids=...          -> per-item batch (same gates, honest summary) when
 ///                                        anything is in scope; never a native fall-through.
-///                                         mode rule, decided BEFORE any file is touched:
+///                                         The mode rule is decided BEFORE any file is touched:
 ///                                        all regular -> archive; mixed -> archive the regular
 ///                                        videos and PRESERVE stubs; all archived -> purge the
 ///                                        eligible stubs. Real media is never permanently
@@ -51,9 +51,9 @@ namespace Jellyfin.Plugin.ArchiveOnDelete;
 ///                                        (archive + purge) within a single request.
 /// Outside scope / excluded / file CONFIRMED absent (not tombstoned) -> normal Jellyfin behavior;
 /// unreachable/uncertain storage -> refused (fail closed). Route matching
-/// covers every native variation (trailing slash included, verified live).
+/// covers every native variation (trailing slash included).
 /// Permanent removal: a second delete of a verified archive purges it, or the admin API
-/// POST /Archive on Delete/Purge. Known limitation (documented): a DELAYED HTTP RETRY of the
+/// POST /ArchiveOnDelete/Purge. Known limitation: a DELAYED HTTP RETRY of the
 /// first delete (client timeout -> retry) is indistinguishable from an intended second delete
 /// and will purge the fresh stub - unavoidable without a client-side idempotency key.
 /// </summary>
@@ -309,8 +309,8 @@ public class StubOnDeleteFilter : IAsyncActionFilter
     }
 
     /// <summary>User id claim candidates in priority order. Jellyfin 13 puts the GUID in the
-    /// internal "Jellyfin-UserId" claim while ClaimTypes.NameIdentifier carries the USERNAME
-    /// (verified live on ), so a bare name must never be mistaken for an id.</summary>
+    /// internal "Jellyfin-UserId" claim while ClaimTypes.NameIdentifier carries the USERNAME,
+    /// so a bare name must never be mistaken for an id.</summary>
     private static readonly string[] UserIdClaims = { "Jellyfin-UserId", ClaimTypes.NameIdentifier, "UserId", "Id" };
 
     private static string FirstClaimValue(HttpContext http, string[] types)
@@ -330,10 +330,9 @@ public class StubOnDeleteFilter : IAsyncActionFilter
         return id ?? (IsApiKey(http) ? "api-key" : "unknown");
     }
 
-    /// <summary>API-key caller detection, verified against installed:
-    /// Jellyfin.Api.dll ships ClaimsPrincipalExtensions.GetIsApiKey(ClaimsPrincipal), but
-    /// plugins must not reference the web assembly, so its claim/scheme checks are
-    /// replicated here and validated empirically against a live server (integration pass).</summary>
+    /// <summary>API-key caller detection: Jellyfin.Api.dll ships
+    /// ClaimsPrincipalExtensions.GetIsApiKey(ClaimsPrincipal), but plugins must not reference
+    /// the web assembly, so its claim/scheme checks are replicated here.</summary>
     private static bool IsApiKey(HttpContext http)
     {
         var identity = http.User?.Identity;

@@ -82,7 +82,7 @@ public class StubService
     /// OverviewNotice - in either flag state. Separated from the original description (kept
     /// verbatim underneath) by one paragraph break.</summary>
     public const string PlayRestoreNotice = "Press Play to request restoration if a compatible provider is configured. ";
-    /// <summary>RC-era sentence wording. Never added anymore; still stripped on restore and
+    /// <summary>Legacy sentence wording. Never added anymore; still stripped on restore and
     /// upgraded to the fixed sentence at the next settings-change resweep.</summary>
     public const string LegacyPlayRestoreNotice = "Pressing Play now requests its restoration: the placeholder is removed and the provider re-grabs the real file in the background (the play itself fails until it arrives). ";
     public const string LegacyNoProviderRestoreNotice = "No restoration provider is linked to this title, so pressing Play cannot bring it back automatically - it must be restored manually. ";
@@ -151,7 +151,7 @@ public class StubService
             {
                 // Self-heal on every marker pass: the sentence must match the CURRENT
                 // play-to-restore flag and never the legacy wording. Jellyfin does not
-                // raise ConfigurationUpdated for plugin-config saves (verified live), so
+                // raise ConfigurationUpdated for plugin-config saves, so
                 // a live flag toggle is corrected here on the next item update / startup
                 // pass; the ConfigurationUpdated resweep stays as the fast path.
                 var healed = RebuildSentence(ov);
@@ -200,7 +200,7 @@ public class StubService
 
     // ---------- restore-notice correction on settings change ----------
     // The restore sentence follows ONE setting (play-to-restore itself). When the settings
-    // change it must be re-applied - in BOTH directions - and any RC-era legacy sentence
+    // change it must be re-applied - in BOTH directions - and any legacy sentence
     // upgraded to the fixed one. Jellyfin's own ConfigurationUpdated event drives it: no
     // polling, no new dependencies, no full library rescan, and the sweep never queries a
     // provider.
@@ -218,7 +218,7 @@ public class StubService
     }
 
     /// <summary>Re-apply the restore sentence on EVERY still-archived item: present while
-    /// play-to-restore is on, absent with it off - both directions - and any RC-era legacy
+    /// play-to-restore is on, absent with it off - both directions - and any legacy
     /// sentence upgraded to the fixed one. Metadata-only (registry + item lookups + the
     /// standard persist path): NO provider query, no rescan, and only items that actually
     /// change are persisted.</summary>
@@ -238,7 +238,7 @@ public class StubService
     /// <summary>Rebuild one overview so the sentence matches the current flag state:
     /// fixed sentence while play-to-restore is on, omitted with it off, legacy RC wording
     /// upgraded, exactly one paragraph break between sentence and original description
-    /// (RC-era items never had one: a leading "\n\n" there is the user's own text and
+    /// (legacy items never had one: a leading "\n\n" there is the user's own text and
     /// stays). null = nothing to change (no notice prefix, pre-sentence-era text, or
     /// already correct).</summary>
     private string RebuildSentence(string o)
@@ -265,7 +265,7 @@ public class StubService
             var legacySentence = string.Equals(oldSentence, LegacyPlayRestoreNotice, StringComparison.Ordinal)
                 || string.Equals(oldSentence, LegacyNoProviderRestoreNotice, StringComparison.Ordinal);
             rest = rest.Substring(oldSentence.Length); // any text after the sentence (the original description included) is kept
-            // RC-era applies never added a paragraph break: a leading "\n\n" there is the
+            // Legacy applies never added a paragraph break: a leading "\n\n" there is the
             // user's own text and stays exactly as it is.
             if (!legacySentence && rest.StartsWith("\n\n", StringComparison.Ordinal)) rest = rest.Substring(2); // the paragraph break is ours, not the user's
         }
@@ -356,7 +356,7 @@ public class StubService
         if (o.StartsWith(PlayRestoreNotice, StringComparison.Ordinal)) { o = o.Substring(PlayRestoreNotice.Length); changed = true; }
         else if (o.StartsWith(LegacyPlayRestoreNotice, StringComparison.Ordinal)) { o = o.Substring(LegacyPlayRestoreNotice.Length); changed = true; legacySentence = true; }
         else if (o.StartsWith(LegacyNoProviderRestoreNotice, StringComparison.Ordinal)) { o = o.Substring(LegacyNoProviderRestoreNotice.Length); changed = true; legacySentence = true; }
-        // RC-era applies never added the paragraph break: only strip it when the sentence we
+        // Legacy applies never added the paragraph break: only strip it when the sentence we
         // just removed was the current one (a legacy-era leading "\n\n" is the user's text).
         if (noticeStripped && !legacySentence && o.StartsWith("\n\n", StringComparison.Ordinal)) { o = o.Substring(2); changed = true; } // the paragraph break we added
         if (changed) item.Overview = o;
@@ -1061,7 +1061,7 @@ public class StubService
         try { _library.ItemUpdated += OnItemUpdatedForBadge; }
         catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: could not subscribe to ItemUpdated - re-apply after refresh stays off"); }
         // Settings changed: re-apply the FIXED restore sentence on every archived item
-        // (present/absent with the play-to-restore flag; RC-era wording upgraded).
+        // (present/absent with the play-to-restore flag; legacy wording upgraded).
         // Jellyfin's own event - no polling, no new dependencies. Best-effort only:
         // Jellyfin does not raise it for plugin-config saves, so ApplyMarkers
         // self-heals the sentence on the next item update / startup pass.
@@ -1225,8 +1225,8 @@ public class StubService
         if (raw.Length == 0) return "";
         // Windows 8.3 short-path expansion BEFORE separator normalization: the same directory can be
         // spelled short in library config and long in item paths (Jellyfin scans resolve to long
-        // form). Live  smoke proved a short-form library root vs long-form episode path
-        // silently fell out of scope and let deletes through to native.
+        // form). A short-form library root vs long-form episode path would otherwise silently
+        // fall out of scope and let deletes through to native.
         var norm = TryExpandLongPath(raw).Replace('\\', '/').TrimEnd('/');
         // fold case on Windows so the same file spelled
         // differently collapses to ONE key - matching the per-path lock (NormKey) and
@@ -2710,8 +2710,7 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
     }
 
     /// <summary>Remove one already-purged library entry WITHOUT any filesystem operation.
-    /// Used by the single-item purge path and by tombstoned retries. Verified against the
-    /// installed server (JF13 assemblies) and Jellyfin source (master/10.11/10.10):
+    /// Used by the single-item purge path and by tombstoned retries.
     /// DeleteItem with DeleteFileLocation=false performs the normal entry cleanup -
     /// recursive-descendant DB removal with per-child ItemRemoved events, internal
     /// metadata-path cleanup (data dir only, never the media tree) - and skips ALL

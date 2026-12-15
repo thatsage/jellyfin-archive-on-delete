@@ -35,17 +35,17 @@ public static class StubJournal
 
     public static List<JournalEntry> Load(string dataFolder) => Load(dataFolder, out _);
 
-    /// <summary>Load the journal. A CORRUPT journal is NOT silently treated as empty:
-    /// it is quarantined (journal.json.corrupt-&lt;ts&gt;, same operator-recovery model as
-    /// the registry) and <paramref name="corrupted"/> is set so recovery and archive
-    /// operations can refuse until an operator restores it. Losing recovery records
-    /// silently is how a crash mid-archive turns into a lied-about library.</summary>
     /// <summary>True while a corruption lockout stands. The marker file survives
     /// restarts (same operator-recovery model as registry.corruption.lock): losing
     /// crash-recovery records silently is not allowed, so the lockout only lifts
     /// when an operator restores journal.json and calls Resolve.</summary>
     public static bool IsLockedOut(string dataFolder) => File.Exists(LockFileFor(dataFolder));
 
+    /// <summary>Load the journal. A CORRUPT journal is NOT silently treated as empty:
+    /// it is quarantined (journal.json.corrupt-&lt;ts&gt;, same operator-recovery model as
+    /// the registry) and <paramref name="corrupted"/> is set so recovery and archive
+    /// operations can refuse until an operator restores it. Losing recovery records
+    /// silently is how a crash mid-archive leaves the library lying about its state.</summary>
     public static List<JournalEntry> Load(string dataFolder, out bool corrupted)
     {
         lock (Lock)

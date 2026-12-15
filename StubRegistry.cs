@@ -67,7 +67,6 @@ public class StubRegistry
 
     public string RegistryPath => Path.Combine(_dataFolder, "registry.json");
 
-    /// <summary>Shared per-path lock (normalized: trimmed, case-insensitive on Windows semantics).</summary>
     /// <summary>Canonical lock key: unified separators, trimmed, case-insensitive on Windows.</summary>
     private static string NormKey(string path)
     {

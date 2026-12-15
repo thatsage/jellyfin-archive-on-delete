@@ -168,7 +168,7 @@ string BigFile(string path, int bytes = 400000)
     return path;
 }
 
-// ================= round-2 regressions (kept) =================
+// ================= core service regressions =================
 Test("T1a unstub refuses op-id mismatch (file survives)", () =>
 {
     var env = MakeEnv();
@@ -335,7 +335,7 @@ Test("T8b library failure -> refuses, file untouched", () =>
     Check("T8b refused", !r.ok && (r.message.Contains("Cannot verify") || r.message.Contains("fail closed")), r.message);
     Check("T8b untouched", File.Exists(pth));
 });
-// ================= filter verdicts (round-3 semantics) =================
+// ================= delete-filter verdicts =================
 Test("T5a eligible watched movie -> Stub (non-admin with delete rights)", () =>
 {
     var env = MakeEnv(item: null);
@@ -556,7 +556,7 @@ Test("R12 unknown user id -> fall through", () =>
     Check("R12 NotApplicable", v.Kind == "NotApplicable", v.Kind);
 });
 
-// ================= targeted fixes =================
+// ================= scope, authorization & restoration =================
 Test("D1a empty selection covers every library", () =>
 {
     var data = Path.Combine(tmpRoot, "d1a-" + Guid.NewGuid().ToString("N"));
@@ -949,7 +949,7 @@ Test("D6 restoration semantics: awaiting state, reconcile, honest re-request", (
     Check("D6e state unchanged", regE.FindByItem(mId2).State == "deleted");
 });
 
-// ================= maintenance defects, acquisition providers, markers =================
+// ================= maintenance, acquisition providers, markers =================
 System.Net.Http.HttpResponseMessage ArrOk(string json) =>
     new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new System.Net.Http.StringContent(json, System.Text.Encoding.UTF8, "application/json") };
 
@@ -964,7 +964,7 @@ System.Net.Http.HttpResponseMessage ArrOk(string json) =>
     ep.Path = BigFile(Path.Combine(fileDir, "S01E02.mkv"), 400000);
     var calls = new List<string>();
     var env = MakeEnv(item: ep, data: data, cfg: c => { c.StubEpisodes = true; c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; extra?.Invoke(c); });
-    // Live Sonarr contract (verified against the running server): episodeFileId is a
+    // Live Sonarr contract: episodeFileId is a
     // SINGULAR int (0 = no file); there is no episodeFileIds array.
     env.Svc.Sender = req =>
     {
@@ -1209,7 +1209,7 @@ Test("M18 description notice is the fixed wording; the OLD wording is never dupl
     File.WriteAllBytes(pth, new byte[400000]); // real file back
     _ = MakeEnv(item: item, data: data); // reconcile = the strip pass
     Check("M18 legacy notice strips on verified restore", item.Overview == "user text" && item.Name == "T" && !item.Tags.Contains(StubService.ArchiveTag), item.Name + " / " + item.Overview);
-    // (2) an RC-era item carrying the legacy SENTENCE: any marker pass upgrades it to the
+    // (2) an item carrying the old SENTENCE: any marker pass upgrades it to the
     // current wording; a legacy sentence that survives to restore still strips byte-identical
     var dataG = Path.Combine(tmpRoot, "m18g-" + Guid.NewGuid().ToString("N"));
     var pthG = BigFile(Path.Combine(dataG, "T.mkv"), 400000);
@@ -1234,7 +1234,7 @@ Test("M18 description notice is the fixed wording; the OLD wording is never dupl
     File.WriteAllBytes(pthH, new byte[400000]);
     _ = MakeEnv(item: itemH, data: dataH);
     Check("M18h restore round-trips the user's blank line byte-identical", itemH.Overview == "\n\ndouble-start text", itemH.Overview);
-    // (4) RC-era item whose description starts with a blank line: the break was never ours there
+    // (4) legacy item whose description starts with a blank line: the break was never ours there
     var dataI = Path.Combine(tmpRoot, "m18i-" + Guid.NewGuid().ToString("N"));
     var pthI = BigFile(Path.Combine(dataI, "T.mkv"), 400000);
     var itemI = MovieFile(pthI);
@@ -1242,7 +1242,7 @@ Test("M18 description notice is the fixed wording; the OLD wording is never dupl
     var envI = MakeEnv(item: itemI, data: dataI);
     Check("M18i archived", envI.Svc.StubItemCore(itemI).ok);
     envI.Svc.ResweepRestoreSentences();
-    Check("M18i resweep keeps the user's leading blank line (RC-era had no break)", itemI.Overview == StubService.OverviewNotice + StubService.PlayRestoreNotice + "\n\n\n\ndouble-start text", itemI.Overview);
+    Check("M18i resweep keeps the user's leading blank line (legacy had no break)", itemI.Overview == StubService.OverviewNotice + StubService.PlayRestoreNotice + "\n\n\n\ndouble-start text", itemI.Overview);
     envI.Svc.UnstubItem(itemI.Id.ToString(), false);
     File.WriteAllBytes(pthI, new byte[400000]);
     _ = MakeEnv(item: itemI, data: dataI);
@@ -1610,7 +1610,7 @@ Test("R17 two movies claiming one folder: no provider link (archive ok)", () =>
     var ent = env.Reg.FindByItem(item.Id.ToString());
     Check("R17 no movie link on ambiguity", ent != null && ent.RadarrMovieId == null);
 });
-// ---- SW: sweep-fix regressions (acceptance-round audit fixes) ----
+// ---- restore & maintenance regressions ----
 Test("SW1 missing state: Unstub refuses honestly with guidance, state untouched", () =>
 {
     var data = Path.Combine(tmpRoot, "sw1-" + Guid.NewGuid().ToString("N"));
@@ -1821,13 +1821,12 @@ Test("M16 re-request keeps markers until the provider's file verifiably lands", 
     Check("M16 reconcile recognizes the provider restore", env2.Reg.FindByItem(item.Id.ToString()).State == "restored");
     Check("M16 markers cleared on verified restore", item.Name == "T" && !item.Overview.StartsWith(StubService.OverviewNotice), item.Name);
 });
-Test("P1 play-to-restore spike (TEST-ONLY hook wiring + mocked provider - not shipped)", () =>
+Test("P1 play-triggered restoration chain end-to-end (mocked provider)", () =>
 {
-    // Feasibility spike. ISessionManager.PlaybackStart is ALREADY
-    // injected into StubService (verified against the Jellyfin 13 assemblies), so a
-    // play-triggered restoration needs no new dependency. This test wires the proposed
-    // hook on the TEST side only, fires it, and proves the restoration chain it would
-    // drive. The hook itself is not part of the plugin - shipping is approval-gated.
+    // Proves the play-triggered restoration chain end-to-end with a mocked provider:
+    // firing PlaybackStart drives re-mark + targeted search, marks the title
+    // re-requested (playback is not restoration), keeps markers until the real file
+    // lands, and reconciles to restored on restart.
     var data = Path.Combine(tmpRoot, "p1-" + Guid.NewGuid().ToString("N"));
     var pth = BigFile(Path.Combine(data, "T", "T.mkv"), 400000);
     var item = MovieFile(pth);
@@ -1854,7 +1853,7 @@ Test("P1 play-to-restore spike (TEST-ONLY hook wiring + mocked provider - not sh
     var s = env.Svc.StubItemCore(item);
     Check("P1 stubbed", s.ok, s.message);
     env.Svc.PurgeItem(item.Id.ToString());
-    // --- the spike: proposed hook, test-side only ---
+    // --- fire PlaybackStart (test-side handler) ---
     int fired = 0;
     env.Sessions.PlaybackStart += (_, ev) =>
     {
@@ -2457,7 +2456,7 @@ Test("PR19 cold start: PlaybackStart subscribed at host startup - no dashboard/A
     UseConfig(); // sane static state for the tests that follow
 });
 
-// ================= plug-and-play defaults (PR20-PR22) =================
+// ================= plug-and-play defaults =================
 
 Test("PR20 fresh-install defaults: restoration automation on, scope and auto-archival deliberate", () =>
 {
@@ -2511,7 +2510,7 @@ Test("PR22 config page: provider connection is a first-class, plainly explained 
     Check("PR22 unmanaged explained", html.Contains("unmanaged"));
 });
 
-// ================= all-library defaults, exclusions, honest wording (PR23-PR25) =================
+// ================= all-library defaults, exclusions, honest wording =================
 
 Test("PR23 all-library coverage: later libraries auto-join; exclusions opt out; saved allow-lists stay exact", () =>
 {
@@ -2621,7 +2620,7 @@ Test("S1 season delete batches eligible episodes; ambiguous/no-file children ski
 });
 
 
-Test("S10 v1.0.9: fully archived season second delete purges stubs + removes entries entry-only (no 3rd delete, no native fall-through)", () =>
+Test("S10 fully archived season second delete purges stubs + removes entries entry-only (no 3rd delete, no native fall-through)", () =>
 {
     var data = Path.Combine(tmpRoot, "s10-" + Guid.NewGuid().ToString("N"));
     var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
@@ -2656,7 +2655,7 @@ Test("S10 v1.0.9: fully archived season second delete purges stubs + removes ent
     Check("S10 empty show dir kept (no filesystem cleanup at all)", Directory.Exists(showDir));
 });
 
-Test("S11 v1.0.9: already-empty container entry-only delete, not 409", () =>
+Test("S11 already-empty container entry-only delete, not 409", () =>
 {
     var data = Path.Combine(tmpRoot, "s11-" + Guid.NewGuid().ToString("N"));
     var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
@@ -2677,7 +2676,7 @@ Test("S11 v1.0.9: already-empty container entry-only delete, not 409", () =>
     Check("S11 empty show dir kept (no filesystem cleanup at all)", Directory.Exists(showDir));
 });
 
-Test("S12 v1.0.9: mixed container (archived + real episode skipped by safety rule) keeps container - no fall-through", () =>
+Test("S12 mixed container (archived + real episode skipped by safety rule) keeps container - no fall-through", () =>
 {
     var data = Path.Combine(tmpRoot, "s12-" + Guid.NewGuid().ToString("N"));
     var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
@@ -2708,7 +2707,7 @@ Test("S12 v1.0.9: mixed container (archived + real episode skipped by safety rul
     Check("S12 excluded real file untouched", new FileInfo(e2.Path).Length == 400000);
 });
 
-Test("V110a v1.0.9: Folder-container with movie child archives then purge+entry-only removal (non-episode video type)", () =>
+Test("V110a Folder-container with movie child archives then purge+entry-only removal (non-episode video type)", () =>
 {
     var data = Path.Combine(tmpRoot, "v110a-" + Guid.NewGuid().ToString("N"));
     var folder = new FakeSeason(); folder.Id = Guid.NewGuid(); folder.Name = "Movie Folder"; folder.Path = Path.Combine(data, "Movie"); Directory.CreateDirectory(folder.Path);
@@ -2734,7 +2733,7 @@ Test("V110a v1.0.9: Folder-container with movie child archives then purge+entry-
     Check("V110a stub file removed, folder dir kept (no filesystem cleanup)", !File.Exists(mv.Path) && Directory.Exists(folder.Path));
 });
 
-Test("S14 v1.0.9: multi-season series - archive all then purge + entry-only removal", () =>
+Test("S14 multi-season series - archive all then purge + entry-only removal", () =>
 {
     var data = Path.Combine(tmpRoot, "s14-" + Guid.NewGuid().ToString("N"));
     var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
@@ -2764,7 +2763,7 @@ Test("S14 v1.0.9: multi-season series - archive all then purge + entry-only remo
     Check("S14 registry tombstoned", EntryState(env.Reg, e1.Path) == "deleted" && EntryState(env.Reg, e2.Path) == "deleted");
 });
 
-Test("S15 v1.0.9: direct movie delete - archive then purge + entry-only removal (single-item path, no 3rd delete)", () =>
+Test("S15 direct movie delete - archive then purge + entry-only removal (single-item path, no 3rd delete)", () =>
 {
     var data = Path.Combine(tmpRoot, "s15-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
     var pth = BigFile(Path.Combine(data, "Movie.mkv"), 400000);
@@ -2789,7 +2788,7 @@ Test("S15 v1.0.9: direct movie delete - archive then purge + entry-only removal 
     Check("S15 tombstoned", EntryState(env.Reg, pth) == "deleted");
 });
 
-Test("V110b v1.0.9: orphan stub file (library lost the item) - container entry removed, stub file + registry untouched", () =>
+Test("V110b orphan stub file (library lost the item) - container entry removed, stub file + registry untouched", () =>
 {
     var data = Path.Combine(tmpRoot, "v110b-" + Guid.NewGuid().ToString("N"));
     var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
@@ -2818,7 +2817,7 @@ Test("V110b v1.0.9: orphan stub file (library lost the item) - container entry r
     Check("V110b registry state untouched (still stubbed)", EntryState(env.Reg, e1.Path) == "stubbed");
 });
 
-Test("V110c v1.0.9: unrelated unknown-extension file inside the deletion target survives entry-only removal", () =>
+Test("V110c unrelated unknown-extension file inside the deletion target survives entry-only removal", () =>
 {
     var data = Path.Combine(tmpRoot, "v110c-" + Guid.NewGuid().ToString("N"));
     var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
@@ -2844,7 +2843,7 @@ Test("V110c v1.0.9: unrelated unknown-extension file inside the deletion target 
     Check("V110c stray file preserved + dir kept alive", File.Exists(Path.Combine(showDir, "notes.dat")) && Directory.Exists(showDir));
 });
 
-Test("V110d v1.0.9: sidecars survive entry-only removal (no allowlist-driven deletion)", () =>
+Test("V110d sidecars survive entry-only removal (no allowlist-driven deletion)", () =>
 {
     var data = Path.Combine(tmpRoot, "v110d-" + Guid.NewGuid().ToString("N"));
     var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
@@ -2871,7 +2870,7 @@ Test("V110d v1.0.9: sidecars survive entry-only removal (no allowlist-driven del
     Check("V110d sidecars preserved + dir kept alive", File.Exists(Path.Combine(showDir, "poster.jpg")) && File.Exists(Path.Combine(showDir, "S01E01.en.srt")) && Directory.Exists(showDir));
 });
 
-Test("S16 v1.0.9: media reappearing BETWEEN purge and entry removal survives (entry-only, no FS operation)", () =>
+Test("S16 media reappearing BETWEEN purge and entry removal survives (entry-only, no FS operation)", () =>
 {
     var data = Path.Combine(tmpRoot, "s16-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
     var pth = BigFile(Path.Combine(data, "Movie.mkv"), 400000);
@@ -2898,7 +2897,7 @@ Test("S16 v1.0.9: media reappearing BETWEEN purge and entry removal survives (en
     Check("S16 tombstone intact (re-requestable)", EntryState(env.Reg, pth) == "deleted");
 });
 
-Test("S16b v1.0.9: entry removal refuses when the item's file is present again (restored entry never discarded)", () =>
+Test("S16b entry removal refuses when the item's file is present again (restored entry never discarded)", () =>
 {
     var data = Path.Combine(tmpRoot, "s16b-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
     var pth = BigFile(Path.Combine(data, "Movie.mkv"), 400000);
@@ -2914,7 +2913,7 @@ Test("S16b v1.0.9: entry removal refuses when the item's file is present again (
     Check("S16b refused, entry kept, no DeleteItem call", !ok && deletes.Count == 0 && File.Exists(pth));
 });
 
-Test("S19 v1.0.9: tombstoned/missing-file retry removes the leftover entry entry-only - NEVER native fall-through", () =>
+Test("S19 tombstoned/missing-file retry removes the leftover entry entry-only - NEVER native fall-through", () =>
 {
     var data = Path.Combine(tmpRoot, "s19-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
     var pth = BigFile(Path.Combine(data, "Movie.mkv"), 400000);
@@ -2941,7 +2940,7 @@ Test("S19 v1.0.9: tombstoned/missing-file retry removes the leftover entry entry
     Check("S19 retry: entry removed entry-only (204), no native fall-through", r2.Status == 204 && !r2.NextCalled && deletes.Count == 1 && deletes[0].Id == mv.Id && !delOpts[0].DeleteFileLocation, "st=" + r2.Status + " next=" + r2.NextCalled + " del=" + deletes.Count);
 });
 
-Test("S20 v1.0.9: entry removal failure is reported honestly (500, never a false 204, never native)", () =>
+Test("S20 entry removal failure is reported honestly (500, never a false 204, never native)", () =>
 {
     var data = Path.Combine(tmpRoot, "s20-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
     var pth = BigFile(Path.Combine(data, "Movie.mkv"), 400000);
@@ -2964,7 +2963,7 @@ Test("S20 v1.0.9: entry removal failure is reported honestly (500, never a false
     Check("S20 tombstone intact for retry", EntryState(env.Reg, pth) == "deleted");
 });
 
-Test("S17 v1.0.9: alternate versions / extras siblings survive single-item purge (native delete-path trap avoided)", () =>
+Test("S17 alternate versions / extras siblings survive single-item purge (native delete-path trap avoided)", () =>
 {
     var data = Path.Combine(tmpRoot, "s17-" + Guid.NewGuid().ToString("N"));
     var movDir = Path.Combine(data, "Film (2021)"); Directory.CreateDirectory(movDir);
@@ -2982,7 +2981,7 @@ Test("S17 v1.0.9: alternate versions / extras siblings survive single-item purge
     Check("S17 alternate version + extra preserved", File.Exists(alt) && File.Exists(extra));
 });
 
-Test("S18 v1.0.9: nested container media enumerated recursively - real nested video archived, vouched nested stub preserved in mixed mode, no entry delete", () =>
+Test("S18 nested container media enumerated recursively - real nested video archived, vouched nested stub preserved in mixed mode, no entry delete", () =>
 {
     var data = Path.Combine(tmpRoot, "s18-" + Guid.NewGuid().ToString("N"));
     var folder = new FakeSeason(); folder.Id = Guid.NewGuid(); folder.Name = "Deep"; folder.Path = Path.Combine(data, "Deep"); Directory.CreateDirectory(folder.Path);
@@ -3014,7 +3013,7 @@ Test("S18 v1.0.9: nested container media enumerated recursively - real nested vi
         StubFormat.Inspect(nestedReal.Path).IsConfirmedStub && StubFormat.Inspect(nestedStub.Path).IsConfirmedStub);
 });
 
-Test("S21 v1.0.9: restored-descendant guard - unit level (probe-based) and through the real container-delete filter", () =>
+Test("S21 restored-descendant guard - unit level (probe-based) and through the real container-delete filter", () =>
 {
     var data = Path.Combine(tmpRoot, "s21-" + Guid.NewGuid().ToString("N"));
     var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
@@ -3064,7 +3063,7 @@ Test("S21 v1.0.9: restored-descendant guard - unit level (probe-based) and throu
     Check("S21 filter: reappeared media untouched, tombstones kept", File.Exists(e1.Path) && new FileInfo(e1.Path).Length == 400000 && EntryState(env.Reg, e1.Path) == "deleted" && EntryState(env.Reg, e2.Path) == "deleted");
 });
 
-Test("S25 v1.0.9: bulk fully-purged container - container entry removed entry-only (reuses the single-item clean-branch logic)", () =>
+Test("S25 bulk fully-purged container - container entry removed entry-only (reuses the single-item clean-branch logic)", () =>
 {
     var data = Path.Combine(tmpRoot, "s25-" + Guid.NewGuid().ToString("N"));
     var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
@@ -3093,7 +3092,7 @@ Test("S25 v1.0.9: bulk fully-purged container - container entry removed entry-on
     Check("S25 stubs purged + tombstoned", !File.Exists(e1.Path) && !File.Exists(e2.Path) && EntryState(env.Reg, e1.Path) == "deleted" && EntryState(env.Reg, e2.Path) == "deleted");
 });
 
-Test("S26 v1.0.9: bulk all-archived selection - every purged item's entry removed entry-only", () =>
+Test("S26 bulk all-archived selection - every purged item's entry removed entry-only", () =>
 {
     var data = Path.Combine(tmpRoot, "s26-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
     var p1 = BigFile(Path.Combine(data, "M1.mkv"), 400000);
@@ -3123,7 +3122,7 @@ Test("S26 v1.0.9: bulk all-archived selection - every purged item's entry remove
     Check("S26 files gone + tombstoned", !File.Exists(p1) && !File.Exists(p2) && EntryState(env.Reg, p1) == "deleted" && EntryState(env.Reg, p2) == "deleted");
 });
 
-Test("S22 v1.0.9: bulk tombstoned retry - leftover entry removed entry-only, never native, honest 204", () =>
+Test("S22 bulk tombstoned retry - leftover entry removed entry-only, never native, honest 204", () =>
 {
     var data = Path.Combine(tmpRoot, "s22-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
     var pth = BigFile(Path.Combine(data, "Movie.mkv"), 400000);
@@ -3150,7 +3149,7 @@ Test("S22 v1.0.9: bulk tombstoned retry - leftover entry removed entry-only, nev
     Check("S22 tombstone intact", EntryState(env.Reg, pth) == "deleted");
 });
 
-Test("S23 v1.0.9: bulk mixed - regular archives while the tombstoned selection member gets entry-only removal", () =>
+Test("S23 bulk mixed - regular archives while the tombstoned selection member gets entry-only removal", () =>
 {
     var data = Path.Combine(tmpRoot, "s23-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
     var pth1 = BigFile(Path.Combine(data, "Movie1.mkv"), 400000);
@@ -3179,7 +3178,7 @@ Test("S23 v1.0.9: bulk mixed - regular archives while the tombstoned selection m
         "st=" + r.Status + " next=" + r.NextCalled + " del=" + deletes.Count);
 });
 
-Test("S24 v1.0.9: bulk entry-removal failure reported honestly (200 with details, tombstone intact, never native)", () =>
+Test("S24 bulk entry-removal failure reported honestly (200 with details, tombstone intact, never native)", () =>
 {
     var data = Path.Combine(tmpRoot, "s24-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
     var pth = BigFile(Path.Combine(data, "Movie.mkv"), 400000);
@@ -3202,7 +3201,7 @@ Test("S24 v1.0.9: bulk entry-removal failure reported honestly (200 with details
     Check("S24 tombstone intact for retry", EntryState(env.Reg, pth) == "deleted");
 });
 
-Test("S27 v1.0.9: ClsGone is neutral - a tombstoned/file-gone child does not veto purging the remaining verified stubs (single container delete)", () =>
+Test("S27 ClsGone is neutral - a tombstoned/file-gone child does not veto purging the remaining verified stubs (single container delete)", () =>
 {
     var data = Path.Combine(tmpRoot, "s27-" + Guid.NewGuid().ToString("N"));
     var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
@@ -3234,7 +3233,7 @@ Test("S27 v1.0.9: ClsGone is neutral - a tombstoned/file-gone child does not vet
         "st=" + r.Status + " del=" + deletes.Count + " e1exists=" + File.Exists(e1.Path));
 });
 
-Test("S28 v1.0.9: bulk already-empty container - entry removed entry-only, consistent with individual deletion", () =>
+Test("S28 bulk already-empty container - entry removed entry-only, consistent with individual deletion", () =>
 {
     var data = Path.Combine(tmpRoot, "s28-" + Guid.NewGuid().ToString("N"));
     var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
@@ -3255,7 +3254,7 @@ Test("S28 v1.0.9: bulk already-empty container - entry removed entry-only, consi
     Check("S28 empty dir retained (no cleanup)", Directory.Exists(showDir));
 });
 
-Test("S29 v1.0.9: bulk fully-tombstoned container - entry removed entry-only, consistent with individual deletion", () =>
+Test("S29 bulk fully-tombstoned container - entry removed entry-only, consistent with individual deletion", () =>
 {
     var data = Path.Combine(tmpRoot, "s29-" + Guid.NewGuid().ToString("N"));
     var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
@@ -3284,7 +3283,7 @@ Test("S29 v1.0.9: bulk fully-tombstoned container - entry removed entry-only, co
     Check("S29 tombstones intact", EntryState(env.Reg, e1.Path) == "deleted" && EntryState(env.Reg, e2.Path) == "deleted");
 });
 
-Test("S30 v1.0.9: bulk equivalent of S27 - a gone child does not veto purging; stub+gone container removed entry-only via bulk", () =>
+Test("S30 bulk equivalent of S27 - a gone child does not veto purging; stub+gone container removed entry-only via bulk", () =>
 {
     var data = Path.Combine(tmpRoot, "s30-" + Guid.NewGuid().ToString("N"));
     var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
@@ -3316,7 +3315,7 @@ Test("S30 v1.0.9: bulk equivalent of S27 - a gone child does not veto purging; s
         "st=" + r.Status + " next=" + r.NextCalled + " del=" + deletes.Count);
 });
 
-Test("S34 v1.0.9: container inside an excluded path rides native delete - exclusions always win (same rule as files)", () =>
+Test("S34 container inside an excluded path rides native delete - exclusions always win (same rule as files)", () =>
 {
     var data = Path.Combine(tmpRoot, "s34-" + Guid.NewGuid().ToString("N"));
     var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
@@ -3346,7 +3345,7 @@ Test("S34 v1.0.9: container inside an excluded path rides native delete - exclus
     Check("S34 control: same container without exclusion -> ArchiveContainer", Evaluate(env2.Svc, http2, season.Id.ToString()).Kind == "ArchiveContainer");
 });
 
-Test("S35 v1.0.9: badge stash is never orphaned - cleanup runs even when a refresh replaced the picture (zero badge references)", () =>
+Test("S35 badge stash is never orphaned - cleanup runs even when a refresh replaced the picture (zero badge references)", () =>
 {
     var data = Path.Combine(tmpRoot, "s35-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
     var art = Path.Combine(data, "art.png");
@@ -3374,7 +3373,7 @@ Test("S35 v1.0.9: badge stash is never orphaned - cleanup runs even when a refre
     Check("S35 stash folder deleted despite zero badge references (never orphaned)", !Directory.Exists(folder));
 });
 
-Test("S31 v1.0.9: mixed container delete reports honestly - kept already-archived children are never a silent 204 (single-container path)", () =>
+Test("S31 mixed container delete reports honestly - kept already-archived children are never a silent 204 (single-container path)", () =>
 {
     var data = Path.Combine(tmpRoot, "s31-" + Guid.NewGuid().ToString("N"));
     var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
@@ -3425,7 +3424,7 @@ Test("S31 v1.0.9: mixed container delete reports honestly - kept already-archive
     Check("S31 zero-action nothing deleted", deletes.Count == 0 && StubFormat.Inspect(e3.Path).IsConfirmedStub);
 });
 
-Test("S32 v1.0.9: bulk container selection with kept already-archived children reports honestly (200), never a silent clean 204", () =>
+Test("S32 bulk container selection with kept already-archived children reports honestly (200), never a silent clean 204", () =>
 {
     var data = Path.Combine(tmpRoot, "s32-" + Guid.NewGuid().ToString("N"));
     var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
@@ -3450,7 +3449,7 @@ Test("S32 v1.0.9: bulk container selection with kept already-archived children r
     Check("S32 regular archived, stub kept", StubFormat.Inspect(e1.Path).IsConfirmedStub && StubFormat.Inspect(e2.Path).IsConfirmedStub);
 });
 
-Test("S33 v1.0.9: reconciliation never writes over a corruption-quarantined registry (history + journal evidence preserved)", () =>
+Test("S33 reconciliation never writes over a corruption-quarantined registry (history + journal evidence preserved)", () =>
 {
     var data = Path.Combine(tmpRoot, "s33-" + Guid.NewGuid().ToString("N"));
     Directory.CreateDirectory(data);
@@ -4072,7 +4071,7 @@ Test("crash recovery shares the per-file lock (never fights an active op)", () =
     Check("reconcile162 journal cleared once free", StubJournal.Load(data).Count == 0);
 });
 
-// ================= consolidated fixes (six regressions) =================
+// ================= filter, identity & badge regressions =================
 
 (StubService Svc, bool NextCalled, int Status, object Result) RunFilterDelete(StubService svc, HttpContext http, string method = "DELETE")
 {
@@ -4469,7 +4468,7 @@ Test("badge163d pending cleanup resolves when the item leaves the library (no fo
     Check("badge163d vanished item: stash dropped", !Directory.Exists(StubBadge.ImagesFolder(data, movie.Id.ToString())));
 });
 
-// ================= corrections (three regressions) =================
+// ================= probe, identity & badge regressions =================
 
 Test("fs164 disconnected storage is never a confirmed absence (probe + native-delete protection)", () =>
 {
@@ -5027,7 +5026,7 @@ Test("BM166i all-archived duplicate ids -> purged ONCE, second occurrence dedupe
         && BulkStatus(res) == 200 && BulkText(res).Contains("same file already handled"), BulkText(res));
 });
 
-// ================= Seerr fallback extended to TV + anime =================
+// ================= Seerr fallback for TV + anime =================
 // Movies keep the title-level behaviour; episodes (TV/anime) request the SPECIFIC
 // season, deduped season-level, whole-season re-acquisition always stated, placeholder
 // never removed when the season is unverifiable. Disposable media throughout.
@@ -5237,12 +5236,12 @@ Test("SR167k anime episode (Seerr/Sonarr treat anime as TV) -> season request wo
     Check("SR167k whole-season caveat stated", (msg ?? "").Contains("whole season"), msg);
 });
 
-// ============ pre-release cleanup ============
-// Full-tree review findings, pinned: (a) season dedupe ignored object-form request
+// ============ Seerr season/dedupe regressions ============
+// Pinned regressions: (a) season dedupe ignored object-form request
 // seasons; (b) the episode Seerr retry could not resolve its own identity when
 // re-monitor is off; (c) the bulk dedupe key is now the NORMALIZED path.
 
-Test("SR168a sweep: season dedupe matches object-form seasons too (ParseSeasons shapes)", () =>
+Test("SR168a season dedupe matches object-form seasons too (ParseSeasons shapes)", () =>
 {
     List<Newtonsoft.Json.Linq.JObject> Ls(params string[] js) => js.Select(x => Newtonsoft.Json.Linq.JObject.Parse(x)).ToList();
     Check("SR168a object-form live season request covers (was the gap)",
@@ -5254,7 +5253,7 @@ Test("SR168a sweep: season dedupe matches object-form seasons too (ParseSeasons 
         SeerrClient.HasLiveRequestForSeason(Ls("{\"seasons\":[\"x\"]}"), 1));
 });
 
-Test("SR168b sweep: episode Seerr retry resolves its own identity with re-monitor off", () =>
+Test("SR168b episode Seerr retry resolves its own identity with re-monitor off", () =>
 {
     var (env, ep, reg, pth) = SeerrEpEnv(Path.Combine(tmpRoot, "sr168b-" + Guid.NewGuid().ToString("N")), "Show Sweep", "3001", 1, "opSS", state: "awaiting-restoration", writeStub: false, extra: c => c.RemonitorOnUnstub = false);
     var bodies = new List<string>(); var posts = new List<string>();
@@ -5264,7 +5263,7 @@ Test("SR168b sweep: episode Seerr retry resolves its own identity with re-monito
     Check("SR168b retry POSTs the season request (opItem self-resolved)", ok && posts.Count == 1 && jo != null && (int)jo["mediaId"] == 3001 && (int)jo["seasons"][0] == 1, msg + " " + string.Join("|", bodies));
 });
 
-Test("SR168d sweep: shared multi-episode file never rides the Seerr PLAYBACK fallback either", () =>
+Test("SR168d shared multi-episode file never rides the Seerr PLAYBACK fallback either", () =>
 {
     var (env, ep, reg, pth) = SeerrEpEnv(Path.Combine(tmpRoot, "sr168d-" + Guid.NewGuid().ToString("N")), "Show Shared", "4001", 1, "opSHD");
     reg.Mutate(ep.Id.ToString(), x => x.SonarrSharedFile = true);
@@ -5275,7 +5274,7 @@ Test("SR168d sweep: shared multi-episode file never rides the Seerr PLAYBACK fal
     Check("SR168d shared file refused at play + placeholder untouched", !ok && posts.Count == 0 && File.Exists(pth) && StubFormat.Inspect(pth).IsConfirmedStub && (msg ?? "").Contains("stub stays"), msg);
 });
 
-Test("SR168c sweep: bulk dedupe key is the normalized path (spelling-safe)", () =>
+Test("SR168c bulk dedupe key is the normalized path (spelling-safe)", () =>
 {
     var f = Path.Combine(tmpRoot, "sr168c-" + Guid.NewGuid().ToString("N") + ".mkv");
     File.WriteAllBytes(f, new byte[16]);
@@ -5290,15 +5289,15 @@ Test("SR168c sweep: bulk dedupe key is the normalized path (spelling-safe)", () 
         Check("SR168c case-sensitive FS: different spelling -> distinct dedupe keys", n1 != n2, n1 + " | " + n2);
 });
 
-// ============ corrections ============
-// Five findings verified against 6d9e898 and pinned: (1) batch authorization reaches the
+// ============ Seerr identity & purge regressions ============
+// Pinned regressions: (1) batch authorization reaches the
 // archived children AND PurgeItemForUser re-checks itself; (2) purge-only mode must be
 // positively established (protected/skipped/unverifiable children veto it); (3) episodes
 // never ride their own TMDB id; (4) the Seerr identity is persisted before the placeholder
 // is removed (retry survives a dropped item; tombstone Reacquire gets the Seerr fallback);
 // (5) the shared-file verdict is FRESH at every Seerr restore gate.
 
-Test("SR169a sweep2: an episode NEVER rides its own TMDB id - the parent series decides", () =>
+Test("SR169a an episode NEVER rides its own TMDB id - the parent series decides", () =>
 {
     var (env, ep, reg, pth) = SeerrEpEnv(Path.Combine(tmpRoot, "sr169a-" + Guid.NewGuid().ToString("N")), "Show Epgtmdb", "5001", 1, "opSA9");
     ep.ProviderIds = new Dictionary<string, string> { ["Tmdb"] = "9999" }; // the episode's OWN tmdb id - must be ignored
@@ -5310,7 +5309,7 @@ Test("SR169a sweep2: an episode NEVER rides its own TMDB id - the parent series 
         ok && posts.Count == 1 && jo != null && (int)jo["mediaId"] == 5001 && (int)jo["seasons"][0] == 1, msg + " " + string.Join("|", bodies));
 });
 
-Test("SR169b sweep2: Seerr identity persisted before removal - the season retry works after Jellyfin drops the item", () =>
+Test("SR169b Seerr identity persisted before removal - the season retry works after Jellyfin drops the item", () =>
 {
     var data = Path.Combine(tmpRoot, "sr169b-" + Guid.NewGuid().ToString("N"));
     var gone = false;
@@ -5345,7 +5344,7 @@ Test("SR169b sweep2: Seerr identity persisted before removal - the season retry 
     Check("SR169b retry WITHOUT the item still re-requests the season (persisted identity)", ok2 && posts.Count == 1 && jo != null && (int)jo["mediaId"] == 5002 && (int)jo["seasons"][0] == 1, m2 + " " + string.Join("|", bodies));
 });
 
-Test("SR169c sweep2: movie identity persisted before removal - the retry re-requests the title after the item drops", () =>
+Test("SR169c movie identity persisted before removal - the retry re-requests the title after the item drops", () =>
 {
     var data = Path.Combine(tmpRoot, "sr169c-" + Guid.NewGuid().ToString("N"));
     Directory.CreateDirectory(data);
@@ -5374,7 +5373,7 @@ Test("SR169c sweep2: movie identity persisted before removal - the retry re-requ
     Check("SR169c retry without the item re-requests the MOVIE title via Seerr (persisted tmdb)", okR && posts.Count == 1 && jo != null && (string)jo["mediaType"] == "movie" && (int)jo["mediaId"] == 7777, mR + " " + string.Join("|", bodies));
 });
 
-Test("SR169d sweep2: tombstone Reacquire uses the agreed Seerr fallback (episode season + purged movie after the item drops)", () =>
+Test("SR169d tombstone Reacquire uses the agreed Seerr fallback (episode season + purged movie after the item drops)", () =>
 {
     // episode tombstone, item still in the library: Seerr season request, state -> re-requested
     var (env, ep, reg, pth) = SeerrEpEnv(Path.Combine(tmpRoot, "sr169d1-" + Guid.NewGuid().ToString("N")), "Show Tomb", "6001", 1, "opST", state: "deleted", writeStub: false);
@@ -5416,7 +5415,7 @@ Test("SR169d sweep2: tombstone Reacquire uses the agreed Seerr fallback (episode
     Check("SR169d state re-requested", EntryState(e2.Reg, pth2) == "re-requested", EntryState(e2.Reg, pth2) ?? "null");
 });
 
-Test("SR169e sweep2: the shared-file verdict is FRESH - a stale 'not shared' copy never greenlights Seerr", () =>
+Test("SR169e the shared-file verdict is FRESH - a stale 'not shared' copy never greenlights Seerr", () =>
 {
     var data = Path.Combine(tmpRoot, "sr169e-" + Guid.NewGuid().ToString("N"));
     Directory.CreateDirectory(data);
@@ -5448,7 +5447,7 @@ Test("SR169e sweep2: the shared-file verdict is FRESH - a stale 'not shared' cop
     Check("SR169e state still stubbed", EntryState(reg, pth) == "stubbed", EntryState(reg, pth) ?? "null");
 });
 
-Test("SR169f sweep2: a vouched stub the user cannot delete is never purged by a container batch - and vetoes purge-only mode", () =>
+Test("SR169f a vouched stub the user cannot delete is never purged by a container batch - and vetoes purge-only mode", () =>
 {
     var data = Path.Combine(tmpRoot, "sr169f-" + Guid.NewGuid().ToString("N"));
     var showDir = Path.Combine(data, "Show Auth"); Directory.CreateDirectory(showDir);
@@ -5476,7 +5475,7 @@ Test("SR169f sweep2: a vouched stub the user cannot delete is never purged by a 
     Check("SR169f E2 untouched", File.Exists(e2.Path) && EntryState(env.Reg, e2.Path) == "stubbed");
 });
 
-Test("SR169g sweep2: PurgeItemForUser never relies solely on the caller - access + CanDelete re-checked, fail closed", () =>
+Test("SR169g PurgeItemForUser never relies solely on the caller - access + CanDelete re-checked, fail closed", () =>
 {
     var data = Path.Combine(tmpRoot, "sr169g-" + Guid.NewGuid().ToString("N"));
     Directory.CreateDirectory(data);
@@ -5498,7 +5497,7 @@ Test("SR169g sweep2: PurgeItemForUser never relies solely on the caller - access
     Check("SR169g the authorized user still purges (tombstoned)", okD && !File.Exists(pth) && EntryState(envA.Reg, pth) == "deleted", mD);
 });
 
-Test("SR169h sweep2: protected regular videos veto purge-only mode - container + bulk keep the stubs", () =>
+Test("SR169h protected regular videos veto purge-only mode - container + bulk keep the stubs", () =>
 {
     // container: vouched stub + unwatched regular (RequireWatched on) -> stub KEPT
     var data = Path.Combine(tmpRoot, "sr169h-" + Guid.NewGuid().ToString("N"));
@@ -5537,7 +5536,7 @@ Test("SR169h sweep2: protected regular videos veto purge-only mode - container +
     Check("SR169h bulk: protected regular vetoes purge-only -> stub KEPT", BulkStatus(res) == 200 && BulkText(res).Contains("KEPT") && File.Exists(mvStub.Path) && EntryState(e2b.Reg, mvStub.Path) == "stubbed", BulkText(res));
 });
 
-Test("SR169i sweep2: same-file dedupe inside an all-archived container is NOT a mixed selection - purges exactly once", () =>
+Test("SR169i same-file dedupe inside an all-archived container is NOT a mixed selection - purges exactly once", () =>
 {
     var data = Path.Combine(tmpRoot, "sr169i-" + Guid.NewGuid().ToString("N"));
     var showDir = Path.Combine(data, "Show Dup"); Directory.CreateDirectory(showDir);
@@ -5571,14 +5570,14 @@ Test("SR169i sweep2: same-file dedupe inside an all-archived container is NOT a 
         && env.Reg.FindByItem(e2.Id.ToString())?.State == "stubbed");
 });
 
-// ============ remaining defects, verified + pinned ============
+// ============ Sonarr identity & fail-closed regressions ============
 // (1) Direct Sonarr restoration must work after Jellyfin drops the episode AND Sonarr drops
 // its file record: the RECORDED identity (series boundary + SxxEyy numbers) stands in for the
 // gone item - fail closed when the recorded numbers are missing or contradicted.
 // (2) FreshSharedVerdict must distinguish a FAILED Sonarr lookup from a verified non-shared
 // result: a swallowed exception never passes as successful verification (fail closed).
 
-Test("SR170a r5: Unarchive re-marks Sonarr after the Jellyfin item drops (no file record - recorded identity)", () =>
+Test("SR170a Unarchive re-marks Sonarr after the Jellyfin item drops (no file record - recorded identity)", () =>
 {
     var data = Path.Combine(tmpRoot, "sr170a-" + Guid.NewGuid().ToString("N"));
     var showDir = Path.Combine(data, "Show R5"); Directory.CreateDirectory(showDir);
@@ -5620,7 +5619,7 @@ Test("SR170a r5: Unarchive re-marks Sonarr after the Jellyfin item drops (no fil
     Check("SR170a state awaiting-restoration throughout", EntryState(reg, pth) == "awaiting-restoration", EntryState(reg, pth) ?? "null");
 });
 
-Test("SR170b r5: contradicted or unparseable recorded identity fails closed (item gone, no file record)", () =>
+Test("SR170b contradicted or unparseable recorded identity fails closed (item gone, no file record)", () =>
 {
     var data = Path.Combine(tmpRoot, "sr170b-" + Guid.NewGuid().ToString("N"));
     var showDir = Path.Combine(data, "Show R5B"); Directory.CreateDirectory(showDir);
@@ -5651,7 +5650,7 @@ Test("SR170b r5: contradicted or unparseable recorded identity fails closed (ite
         !ok2 && (m2 ?? "").Contains("NOT accepted") && puts.Count == 0, m2);
 });
 
-Test("SR170c r5: tombstone Reacquire succeeds after the item drops (recorded identity, no file record)", () =>
+Test("SR170c tombstone Reacquire succeeds after the item drops (recorded identity, no file record)", () =>
 {
     var data = Path.Combine(tmpRoot, "sr170c-" + Guid.NewGuid().ToString("N"));
     var showDir = Path.Combine(data, "Show R5C"); Directory.CreateDirectory(showDir);
@@ -5679,7 +5678,7 @@ Test("SR170c r5: tombstone Reacquire succeeds after the item drops (recorded ide
     Check("SR170c state committed re-requested", reg.FindByItem(id).State == "re-requested", reg.FindByItem(id)?.State ?? "null");
 });
 
-Test("SR170d r5: a FAILED Sonarr lookup is never a verified non-shared verdict (fail closed; reachable clean = proceed)", () =>
+Test("SR170d a FAILED Sonarr lookup is never a verified non-shared verdict (fail closed; reachable clean = proceed)", () =>
 {
     var tvJson = "{\"title\":\"Show R5D\",\"mediaStatus\":5,\"requests\":[],\"seasons\":[{\"seasonNumber\":1,\"status\":5}]}";
     // FAILED lookup: Sonarr answers 500 -> verdict UNKNOWN -> Seerr refuses, stub stays
@@ -5711,7 +5710,7 @@ Test("SR170d r5: a FAILED Sonarr lookup is never a verified non-shared verdict (
         ok2 && posts2.Count == 1 && jo != null && (int)jo["mediaId"] == 5102 && (int)jo["seasons"][0] == 1, msg2 + " " + string.Join("|", bodies2));
 });
 
-// ================= public compatibility pass =================
+// ================= platform & public-surface compatibility =================
 
 Test("H17 settings page API base survives reverse-proxy base paths", () =>
 {
@@ -5909,7 +5908,7 @@ Test("CP4/CP5 Moonfin hints host-derived, build scripts free of machine defaults
     try { Directory.Delete(dir, true); } catch { }
 });
 
-// ================= acceptance round: badge gating, honest notices, batch caches =================
+// ================= badge gating, honest notices, batch caches =================
 
 string PngArt(string path)
 {
@@ -6277,7 +6276,7 @@ int PageNum(string q)
     return int.Parse(j < 0 ? s : s.Substring(0, j));
 }
 
-// ================= acceptance: batch-scoped caches, Mutate identity, notice corrections =================
+// ================= batch-scoped caches, Mutate identity, notice corrections =================
 Test("SW9a batch provider caches belong to the batch's own async flow (concurrent batches never share; non-batch paths always read fresh)", () =>
 {
     var data = Path.Combine(tmpRoot, "sw9a-" + Guid.NewGuid().ToString("N"));
@@ -6425,7 +6424,7 @@ Test("SW9c restore sentence follows the play-to-restore flag only (both directio
     env.Svc.ResweepRestoreSentences();
     Check("SW9c provider config gone: sentence UNCHANGED (self-qualifying)", it.Overview == want, it.Overview);
     Check("SW9c notice path made ZERO provider calls", providerCalls == 0, "calls=" + providerCalls);
-    // ---- RC-era legacy wording: upgraded to the fixed sentence, user text kept ----
+    // ---- legacy wording upgraded to the fixed sentence; user text kept ----
     it.Overview = StubService.OverviewNotice + StubService.LegacyPlayRestoreNotice + "user text";
     env.Svc.ResweepRestoreSentences();
     Check("SW9c legacy promise upgraded to the fixed sentence", it.Overview == want, it.Overview);
