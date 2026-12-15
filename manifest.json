@@ -9,11 +9,11 @@
     "versions": [
       {
         "version": "1.1.0.0",
-        "changelog": "Fix container delete cleanup: after a fully archived series/season is purged, or when a container is already empty, the delete now falls through to Jellyfin's native container deletion (no 3rd delete / no 409). Safety-preserved for mixed, skipped, failed, pending, or unresolved cases. Container classification covers all supported video types (episodes, movies, videos, home videos). Filesystem safety blocks native fall-through when real/unknown/unindexed files or unresolved registry entries remain (conservative retention preferred over deleting unrelated content).",
+        "changelog": "Bug-fix and hardening release. Container deletes are entry-only end to end: fully archived, empty or fully-tombstoned seasons/series have their library entries removed with NO native file deletion (purged container directories are deliberately retained); tombstoned/missing-file retries are entry-only and never fall through to native; container batches report honestly (kept already-archived children are never a silent success); exclusion precedence is unified - excluded paths and non-archivable kinds ride the normal Jellyfin delete, single and bulk alike; registry/journal commits are flushed to disk before the atomic rename, reconciliation never writes over a corruption-quarantined registry and crash-recovery evidence is preserved; badge stash cleanup can no longer be orphaned; honest unarchive-retry wording. 943-check regression suite in CI on Windows and Linux.",
         "targetAbi": "12.4.0.0",
         "sourceUrl": "https://github.com/thatsage/jellyfin-archive-on-delete/releases/download/v1.1.0/ArchiveOnDelete_1.1.0.0.zip",
-        "checksum": "17a76ed93db6eccd05d3acc21a1af34e",
-        "timestamp": "2026-12-15T18:13:07Z"
+        "checksum": "8bce453f57600175b4064e0a9e0191a0",
+        "timestamp": "2026-12-15T20:30:58Z"
       },
       {
         "version": "1.0.0.0",
