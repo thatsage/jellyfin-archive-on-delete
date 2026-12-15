@@ -5,7 +5,7 @@ name: regression suite
 # ubuntu-latest additionally exercises the real POSIX filesystem: case-sensitive
 # paths (CP6) and non-root permission failures (CP7); windows-latest the ignore-case
 # semantics. This is regression coverage, NOT full Docker integration testing (see
-# README "Linux / Docker" for the optional manual smoke procedure).
+# docs/DEVELOPER.md "Optional Docker smoke test" for the manual smoke procedure).
 on:
   push:
     branches: [main]

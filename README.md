@@ -42,11 +42,11 @@ handles this for you).
 | Action | Result |
 | --- | --- |
 | Delete a title | File becomes a ~3 kB stub; space freed, item and history stay |
-| Delete an archived title again | The archived stub is removed after verification and the library entry is deleted (a deletion record remains — still re-requestable); real media is never removed by accident |
+| Delete an archived title again | The archived stub is removed after verification and the library entry is deleted (a deletion record remains — still re-requestable); real media is protected from accidental deletion |
 | Delete a season or series | Batch: every eligible episode is archived; a fully archived season/series has its stubs removed and its entry deleted on the second delete (histories and deletion records stay). Mixed selections keep everything |
 | Bulk / multi-select delete | Same per-file rules and batch behaviour |
 | Delete inside an excluded library | Normal Jellyfin delete |
-| Delete on storage the server cannot reach | Refused, never executed |
+| Delete on storage the server cannot reach | Refused, not executed |
 
 Cleared directories are intentionally retained: the plugin does not remove directories or unrelated
 files. In testing, empty or leftover directories were not re-indexed by normal library scans.
