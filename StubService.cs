@@ -2657,56 +2657,34 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
     /// directories for video items - and removes them recursively).</summary>
     private static readonly DeleteOptions EntryOnlyDelete = new DeleteOptions { DeleteFileLocation = false };
 
-    /// <summary>Remove one already-purged library entry (no filesystem operation). Used by the
-    /// single-item purge path so a purged item needs no third delete.</summary>
-    public void RemoveEntryOnly(BaseItem item)
+    /// <summary>Remove one already-purged library entry WITHOUT any filesystem operation.
+    /// Used by the single-item purge path and by tombstoned retries. Verified against the
+    /// installed server (JF13 assemblies) and Jellyfin source (master/10.11/10.10):
+    /// DeleteItem with DeleteFileLocation=false performs the normal entry cleanup -
+    /// recursive-descendant DB removal with per-child ItemRemoved events, internal
+    /// metadata-path cleanup (data dir only, never the media tree) - and skips ALL
+    /// media-file/directory deletion. For a container the cascade covers every
+    /// descendant, so no explicit child loop is needed (and none is done).
+    /// Returns false (entry kept, honest) when the item's file is present (reappeared -
+    /// never discard an entry whose media is back) or when the delete throws.</summary>
+    public bool RemoveEntryOnly(BaseItem item)
     {
-        if (item == null) return;
-        try { _library.DeleteItem(item, EntryOnlyDelete); }
-        catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: entry-only delete failed for '{Name}' - entry kept", item.Name); }
-    }
-
-    /// <summary>Remove the library entries of a fully purged container (all descendant entries,
-    /// then the container itself) WITHOUT any filesystem deletion, then best-effort remove
-    /// directories that became truly empty (non-recursive only - files are never touched).
-    /// This is the container counterpart of RemoveEntryOnly: no third delete, no recursive
-    /// sweep, no dependence on native delete-path resolution.</summary>
-    public void RemovePurgedContainerEntries(BaseItem container)
-    {
-        if (container == null) return;
+        if (item == null) return false;
         try
         {
-            var query = new InternalItemsQuery { Recursive = true, ParentId = container.Id };
-            // Series containers span seasons: enumerate every descendant entry, not just videos.
-            if (container is Series) query.AncestorIds = new[] { container.Id };
-            var descendants = _library.GetItemList(query) ?? new List<BaseItem>();
-            foreach (var child in descendants)
-                try { if (child != null) _library.DeleteItem(child, EntryOnlyDelete); }
-                catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: entry-only delete failed for child '{Name}'", child?.Name); }
-            _library.DeleteItem(container, EntryOnlyDelete);
+            if (!string.IsNullOrEmpty(item.Path) && File.Exists(item.Path))
+            {
+                _log.LogInformation("Archive on Delete: '{Name}' has a file at its path again - library entry kept", item.Name);
+                return false;
+            }
+            _library.DeleteItem(item, EntryOnlyDelete);
+            return true;
         }
         catch (Exception ex)
         {
-            _log.LogWarning(ex, "Archive on Delete: container entry removal failed for '{Name}' - entries kept", container.Name);
-            return;
+            _log.LogWarning(ex, "Archive on Delete: entry-only delete failed for '{Name}' - entry kept", item.Name);
+            return false;
         }
-        TryRemoveEmptyDirectories(container.Path);
-    }
-
-    /// <summary>Post-order best-effort removal of TRULY empty directories only
-    /// (Directory.Delete non-recursive). Any file - stub, sidecar, unrelated - keeps its
-    /// directory alive. Never deletes a file.</summary>
-    private static void TryRemoveEmptyDirectories(string dir)
-    {
-        try { if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return; } catch { return; }
-        string[] subs;
-        try { subs = Directory.GetDirectories(dir); } catch { return; }
-        foreach (var sub in subs) TryRemoveEmptyDirectories(sub);
-        try
-        {
-            if (Directory.GetFileSystemEntries(dir).Length == 0) Directory.Delete(dir, false);
-        }
-        catch { }
     }
 
     // classification outcomes (Batch mode

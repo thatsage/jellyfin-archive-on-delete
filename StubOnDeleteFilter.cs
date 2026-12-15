@@ -66,7 +66,7 @@ public class StubOnDeleteFilter : IAsyncActionFilter
     private static readonly Regex BulkDeleteRoute =
         new(@"^/Items/?$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-    private enum VerdictKind { NotApplicable, Stub, Refused, Indeterminate, Purge, ArchiveContainer }
+    private enum VerdictKind { NotApplicable, Stub, Refused, Indeterminate, Purge, ArchiveContainer, EntryRemove }
     private sealed class Verdict
     {
         public VerdictKind Kind;
@@ -141,6 +141,21 @@ public class StubOnDeleteFilter : IAsyncActionFilter
                 { StatusCode = StatusCodes.Status500InternalServerError };
                 return;
 
+            case VerdictKind.EntryRemove:
+                // Tombstoned retry: entry-only removal, never native fall-through.
+                if (svc.RemoveEntryOnly(verdict.Item))
+                {
+                    log.LogInformation("Archive on Delete: tombstoned item '{Name}' - leftover entry removed (entry-only)", verdict.Name);
+                    context.Result = new StatusCodeResult(StatusCodes.Status204NoContent);
+                }
+                else
+                {
+                    log.LogWarning("Archive on Delete: tombstoned item '{Name}' - entry removal did not complete; entry kept", verdict.Name);
+                    context.Result = new ObjectResult("Archive on Delete: the library entry for '" + verdict.Name + "' could not be removed - kept. Retry the delete.")
+                    { StatusCode = StatusCodes.Status500InternalServerError };
+                }
+                return;
+
             case VerdictKind.Purge:
                 // A verified archive purges here - the purge
                 // logic re-verifies signature + op-id under the per-file lock and tombstones the
@@ -155,9 +170,19 @@ public class StubOnDeleteFilter : IAsyncActionFilter
                         // (DeleteFileLocation=false): Jellyfin's own delete resolves delete paths
                         // that can include the containing directory, so we never hand a purged item
                         // to native file-removing delete. No filesystem operation happens here.
-                        log.LogInformation("Archive on Delete: repeat delete on verified archive '{Name}' - purged (tombstoned, re-requestable), entry removed", verdict.Name);
-                        svc.RemoveEntryOnly(verdict.Item);
-                        context.Result = new StatusCodeResult(StatusCodes.Status204NoContent);
+                        if (svc.RemoveEntryOnly(verdict.Item))
+                        {
+                            log.LogInformation("Archive on Delete: repeat delete on verified archive '{Name}' - purged (tombstoned, re-requestable), entry removed", verdict.Name);
+                            context.Result = new StatusCodeResult(StatusCodes.Status204NoContent);
+                        }
+                        else
+                        {
+                            // Purge succeeded (tombstoned) but the entry stayed - report honestly.
+                            // A retry is safe: the tombstoned/missing-file path removes the entry entry-only.
+                            log.LogWarning("Archive on Delete: '{Name}' purged but entry removal did not complete - entry kept; retry the delete to finish", verdict.Name);
+                            context.Result = new ObjectResult("Archive on Delete: '" + verdict.Name + "' was purged (tombstoned, re-requestable) but its library entry could not be removed - entry kept. Retry the delete to finish.")
+                            { StatusCode = StatusCodes.Status500InternalServerError };
+                        }
                         return;
                     }
                     else
@@ -219,9 +244,20 @@ public class StubOnDeleteFilter : IAsyncActionFilter
                         // no native recursive delete, no filesystem sweep. Truly-empty
                         // directories are removed best-effort (non-recursive); any remaining
                         // file (stub residue, sidecar, unrelated) keeps its directory alive.
-                        log.LogInformation("Archive on Delete: '{Name}' container clean ({A} archived, {Pu} purged) - entries removed (entry-only)", cname, a, pu);
-                        svc.RemovePurgedContainerEntries(verdict.Item);
-                        context.Result = new StatusCodeResult(StatusCodes.Status204NoContent);
+                        if (svc.RemoveEntryOnly(verdict.Item))
+                        {
+                            // Verified: DeleteFileLocation=false cascades the DB-entry removal to
+                            // every recursive descendant with per-child ItemRemoved events and does
+                            // normal internal-metadata cleanup; NO media file is ever deleted here.
+                            log.LogInformation("Archive on Delete: '{Name}' container clean ({A} archived, {Pu} purged) - entries removed (entry-only, descendant cascade)", cname, a, pu);
+                            context.Result = new StatusCodeResult(StatusCodes.Status204NoContent);
+                        }
+                        else
+                        {
+                            log.LogWarning("Archive on Delete: '{Name}' clean batch but container entry removal failed - entry kept; retry the delete", cname);
+                            context.Result = new ObjectResult("Archive on Delete: '" + cname + "' was fully processed but its library entries could not be removed - kept. Retry the delete to finish.")
+                            { StatusCode = StatusCodes.Status500InternalServerError };
+                        }
                         return;
                     }
                     if (nothingManaged)
@@ -540,7 +576,15 @@ public class StubOnDeleteFilter : IAsyncActionFilter
         // fall through to the native delete; uncertainty fails closed (delete refused).
         var fs = ArchiveFileProbe.Probe(path);
         if (fs == ArchiveFileState.VerifiedMissing)
-            return new Verdict(VerdictKind.NotApplicable); // record-only delete, core handles
+        {
+            // Tombstoned retry (we purged this item before): NEVER hand it to the native
+            // delete - its delete-path resolution could sweep the containing directory.
+            // Remove the leftover entry entry-only instead; the tombstone stays for re-request.
+            var tEntry = svc.FindEntry(itemId);
+            if (tEntry != null && string.Equals(tEntry.State, "deleted", StringComparison.OrdinalIgnoreCase))
+                return new Verdict(VerdictKind.EntryRemove, item.Name, path, itemId).WithItem(item);
+            return new Verdict(VerdictKind.NotApplicable); // record-only delete (file genuinely absent, not ours), core handles
+        }
         if (fs == ArchiveFileState.Uncertain)
             return new Verdict(VerdictKind.Indeterminate, item.Name, path, itemId,
                 "Archive on Delete cannot verify the file at the recorded path (storage inaccessible or state uncertain) - delete aborted to protect it. Check the drive/network and retry.", status: 500);

@@ -455,7 +455,7 @@ Test("R6 second delete of a verified archive purges it (tombstone, re-requestabl
     Check("R6 tombstoned (re-requestable)", EntryState(e2.Reg, pth) == "deleted", EntryState(e2.Reg, pth) ?? "null");
     Check("R6 registry record retained", e2.Reg.FindByItem(id) != null);
 });
-Test("R7 admin purge tombstones; a delete after purge falls through (no file)", () =>
+Test("R7 admin purge tombstones; a delete after purge removes the leftover entry entry-only (never native)", () =>
 {
     var data = Path.Combine(tmpRoot, "r7-" + Guid.NewGuid().ToString("N"));
     Directory.CreateDirectory(data);
@@ -473,7 +473,7 @@ Test("R7 admin purge tombstones; a delete after purge falls through (no file)", 
     Check("R7 double purge refused", !ok2);
     var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
     var v = Evaluate(e2.Svc, http, item.Id.ToString());
-    Check("R7 delete after purge falls through (no file)", v.Kind == "NotApplicable", v.Kind);
+    Check("R7 delete after purge -> EntryRemove verdict (tombstoned retry never falls through to native)", v.Kind == "EntryRemove", v.Kind);
 });
 Test("R8 unwatched + RequireWatched -> Refused 409, file kept", () =>
 {
@@ -2629,13 +2629,12 @@ Test("S10 v1.0.9: fully archived season second delete purges stubs + removes ent
     var http2 = MakeHttpContext(env.Svc, "/Items/" + season.Id, "DELETE", userId: env.User.Id);
     var r2 = RunFilterDelete(env.Svc, http2, "DELETE");
     Check("S10 second delete 204, no native fall-through", r2.Status == 204 && !r2.NextCalled, "st=" + r2.Status + " next=" + r2.NextCalled);
-    Check("S10 entries removed entry-only (episodes + season, DeleteFileLocation=false)",
-        deletes.Count == 3 && delOpts.All(o => !o.DeleteFileLocation)
-        && deletes.Select(x => x.Id).ToHashSet().SetEquals(new[] { e1.Id, e2.Id, season.Id }),
+    Check("S10 season entry removed entry-only (Jellyfin cascades descendants; DeleteFileLocation=false)",
+        deletes.Count == 1 && deletes[0].Id == season.Id && !delOpts[0].DeleteFileLocation,
         "deletes=" + deletes.Count);
     Check("S10 stubs purged on disk", !File.Exists(e1.Path) && !File.Exists(e2.Path));
     Check("S10 registry entries tombstoned", EntryState(env.Reg, e1.Path) == "deleted" && EntryState(env.Reg, e2.Path) == "deleted");
-    Check("S10 show dir removed (became empty)", !Directory.Exists(showDir));
+    Check("S10 empty show dir kept (no filesystem cleanup at all)", Directory.Exists(showDir));
 });
 
 Test("S11 v1.0.9: already-empty container entry-only delete, not 409", () =>
@@ -2656,7 +2655,7 @@ Test("S11 v1.0.9: already-empty container entry-only delete, not 409", () =>
     var http = MakeHttpContext(env.Svc, "/Items/" + season.Id, "DELETE", userId: env.User.Id);
     var r = RunFilterDelete(env.Svc, http, "DELETE");
     Check("S11 empty container: 204 + entry-only delete, no native fall-through", r.Status == 204 && !r.NextCalled && deletes.Count == 1 && deletes[0].Id == season.Id && !delOpts[0].DeleteFileLocation, "st=" + r.Status + " next=" + r.NextCalled + " del=" + deletes.Count);
-    Check("S11 show dir removed (empty)", !Directory.Exists(showDir));
+    Check("S11 empty show dir kept (no filesystem cleanup at all)", Directory.Exists(showDir));
 });
 
 Test("S12 v1.0.9: mixed container (archived + real episode skipped by safety rule) keeps container - no fall-through", () =>
@@ -2712,8 +2711,8 @@ Test("V110a v1.0.9: Folder-container with movie child archives then purge+entry-
     Check("V110a movie stubbed", StubFormat.Inspect(mv.Path).IsConfirmedStub);
     var http2 = MakeHttpContext(env.Svc, "/Items/" + folder.Id, "DELETE", apiKey: true);
     var r2 = RunFilterDelete(env.Svc, http2, "DELETE");
-    Check("V110a second delete purged + entries removed entry-only", r2.Status == 204 && !r2.NextCalled && deletes.Count == 2 && deletes.Select(x=>x.Id).ToHashSet().SetEquals(new[]{ mv.Id, folder.Id }), "st=" + r2.Status + " del=" + deletes.Count);
-    Check("V110a stub file removed + folder dir removed", !File.Exists(mv.Path) && !Directory.Exists(folder.Path));
+    Check("V110a second delete purged + folder entry removed entry-only (cascade covers the movie)", r2.Status == 204 && !r2.NextCalled && deletes.Count == 1 && deletes[0].Id == folder.Id, "st=" + r2.Status + " del=" + deletes.Count);
+    Check("V110a stub file removed, folder dir kept (no filesystem cleanup)", !File.Exists(mv.Path) && Directory.Exists(folder.Path));
 });
 
 Test("S14 v1.0.9: multi-season series - archive all then purge + entry-only removal", () =>
@@ -2741,8 +2740,8 @@ Test("S14 v1.0.9: multi-season series - archive all then purge + entry-only remo
     Check("S14 first delete archived (204)", r1.Status == 204 && !r1.NextCalled, "st=" + r1.Status);
     var h2 = MakeHttpContext(env.Svc, "/Items/" + series.Id, "DELETE", userId: env.User.Id);
     var r2 = RunFilterDelete(env.Svc, h2, "DELETE");
-    Check("S14 second delete purged + entries removed entry-only", r2.Status == 204 && !r2.NextCalled && deletes.Count == 3 && deletes.Select(x=>x.Id).ToHashSet().SetEquals(new[]{ e1.Id, e2.Id, series.Id }), "st=" + r2.Status + " del=" + deletes.Count);
-    Check("S14 both stubs removed + show dir removed", !File.Exists(e1.Path) && !File.Exists(e2.Path) && !Directory.Exists(showDir));
+    Check("S14 second delete purged + series entry removed entry-only (cascade covers episodes)", r2.Status == 204 && !r2.NextCalled && deletes.Count == 1 && deletes[0].Id == series.Id, "st=" + r2.Status + " del=" + deletes.Count);
+    Check("S14 both stubs removed, show dir kept (no filesystem cleanup)", !File.Exists(e1.Path) && !File.Exists(e2.Path) && Directory.Exists(showDir));
     Check("S14 registry tombstoned", EntryState(env.Reg, e1.Path) == "deleted" && EntryState(env.Reg, e2.Path) == "deleted");
 });
 
@@ -2853,21 +2852,97 @@ Test("V110d v1.0.9: sidecars survive entry-only removal (no allowlist-driven del
     Check("V110d sidecars preserved + dir kept alive", File.Exists(Path.Combine(showDir, "poster.jpg")) && File.Exists(Path.Combine(showDir, "S01E01.en.srt")) && Directory.Exists(showDir));
 });
 
-Test("S16 v1.0.9: media reappearing after purge is never deleted (entry-only, no FS operation)", () =>
+Test("S16 v1.0.9: media reappearing BETWEEN purge and entry removal survives (entry-only, no FS operation)", () =>
 {
     var data = Path.Combine(tmpRoot, "s16-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
     var pth = BigFile(Path.Combine(data, "Movie.mkv"), 400000);
     var mv = MovieFile(pth, "Movie");
-    var env = MakeEnv(item: mv, data: data);
+    var deletes = new List<BaseItem>();
+    var env = MakeEnv(item: mv, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return new List<BaseItem> { mv };
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g && g == mv.Id ? (object)mv : null;
+        // RACE: a restore lands exactly between purge and entry removal - the file reappears
+        // while the entry-only delete is being executed. Entry-only delete never touches files.
+        if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); BigFile(pth, 400000); return null; }
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
     var h1 = MakeHttpContext(env.Svc, "/Items/" + mv.Id, "DELETE", userId: env.User.Id);
     var r1 = RunFilterDelete(env.Svc, h1, "DELETE");
-    Check("S16 archived", r1.Status == 204);
+    Check("S16 archived", r1.Status == 204 && StubFormat.Inspect(pth).IsConfirmedStub);
     var h2 = MakeHttpContext(env.Svc, "/Items/" + mv.Id, "DELETE", userId: env.User.Id);
     var r2 = RunFilterDelete(env.Svc, h2, "DELETE");
-    Check("S16 purged + entry removed", r2.Status == 204 && !r2.NextCalled);
-    // user re-downloads/restores a real file at the same path AFTER the purge
-    BigFile(pth, 400000);
-    Check("S16 reappeared media survives (tombstone intact, file untouched)", File.Exists(pth) && new FileInfo(pth).Length == 400000 && EntryState(env.Reg, pth) == "deleted");
+    Check("S16 purged + entry removal attempted entry-only, no native fall-through", r2.Status == 204 && !r2.NextCalled && deletes.Count == 1, "st=" + r2.Status + " next=" + r2.NextCalled + " del=" + deletes.Count);
+    Check("S16 reappeared media survives untouched (race landed mid-request)", File.Exists(pth) && new FileInfo(pth).Length == 400000);
+    Check("S16 tombstone intact (re-requestable)", EntryState(env.Reg, pth) == "deleted");
+});
+
+Test("S16b v1.0.9: entry removal refuses when the item's file is present again (restored entry never discarded)", () =>
+{
+    var data = Path.Combine(tmpRoot, "s16b-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
+    var pth = BigFile(Path.Combine(data, "Movie.mkv"), 400000);
+    var mv = MovieFile(pth, "Movie");
+    var deletes = new List<BaseItem>();
+    var env = MakeEnv(item: mv, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); return null; }
+        return null;
+    });
+    BigFile(pth, 400000); // real file present
+    var ok = env.Svc.RemoveEntryOnly(mv);
+    Check("S16b refused, entry kept, no DeleteItem call", !ok && deletes.Count == 0 && File.Exists(pth));
+});
+
+Test("S19 v1.0.9: tombstoned/missing-file retry removes the leftover entry entry-only - NEVER native fall-through", () =>
+{
+    var data = Path.Combine(tmpRoot, "s19-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
+    var pth = BigFile(Path.Combine(data, "Movie.mkv"), 400000);
+    var mv = MovieFile(pth, "Movie");
+    var deletes = new List<BaseItem>(); var delOpts = new List<DeleteOptions>();
+    var env = MakeEnv(item: mv, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return new List<BaseItem> { mv };
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g && g == mv.Id ? (object)mv : null;
+        if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); delOpts.Add((DeleteOptions)a[1]); return null; }
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    var h1 = MakeHttpContext(env.Svc, "/Items/" + mv.Id, "DELETE", userId: env.User.Id);
+    var r1 = RunFilterDelete(env.Svc, h1, "DELETE");
+    Check("S19 archived", r1.Status == 204 && StubFormat.Inspect(pth).IsConfirmedStub);
+    // Simulate: purged (file gone + tombstoned) but the entry removal did NOT complete (entry still in library)
+    var (pok, pmsg) = env.Svc.PurgeItemForUser(mv.Id.ToString(), env.User.Id.ToString());
+    if (!pok) throw new Exception("S19 precondition purge failed: " + pmsg);
+    Check("S19 precondition: tombstoned, file gone, entry still present", EntryState(env.Reg, pth) == "deleted" && !File.Exists(pth));
+    var h2 = MakeHttpContext(env.Svc, "/Items/" + mv.Id, "DELETE", userId: env.User.Id);
+    var r2 = RunFilterDelete(env.Svc, h2, "DELETE");
+    Check("S19 retry: entry removed entry-only (204), no native fall-through", r2.Status == 204 && !r2.NextCalled && deletes.Count == 1 && deletes[0].Id == mv.Id && !delOpts[0].DeleteFileLocation, "st=" + r2.Status + " next=" + r2.NextCalled + " del=" + deletes.Count);
+});
+
+Test("S20 v1.0.9: entry removal failure is reported honestly (500, never a false 204, never native)", () =>
+{
+    var data = Path.Combine(tmpRoot, "s20-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
+    var pth = BigFile(Path.Combine(data, "Movie.mkv"), 400000);
+    var mv = MovieFile(pth, "Movie");
+    var env = MakeEnv(item: mv, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return new List<BaseItem> { mv };
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g && g == mv.Id ? (object)mv : null;
+        if (m.Name == "DeleteItem") throw new InvalidOperationException("db unavailable");
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    var h1 = MakeHttpContext(env.Svc, "/Items/" + mv.Id, "DELETE", userId: env.User.Id);
+    var r1 = RunFilterDelete(env.Svc, h1, "DELETE");
+    Check("S20 archived", r1.Status == 204);
+    var h2 = MakeHttpContext(env.Svc, "/Items/" + mv.Id, "DELETE", userId: env.User.Id);
+    var r2 = RunFilterDelete(env.Svc, h2, "DELETE");
+    Check("S20 honest 500 (purged but entry kept), no native fall-through", r2.Status == 500 && !r2.NextCalled, "st=" + r2.Status + " next=" + r2.NextCalled);
+    Check("S20 tombstone intact for retry", EntryState(env.Reg, pth) == "deleted");
 });
 
 Test("S17 v1.0.9: alternate versions / extras siblings survive single-item purge (native delete-path trap avoided)", () =>
