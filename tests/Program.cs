@@ -1958,6 +1958,9 @@ Test("PR2 play on a stubbed movie drives the normal restoration workflow (re-mar
     FireAll(handlers, PlayEv(item, env, env.User.Id));
     WaitUntil(() => env.Reg.FindByItem(item.Id.ToString()).State == "awaiting-restoration");
     Check("PR2 state -> awaiting-restoration", env.Reg.FindByItem(item.Id.ToString()).State == "awaiting-restoration", env.Reg.FindByItem(item.Id.ToString()).State);
+    // Bounded wait: the re-mark + targeted search land on the background restore task,
+    // a beat after the state flip WaitUntil above just observed.
+    WaitUntil(() => calls.Any(c => c.StartsWith("PUT")) && calls.Any(c => c.StartsWith("POST")));
     var put = calls.FirstOrDefault(c => c.StartsWith("PUT"));
     Check("PR2 re-marked monitored", put != null, string.Join(" | ", calls));
     var cmd = calls.FirstOrDefault(c => c.StartsWith("POST"));
@@ -1994,6 +1997,9 @@ Test("PR3 play on a stubbed episode drives the Sonarr side", () =>
     FireAll(handlers, PlayEv(ep, env, env.User.Id));
     WaitUntil(() => reg.FindByItem(ep.Id.ToString()).State == "awaiting-restoration");
     Check("PR3 state -> awaiting-restoration", reg.FindByItem(ep.Id.ToString()).State == "awaiting-restoration", reg.FindByItem(ep.Id.ToString()).State);
+    // Bounded wait: the re-mark lands on the background restore task, a beat after
+    // the state flip WaitUntil above just observed.
+    WaitUntil(() => calls.Any(c => c.StartsWith("PUT")));
     var put = calls.FirstOrDefault(c => c.StartsWith("PUT"));
     Check("PR3 episode re-marked monitored", put != null && put.StartsWith("PUT /api/v3/episode/11"), string.Join(" | ", calls));
     Check("PR3 no search when not configured for it", !calls.Any(c => c.StartsWith("POST")), string.Join(" | ", calls));
