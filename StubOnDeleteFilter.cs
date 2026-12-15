@@ -150,8 +150,13 @@ public class StubOnDeleteFilter : IAsyncActionFilter
                     var (ok, message) = svc.PurgeItemForUser(verdict.ItemId, CurrentUserId(http));
                     if (ok)
                     {
-                        log.LogInformation("Archive on Delete: repeat delete on verified archive '{Name}' - purged (tombstoned, re-requestable)", verdict.Name);
-                        context.Result = new StatusCodeResult(StatusCodes.Status204NoContent);
+                        // Purged: the stub file is gone and the registry entry is tombstoned
+                        // (re-requestable by path). Fall through so Jellyfin removes the now-empty
+                        // library entry natively - a single item needs no 3rd delete. Native
+                        // single-item delete does not sweep sibling/alternate-version files.
+                        log.LogInformation("Archive on Delete: repeat delete on verified archive '{Name}' - purged (tombstoned, re-requestable), falling through to native delete", verdict.Name);
+                        await next();
+                        return;
                     }
                     else
                     {
@@ -203,7 +208,25 @@ public class StubOnDeleteFilter : IAsyncActionFilter
                     // container purges only when ALL its eligible children are verified stubs
                     var (a, al, pu, sk, fl, pp) = svc.ArchiveContainer(verdict.Item, CurrentUserId(http), allowPurge: true);
                     var cname = verdict.Name ?? itemId;
-                    if (a + al + pu == 0)
+                    var nothingManaged = a == 0 && al == 0 && pu == 0;
+                    var cleanNoRemainingManaged = a == 0 && al == 0 && sk.Count == 0 && fl.Count == 0 && pp.Count == 0;
+                    if (cleanNoRemainingManaged)
+                    {
+                        // Fall through to Jellyfin's native container delete only when it is
+                        // provably safe: no skipped/failed/pending/kept-managed children (above),
+                        // and no remaining un-purged library video children, unresolved registry
+                        // entries, or real/unknown files in the container directory. Stale DB
+                        // children are allowed only when tombstoned and their file is gone.
+                        if (svc.ContainerSafeToNativeDelete(verdict.Item))
+                        {
+                            log.LogInformation("Archive on Delete: '{Name}' container clean ({A} archived, {Pu} purged) - falling through to native container delete", cname, a, pu);
+                            await next();
+                            return;
+                        }
+                        // Safety check blocked fall-through (remaining/unindexed media, unresolved
+                        // registry, or verification failure). Keep the conservative non-delete result.
+                    }
+                    if (nothingManaged)
                     {
                         context.Result = new ObjectResult("Archive on Delete: '" + cname + "' has no episodes eligible for archiving - nothing was deleted. " +
                             (sk.Count > 0 ? "Skipped: " + string.Join(" | ", sk) : "No child episodes found."))

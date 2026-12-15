@@ -2606,6 +2606,7 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
         using (BeginProviderCacheScope())
         foreach (var (child, label, cls, reason) in plan)
         {
+            if (cls == ClsGone) { continue; } // tombstoned residue - no action, no block
             if (cls == ClsSkip || cls == ClsDup) { skipped.Add(label + ": " + reason); continue; }
             if (cls == ClsFailed) { failed.Add(label + ": " + reason); continue; }
             if (cls == ClsKeep) { already++; continue; } // unvouched placeholder: preserved
@@ -2640,14 +2641,98 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
 
     private IReadOnlyList<BaseItem> ContainerChildren(BaseItem container)
     {
-        var query = new InternalItemsQuery { IncludeItemTypes = new[] { BaseItemKind.Episode } };
+        // All archivable video kinds: episodes (TV/anime), movies, home videos/music videos.
+        // Series: all descendant video items. Season/Folder: direct children (native item relationship).
+        var query = new InternalItemsQuery
+        {
+            IncludeItemTypes = new[] { BaseItemKind.Episode, BaseItemKind.Movie, BaseItemKind.Video, BaseItemKind.MusicVideo }
+        };
         if (container is Series) query.AncestorIds = new[] { container.Id };
         else query.ParentId = container.Id;
         return _library.GetItemList(query) ?? new List<BaseItem>();
     }
 
+    /// <summary>Conservative safety check before native container deletion fall-through.
+    /// Blocks when: library still has remaining video children that are not accounted for
+    /// as successfully purged (tombstoned + file gone), the registry has unresolved
+    /// (non-deleted) entries under the container path, or the container's directory still
+    /// contains real/unknown (non-stub, non-safe-sidecar) files. Fail closed.</summary>
+    public bool ContainerSafeToNativeDelete(BaseItem container)
+    {
+        if (container == null) return false;
+        try
+        {
+            var containerPath = container.Path ?? "";
+            var norm = string.IsNullOrEmpty(containerPath) ? "" : NormalizePath(containerPath);
+
+            IReadOnlyList<BaseItem> children;
+            try { children = ContainerChildren(container); }
+            catch { return false; } // couldn't enumerate -> fail closed
+            foreach (var child in children)
+            {
+                if (child == null) return false;
+                var entry = _registry.FindByItem(child.Id.ToString());
+                var tombstoned = entry != null && string.Equals(entry.State, "deleted", StringComparison.OrdinalIgnoreCase);
+                var childPath = child.Path ?? "";
+                var fileGone = !string.IsNullOrEmpty(childPath) && !File.Exists(childPath);
+                // Allow only stale DB children that correspond to successfully purged items
+                // (tombstoned registry entry) whose media file is already gone.
+                if (tombstoned && fileGone) continue;
+                return false; // remaining child not accounted for as a purged tombstone
+            }
+
+            if (!string.IsNullOrEmpty(containerPath))
+            {
+                // unresolved registry entries under this container (stubbed/stubbing/awaiting) block
+                foreach (var e in _registry.Snapshot())
+                {
+                    if (e == null || string.IsNullOrEmpty(e.Path)) continue;
+                    if (string.Equals(e.State, "deleted", StringComparison.OrdinalIgnoreCase)) continue;
+                    var ep = NormalizePath(e.Path);
+                    if (ep.Equals(norm, StringComparison.OrdinalIgnoreCase) || ep.StartsWith(norm + "/", StringComparison.OrdinalIgnoreCase))
+                        return false;
+                }
+
+                // filesystem: any real/ambiguous/unknown file that is not a confirmed stub and not a
+                // known-safe sidecar blocks. (Unknown extensions treated as unsafe - never rely on a
+                // video-extension allowlist alone.)
+                if (Directory.Exists(containerPath))
+                {
+                    foreach (var f in Directory.EnumerateFiles(containerPath, "*", SearchOption.AllDirectories))
+                    {
+                        string ext;
+                        try { ext = Path.GetExtension(f) ?? ""; } catch { return false; }
+                        if (IsSafeSidecarExtension(ext)) continue; // known non-media sidecar/artwork/metadata
+                        StubFormat.Inspection insp;
+                        try { insp = StubFormat.Inspect(f); } catch { return false; }
+                        if (insp.IsConfirmedStub) continue; // our stub residue - safe
+                        // Real/ambiguous/unknown (including unknown-extension) file: unsafe.
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        catch { return false; } // fail closed
+    }
+
+    private static bool IsSafeSidecarExtension(string ext)
+    {
+        if (string.IsNullOrEmpty(ext)) return false;
+        return ext.Equals(".srt", StringComparison.OrdinalIgnoreCase) || ext.Equals(".sub", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".ass", StringComparison.OrdinalIgnoreCase) || ext.Equals(".ssa", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".vtt", StringComparison.OrdinalIgnoreCase) || ext.Equals(".idx", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".sup", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".nfo", StringComparison.OrdinalIgnoreCase) || ext.Equals(".xml", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".json", StringComparison.OrdinalIgnoreCase) || ext.Equals(".txt", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase) || ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".png", StringComparison.OrdinalIgnoreCase) || ext.Equals(".webp", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".tbn", StringComparison.OrdinalIgnoreCase) || ext.Equals(".gif", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".edl", StringComparison.OrdinalIgnoreCase) || ext.Equals(".bif", StringComparison.OrdinalIgnoreCase);
+    }
+
     // classification outcomes (Batch mode
-    private const int ClsSkip = 0, ClsArchive = 1, ClsArchived = 2, ClsFailed = 3, ClsKeep = 4, ClsDup = 5;
+    private const int ClsSkip = 0, ClsArchive = 1, ClsArchived = 2, ClsFailed = 3, ClsKeep = 4, ClsDup = 5, ClsGone = 6;
 
     /// <summary>READ-ONLY classification of every child with the exact gates the execution pass
     /// uses (The batch mode is decided before any file is touched. Shared by
@@ -2677,7 +2762,13 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
                 if (scope == ScopeVerdict.Unresolved) { plan.Add((child, label, ClsSkip, "library scope unverifiable")); continue; }
                 if (scope != ScopeVerdict.InScope) { plan.Add((child, label, ClsSkip, "outside archive scope")); continue; }
                 var p = child.Path;
-                if (string.IsNullOrEmpty(p) || !File.Exists(p)) { plan.Add((child, label, ClsSkip, "no file at the recorded path")); continue; }
+                if (string.IsNullOrEmpty(p) || !File.Exists(p))
+                {
+                    var goneEntry = _registry.FindByItem(child.Id.ToString());
+                    if (goneEntry != null && string.Equals(goneEntry.State, "deleted", StringComparison.OrdinalIgnoreCase))
+                    { plan.Add((child, label, ClsGone, "tombstoned, file already removed")); continue; }
+                    plan.Add((child, label, ClsSkip, "no file at the recorded path")); continue;
+                }
                 if (IsExcluded(p)) { plan.Add((child, label, ClsSkip, "path excluded by configuration")); continue; }
                 var insp = StubFormat.Inspect(p);
                 if (insp.IsConfirmedStub)

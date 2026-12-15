@@ -2601,6 +2601,232 @@ Test("S1 season delete batches eligible episodes; ambiguous/no-file children ski
     Check("S1 season dir preserved", Directory.Exists(showDir));
 });
 
+
+Test("S10 v1.1.0: fully archived series/season second delete purges stubs then falls through to native container delete (no 3rd delete)", () =>
+{
+    var data = Path.Combine(tmpRoot, "s10-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E2"; e2.ParentId = season.Id;
+    e2.Path = BigFile(Path.Combine(showDir, "S01E02.mkv"), 400000);
+    var children = new List<BaseItem> { e1, e2 };
+    var env = MakeEnv(item: season, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season.Id ? (object)season : children.FirstOrDefault(c => c.Id == g)) : null;
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    var http1 = MakeHttpContext(env.Svc, "/Items/" + season.Id, "DELETE", userId: env.User.Id);
+    var r1 = RunFilterDelete(env.Svc, http1, "DELETE");
+    Check("S10 first delete archived (204, no fall-through)", r1.Status == 204 && !r1.NextCalled, "st=" + r1.Status + " next=" + r1.NextCalled);
+    Check("S10 both stubbed after first delete", StubFormat.Inspect(e1.Path).IsConfirmedStub && StubFormat.Inspect(e2.Path).IsConfirmedStub);
+    var http2 = MakeHttpContext(env.Svc, "/Items/" + season.Id, "DELETE", userId: env.User.Id);
+    var r2 = RunFilterDelete(env.Svc, http2, "DELETE");
+    Check("S10 second delete fell through to native (container cleanup)", r2.NextCalled && r2.Result == null, "st=" + r2.Status + " next=" + r2.NextCalled);
+    Check("S10 stubs purged on disk", !File.Exists(e1.Path) && !File.Exists(e2.Path));
+    Check("S10 registry entries deleted/tombstoned", EntryState(env.Reg, e1.Path) == "deleted" && EntryState(env.Reg, e2.Path) == "deleted");
+});
+
+Test("S11 v1.1.0: already-empty container (no children) falls through to native delete, not 409", () =>
+{
+    var data = Path.Combine(tmpRoot, "s11-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir;
+    var env = MakeEnv(item: season, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return new List<BaseItem>();
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g && g == season.Id ? (object)season : null;
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    var http = MakeHttpContext(env.Svc, "/Items/" + season.Id, "DELETE", userId: env.User.Id);
+    var r = RunFilterDelete(env.Svc, http, "DELETE");
+    Check("S11 empty container falls through to native delete", r.NextCalled && r.Result == null, "st=" + r.Status + " next=" + r.NextCalled);
+});
+
+Test("S12 v1.1.0: mixed container (archived + real episode skipped by safety rule) keeps container - no fall-through", () =>
+{
+    var data = Path.Combine(tmpRoot, "s12-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var excl = Path.Combine(showDir, "keep"); Directory.CreateDirectory(excl);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E2-excluded"; e2.ParentId = season.Id;
+    e2.Path = BigFile(Path.Combine(excl, "S01E02.mkv"), 400000); // excluded path -> skipped
+    var children = new List<BaseItem> { e1, e2 };
+    var env = MakeEnv(item: season, data: data, cfg: c => { c.ExcludedPaths = excl; }, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season.Id ? (object)season : children.FirstOrDefault(c => c.Id == g)) : null;
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    var (ok1, _) = env.Svc.StubItemCoreForUser(e1, env.User.Id.ToString());
+    Check("S12 E1 archived", ok1 && StubFormat.Inspect(e1.Path).IsConfirmedStub);
+    var http = MakeHttpContext(env.Svc, "/Items/" + season.Id, "DELETE", userId: env.User.Id);
+    var r = RunFilterDelete(env.Svc, http, "DELETE");
+    Check("S12 no fall-through (blocked by skipped child)", !r.NextCalled, "st=" + r.Status + " next=" + r.NextCalled);
+    Check("S12 partial 200 (not native delete)", r.Status == 200, "st=" + r.Status);
+    Check("S12 stub still on disk (mixed/blocked case keeps it)", StubFormat.Inspect(e1.Path).IsConfirmedStub);
+    Check("S12 excluded real file untouched", new FileInfo(e2.Path).Length == 400000);
+});
+
+Test("V110a v1.1.0: Folder-container with movie child archives then purge+native fall-through (non-episode video type)", () =>
+{
+    var data = Path.Combine(tmpRoot, "v110a-" + Guid.NewGuid().ToString("N"));
+    var folder = new FakeSeason(); folder.Id = Guid.NewGuid(); folder.Name = "Movie Folder"; folder.Path = Path.Combine(data, "Movie"); Directory.CreateDirectory(folder.Path);
+    var mv = new Movie(); mv.Id = Guid.NewGuid(); mv.Name = "M"; mv.Path = BigFile(Path.Combine(folder.Path, "M.mkv"), 400000); mv.ParentId = folder.Id;
+    var children = new List<BaseItem> { mv };
+    var env = MakeEnv(item: folder, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == folder.Id ? (object)folder : children.FirstOrDefault(c => c.Id == g)) : null;
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    var http1 = MakeHttpContext(env.Svc, "/Items/" + folder.Id, "DELETE", apiKey: true);
+    var r1 = RunFilterDelete(env.Svc, http1, "DELETE");
+    var body1 = r1.Result is Microsoft.AspNetCore.Mvc.ObjectResult o1 ? o1.Value?.ToString() : r1.Result?.ToString();
+    Check("V110a first delete archived movie (204) st=" + r1.Status + " next=" + r1.NextCalled + " body=" + body1, r1.Status == 204 && !r1.NextCalled);
+    Check("V110a movie stubbed", StubFormat.Inspect(mv.Path).IsConfirmedStub);
+    var http2 = MakeHttpContext(env.Svc, "/Items/" + folder.Id, "DELETE", apiKey: true);
+    var r2 = RunFilterDelete(env.Svc, http2, "DELETE");
+    Check("V110a second delete purged + fell through", r2.NextCalled && r2.Result == null, "st=" + r2.Status + " next=" + r2.NextCalled);
+    Check("V110a stub file removed", !File.Exists(mv.Path));
+});
+
+Test("V110b v1.1.0: orphan stubbed registry entry under container blocks native fall-through (empty Jellyfin query insufficient)", () =>
+{
+    var data = Path.Combine(tmpRoot, "v110b-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var children = new List<BaseItem> { e1 };
+    var env = MakeEnv(item: season, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season.Id ? (object)season : children.FirstOrDefault(c => c.Id == g)) : null;
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    var h1 = MakeHttpContext(env.Svc, "/Items/" + season.Id, "DELETE", userId: env.User.Id);
+    var r1 = RunFilterDelete(env.Svc, h1, "DELETE");
+    Check("V110b first delete archived", r1.Status == 204 && StubFormat.Inspect(e1.Path).IsConfirmedStub);
+    // simulate the library losing track of the episode (orphan stub): query now returns nothing,
+    // but the registry still holds a 'stubbed' entry under the container path.
+    children.Clear();
+    var h2 = MakeHttpContext(env.Svc, "/Items/" + season.Id, "DELETE", userId: env.User.Id);
+    var r2 = RunFilterDelete(env.Svc, h2, "DELETE");
+    Check("V110b fall-through blocked by unresolved registry entry", !r2.NextCalled, "st=" + r2.Status + " next=" + r2.NextCalled);
+    Check("V110b stub file preserved", StubFormat.Inspect(e1.Path).IsConfirmedStub);
+});
+
+Test("V110c v1.1.0: unknown-extension file in container directory blocks native fall-through (extension allowlist alone insufficient)", () =>
+{
+    var data = Path.Combine(tmpRoot, "v110c-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var children = new List<BaseItem> { e1 };
+    var env = MakeEnv(item: season, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season.Id ? (object)season : children.FirstOrDefault(c => c.Id == g)) : null;
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    var h1 = MakeHttpContext(env.Svc, "/Items/" + season.Id, "DELETE", userId: env.User.Id);
+    var r1 = RunFilterDelete(env.Svc, h1, "DELETE");
+    Check("V110c first delete archived", r1.Status == 204);
+    // stray unknown-extension file appears after archiving (not indexed, not a known sidecar)
+    File.WriteAllText(Path.Combine(showDir, "notes.dat"), "keep me");
+    var h2 = MakeHttpContext(env.Svc, "/Items/" + season.Id, "DELETE", userId: env.User.Id);
+    var r2 = RunFilterDelete(env.Svc, h2, "DELETE");
+    Check("V110c fall-through blocked by unknown file", !r2.NextCalled, "st=" + r2.Status + " next=" + r2.NextCalled);
+    Check("V110c stray file preserved", File.Exists(Path.Combine(showDir, "notes.dat")));
+});
+
+Test("V110d v1.1.0: safe sidecars (poster/subtitle) do NOT block fall-through after purge", () =>
+{
+    var data = Path.Combine(tmpRoot, "v110d-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    File.WriteAllText(Path.Combine(showDir, "poster.jpg"), "jpg");
+    File.WriteAllText(Path.Combine(showDir, "S01E01.en.srt"), "sub");
+    var children = new List<BaseItem> { e1 };
+    var env = MakeEnv(item: season, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season.Id ? (object)season : children.FirstOrDefault(c => c.Id == g)) : null;
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    var h1 = MakeHttpContext(env.Svc, "/Items/" + season.Id, "DELETE", userId: env.User.Id);
+    var r1 = RunFilterDelete(env.Svc, h1, "DELETE");
+    Check("V110d first delete archived", r1.Status == 204);
+    var h2 = MakeHttpContext(env.Svc, "/Items/" + season.Id, "DELETE", userId: env.User.Id);
+    var r2 = RunFilterDelete(env.Svc, h2, "DELETE");
+    Check("V110d sidecars do not block fall-through", r2.NextCalled && r2.Result == null, "st=" + r2.Status + " next=" + r2.NextCalled);
+    Check("V110d stub purged", !File.Exists(e1.Path));
+});
+
+Test("S14 v1.1.0: multi-season series - archive all then purge+native fall-through", () =>
+{
+    var data = Path.Combine(tmpRoot, "s14-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var series = new FakeSeries(); series.Id = Guid.NewGuid(); series.Name = "Show"; series.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "S1E1"; e1.ParentId = Guid.NewGuid(); e1.SeriesId = series.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "S2E1"; e2.ParentId = Guid.NewGuid(); e2.SeriesId = series.Id;
+    e2.Path = BigFile(Path.Combine(showDir, "S02E01.mkv"), 400000);
+    var children = new List<BaseItem> { e1, e2 };
+    var env = MakeEnv(item: series, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == series.Id ? (object)series : children.FirstOrDefault(c => c.Id == g)) : null;
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    var h1 = MakeHttpContext(env.Svc, "/Items/" + series.Id, "DELETE", userId: env.User.Id);
+    var r1 = RunFilterDelete(env.Svc, h1, "DELETE");
+    Check("S14 first delete archived (204)", r1.Status == 204 && !r1.NextCalled, "st=" + r1.Status);
+    var h2 = MakeHttpContext(env.Svc, "/Items/" + series.Id, "DELETE", userId: env.User.Id);
+    var r2 = RunFilterDelete(env.Svc, h2, "DELETE");
+    Check("S14 second delete purged+fallthrough", r2.NextCalled && r2.Result == null, "st=" + r2.Status + " next=" + r2.NextCalled);
+    Check("S14 both stubs removed", !File.Exists(e1.Path) && !File.Exists(e2.Path));
+    Check("S14 registry tombstoned", EntryState(env.Reg, e1.Path) == "deleted" && EntryState(env.Reg, e2.Path) == "deleted");
+});
+
+Test("S15 v1.0.9: direct movie delete - archive then purge+native fall-through (single-item path, no 3rd delete)", () =>
+{
+    var data = Path.Combine(tmpRoot, "s15-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
+    var pth = BigFile(Path.Combine(data, "Movie.mkv"), 400000);
+    var mv = MovieFile(pth, "Movie");
+    var env = MakeEnv(item: mv, data: data);
+    var h1 = MakeHttpContext(env.Svc, "/Items/" + mv.Id, "DELETE", userId: env.User.Id);
+    var r1 = RunFilterDelete(env.Svc, h1, "DELETE");
+    Check("S15 movie archived", r1.Status == 204 && StubFormat.Inspect(pth).IsConfirmedStub);
+    var h2 = MakeHttpContext(env.Svc, "/Items/" + mv.Id, "DELETE", userId: env.User.Id);
+    var r2 = RunFilterDelete(env.Svc, h2, "DELETE");
+    Check("S15 movie purged + fell through to native delete (no 3rd delete)", r2.NextCalled && r2.Result == null && !File.Exists(pth), "st=" + r2.Status + " next=" + r2.NextCalled);
+    Check("S15 tombstoned", EntryState(env.Reg, pth) == "deleted");
+});
 Test("S2 exclusions always win: same id in allow+exclude lists, and excluded library nested inside a covered root", () =>
 {
     var dataA = Path.Combine(tmpRoot, "s2a-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(dataA);

@@ -8,6 +8,14 @@
     "owner": "thatsage",
     "versions": [
       {
+        "version": "1.1.0.0",
+        "changelog": "Fix container delete cleanup: after a fully archived series/season is purged, or when a container is already empty, the delete now falls through to Jellyfin's native container deletion (no 3rd delete / no 409). Safety-preserved for mixed, skipped, failed, pending, or unresolved cases. Container classification covers all supported video types (episodes, movies, videos, home videos). Filesystem safety blocks native fall-through when real/unknown/unindexed files or unresolved registry entries remain (conservative retention preferred over deleting unrelated content).",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/thatsage/jellyfin-archive-on-delete/releases/download/v1.1.0/ArchiveOnDelete_1.1.0.0.zip",
+        "checksum": "17a76ed93db6eccd05d3acc21a1af34e",
+        "timestamp": "2026-12-15T18:13:07Z"
+      },
+      {
         "version": "1.0.0.0",
         "changelog": "First public release.\n- Delete to archive a video while retaining its metadata and watch history; delete again to remove the archived entry.\n- Play to request restoration through Radarr, Sonarr or Seerr (all optional; movies, TV, anime, seasons, series).\n- ARCHIVED picture badges and item-page indicators (fixed notice above the untouched original description, Archived tag, [Archived] suffix); batch handling for season/series and bulk deletes; every video library covered by default.\n- Data lives in Jellyfin's persistent data directory on every OS (Windows/Linux/Docker); older installs migrate automatically on first start.\n- Verified on Jellyfin 12.4 and 13; 836-check regression suite (839 on Linux) runs in CI on Windows and Linux.\n- Licensing: source code MIT; compiled plugin binaries GPL-3.0 (they link against Jellyfin's GPLv3 assemblies - official plugin-template guidance). Release zips include both license texts.\n",
         "targetAbi": "12.4.0.0",
