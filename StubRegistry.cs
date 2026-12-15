@@ -253,6 +253,7 @@ public class StubRegistry
             var snapshot = _entries.Select(e => e.ShallowCopy()).ToList();
             var tmp = RegistryPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
             File.WriteAllText(tmp, JsonConvert.SerializeObject(snapshot, Formatting.Indented), new UTF8Encoding(false));
+            using (var fs = new FileStream(tmp, FileMode.Open, FileAccess.Write)) fs.Flush(true); // power-cut durability before the rename
             File.Move(tmp, RegistryPath, true);
             return true;
         }
@@ -269,6 +270,7 @@ public class StubRegistry
                 var snapshot = _entries.Select(e => e.ShallowCopy()).ToList();
                 var tmp = RegistryPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 File.WriteAllText(tmp, JsonConvert.SerializeObject(snapshot, Formatting.Indented), new UTF8Encoding(false));
+                using (var fs = new FileStream(tmp, FileMode.Open, FileAccess.Write)) fs.Flush(true); // power-cut durability before the rename
                 File.Move(tmp, RegistryPath, true);
                 return true;
             }

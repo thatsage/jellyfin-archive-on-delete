@@ -277,11 +277,13 @@ public class StubOnDeleteFilter : IAsyncActionFilter
                             (sk.Count > 0 ? "Skipped: " + string.Join(" | ", sk) : "No child episodes found."))
                         { StatusCode = StatusCodes.Status409Conflict };
                     }
-                    else if (sk.Count == 0 && fl.Count == 0 && pp.Count == 0)
+                    else if (al == 0 && sk.Count == 0 && fl.Count == 0 && pp.Count == 0)
                     {
                         log.LogInformation("Archive on Delete: '{Name}' delete batched - {A} archived, {Pu} purged, container preserved", cname, a, pu);
                         context.Result = new StatusCodeResult(StatusCodes.Status204NoContent);
                     }
+                    // al > 0 (kept already-archived children) falls through to the 200 summary:
+                    // the same fact at top level is honestly reported, never a silent 204.
                     else
                     {
                         var parts = new List<string>();
@@ -535,7 +537,9 @@ public class StubOnDeleteFilter : IAsyncActionFilter
         var mode = purgeSelection ? "all-archived: purge" : (archivedSel > 0 ? "mixed: keep stubs" : "regular: archive");
         log.LogInformation("Archive on Delete: bulk batch ({Mode}) - archived {A}, already {Al}, purged {Pu}, failed {F}, pending {P}, report {R} line(s)",
             mode, archived, already, purged, failed, pending, report.Count);
-        var clean = archived + already + purged + entriesRemoved + containersRemoved > 0 && report.Count == 0 && notes.Count == 0;
+        // already > 0 (a container batch kept already-archived children) is REPORTED, never
+        // silently clean: the same fact at top level produces a KEPT line (200).
+        var clean = already == 0 && archived + purged + entriesRemoved + containersRemoved > 0 && report.Count == 0 && notes.Count == 0;
         var summary = "Archive on Delete bulk: archived " + archived +
             (already > 0 ? ", already archived and kept " + already : "") +
             (purged > 0 ? ", purged " + purged + " verified archive(s) - stub removed, tombstoned and re-requestable" : "") +
@@ -560,9 +564,13 @@ public class StubOnDeleteFilter : IAsyncActionFilter
         var item = auth.Item;
         if (StubService.IsContainerLike(item))
         {
-            // Container: block BOTH InScope and Unresolved - only a confirmed
+            // Container: block InScope and Unresolved - only a confirmed
             // OutOfScope falls through (native bulk delete of a container is permanent).
-            return svc.ResolveScope(item) != StubService.ScopeVerdict.OutOfScope;
+            // An excluded path falls through exactly like a file (exclusions always win).
+            var sc = svc.ResolveScope(item);
+            if (sc == StubService.ScopeVerdict.Unresolved) return true; // fail closed
+            if (sc == StubService.ScopeVerdict.OutOfScope) return false;
+            return !svc.IsExcluded(item.Path ?? "");
         }
         if (svc.KindOf(item) == null) return false;
         var scope = svc.ResolveScope(item);
@@ -596,6 +604,14 @@ public class StubOnDeleteFilter : IAsyncActionFilter
         if (auth.Outcome == AuthOutcome.Denied) return new Verdict(VerdictKind.NotApplicable); // core 401/403/404 as without Archive on Delete
         var item = auth.Item;
 
+        var isContainer = StubService.IsContainerLike(item);
+        var kind = svc.KindOf(item);
+        // Kinds the plugin never archives (audio/books/photos/live tv/disabled kind) have no
+        // stake in library coverage: native behavior even when scope is Unresolved - the same
+        // order as the bulk gate (InArchiveScope checks the kind first). Containers keep the
+        // fail-closed refusal below.
+        if (!isContainer && kind == null) return new Verdict(VerdictKind.NotApplicable);
+
         // Scope: inside what the operator enabled for archiving?
         var scope = svc.ResolveScope(item);
         if (scope == StubService.ScopeVerdict.Unresolved)
@@ -603,13 +619,14 @@ public class StubOnDeleteFilter : IAsyncActionFilter
                 "Archive on Delete cannot verify which libraries archiving covers (library configuration could not be resolved) - delete aborted to protect the file. Check the server log.", status: 500);
         var inScope = scope == StubService.ScopeVerdict.InScope;
 
-        if (StubService.IsContainerLike(item))
-            return inScope
+        if (isContainer)
+            // Excluded paths ride native delete exactly like files (exclusions always win):
+            // the per-child skip inside the batch would otherwise refuse the WHOLE container
+            // with "no episodes eligible" instead of the normal native delete.
+            return inScope && !svc.IsExcluded(item.Path ?? "")
                 ? new Verdict(VerdictKind.ArchiveContainer, item.Name, item.Path, itemId).WithItem(item) // Batch the eligible episodes
                 : new Verdict(VerdictKind.NotApplicable); // outside scope/excluded -> native container delete stays normal
 
-        var kind = svc.KindOf(item);
-        if (kind == null) return new Verdict(VerdictKind.NotApplicable); // audio/books/photos/live tv/disabled kind
         if (!inScope) return new Verdict(VerdictKind.NotApplicable);      // library not archive-enabled -> normal delete
 
         var path = item.Path;

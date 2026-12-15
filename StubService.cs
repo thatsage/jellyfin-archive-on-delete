@@ -386,7 +386,12 @@ public class StubService
             // stash folder delete actually completed. Any gap keeps the flag: the next
             // reconcile pass / item update retries (nothing is lost either way).
             var done = persisted;
-            if (persisted && (badgeChanged || pending))
+            // Cleanup is attempted on EVERY accepted strip: badgeChanged/pending alone
+            // would orphan the stash folder forever when a metadata refresh replaced the
+            // badged picture (nothing references it anymore, so neither flag is ever set).
+            // TryDeleteBadgeFolder refuses while anything still references badge artwork
+            // and returns true when no folder is left - nothing is ever lost either way.
+            if (persisted)
             {
                 var df = BadgeDataFolder();
                 var stillReferenced = !string.IsNullOrEmpty(df) &&
@@ -1654,7 +1659,7 @@ public class StubService
                 return (true, "Real file detected at the path - title is restored; markers cleared");
             }
             if (rfs == ArchiveFileState.Exists)
-                return (false, "File at the recorded path is not a confirmed real file yet - retrying the provider side only");
+                return (false, "File at the recorded path is not a confirmed real file yet - retry NOT run; retry once the real file is back at " + dirName);
             if (rfs == ArchiveFileState.Uncertain)
                 return (false, "Filesystem state at the recorded path is uncertain (storage inaccessible?) - retry NOT run; check the drive/network and try again");
             msg = "Retry: placeholder already removed - re-running the provider side";
@@ -1850,7 +1855,7 @@ public class StubService
             : "Re-requested and accepted by Seerr: " + msg2);
     }
 
-    // ---------- play-to-restore (optional; Cfg.RestoreOnPlayback, off by default) ----------
+    // ---------- play-to-restore (optional; Cfg.RestoreOnPlayback, ON by default) ----------
 
     /// <summary>ISessionManager.PlaybackStart hook. Fires for every playback start on the
     /// server; gated by Cfg.RestoreOnPlayback and NEVER on the playback path: the actual
@@ -2231,6 +2236,17 @@ public class StubService
 
     public void Reconcile()
     {
+        // A quarantined registry runs EMPTY: reconciling over it would Save an empty
+        // registry.json (which ResolveCorruption would then accept as "restored" - history
+        // silently lost) and would consume the journal records (the only recovery
+        // evidence). Reconciliation is meaningless without registry state - wait for
+        // the operator. Archive/purge/unstub refuse on CorruptionDetected themselves,
+        // and the journal lockout is checked live at every mutation.
+        if (_registry.CorruptionDetected)
+        {
+            _log.LogWarning("Archive on Delete: registry corrupted and quarantined - reconciliation skipped until it is restored");
+            return;
+        }
         var jf = JournalPath();
         var journal = StubJournal.Load(jf, out var journalCorrupted);
         // the lockout marker persists across restarts: quarantine is not self-healing

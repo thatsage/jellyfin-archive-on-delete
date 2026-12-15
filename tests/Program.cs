@@ -715,6 +715,23 @@ Test("D1g library resolution throwing refuses deletion (and blocks the bulk)", (
     Check("D1g bulk blocked", BulkBlocked(e2.Svc, hBulk).Count == 1);
     var r = e2.Svc.StubItemCore(item);
     Check("D1g core refuses", !r.ok && r.message.Contains("Cannot verify library scope"), r.message);
+    // Non-archivable kind (audio): the plugin would NEVER archive it - it has no stake in
+    // library coverage, so it rides native even when scope is Unresolved (same order as
+    // the bulk gate InArchiveScope, which checks the kind first).
+    var audio = new FakeAudio(); audio.Id = Guid.NewGuid(); audio.Name = "Song";
+    var aData = Path.Combine(tmpRoot, "d1g-audio-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(aData);
+    audio.Path = Path.Combine(aData, "song.mp3"); File.WriteAllBytes(audio.Path, new byte[64]);
+    var envA = MakeEnv(data: aData, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") throw new InvalidOperationException("library db down");
+        if (m.Name == "GetItemById" && a.Length > 0 && a[0] is Guid g && g == audio.Id) return audio;
+        return null;
+    });
+    var hAudio = MakeHttpContext(envA.Svc, "/Items/" + audio.Id, "DELETE", userId: envA.User.Id);
+    var vA = Evaluate(envA.Svc, hAudio, audio.Id.ToString());
+    Check("D1g non-archivable kind rides native even when scope unresolved", vA.Kind == "NotApplicable", vA.Kind);
+    Check("D1g non-archivable bulk not blocked", BulkBlocked(envA.Svc, MakeHttpContext(envA.Svc, "/Items", "DELETE", queryIds: audio.Id.ToString(), userId: envA.User.Id)).Count == 0);
+    Check("D1g audio file untouched", File.Exists(audio.Path));
 });
 Test("D1h bulk container: InScope AND Unresolved are batch-handled (never native); confirmed OutOfScope falls through", () =>
 {
@@ -2016,6 +2033,8 @@ Test("PR4 duplicate play attempts never double-request (in-flight guard)", () =>
     Check("PR4 verify called exactly once while in flight", calls.Count(c => c == "GET /api/v3/movie/7") == 1, string.Join(" | ", calls));
     gate.Set();
     WaitUntil(() => env.Reg.FindByItem(item.Id.ToString()).State == "awaiting-restoration");
+    // The re-mark PUT lands AFTER the state commit - wait for it, never race it.
+    WaitUntil(() => calls.Any(c => c.StartsWith("PUT")));
     Check("PR4 single re-mark after release", calls.Count(c => c.StartsWith("PUT")) == 1, string.Join(" | ", calls));
     Check("PR4 state awaiting-restoration", env.Reg.FindByItem(item.Id.ToString()).State == "awaiting-restoration");
 });
@@ -2988,8 +3007,9 @@ Test("S18 v1.0.9: nested container media enumerated recursively - real nested vi
     var h1 = MakeHttpContext(env.Svc, "/Items/" + folder.Id, "DELETE", userId: env.User.Id);
     var r1 = RunFilterDelete(env.Svc, h1, "DELETE");
     Check("S18 container enumeration query is recursive (nested media not missed)", queries.Any(q => q.Recursive), "queries=" + queries.Count + " recursive=" + string.Join(",", queries.Select(q => q.Recursive)));
-    Check("S18 nested real video seen + archived, vouched nested stub preserved in mixed mode (204 batched, no entry delete, no native fall-through)",
-        r1.Status == 204 && !r1.NextCalled && deletes.Count == 0, "st=" + r1.Status + " next=" + r1.NextCalled + " del=" + deletes.Count);
+    var txt1 = r1.Result is Microsoft.AspNetCore.Mvc.ObjectResult o1 ? (string)o1.Value : "";
+    Check("S18 nested real video seen + archived, vouched nested stub preserved in mixed mode (honest 200 kept-line, no entry delete, no native fall-through)",
+        r1.Status == 200 && txt1.Contains("kept") && !r1.NextCalled && deletes.Count == 0, "st=" + r1.Status + " next=" + r1.NextCalled + " del=" + deletes.Count);
     Check("S18 nested real file archived (replaced by stub), nested stub file preserved",
         StubFormat.Inspect(nestedReal.Path).IsConfirmedStub && StubFormat.Inspect(nestedStub.Path).IsConfirmedStub);
 });
@@ -3294,6 +3314,156 @@ Test("S30 v1.0.9: bulk equivalent of S27 - a gone child does not veto purging; s
         r.Status == 204 && !r.NextCalled && deletes.Count == 1 && deletes[0].Id == season.Id && !delOpts[0].DeleteFileLocation
         && !File.Exists(e1.Path) && EntryState(env.Reg, e1.Path) == "deleted",
         "st=" + r.Status + " next=" + r.NextCalled + " del=" + deletes.Count);
+});
+
+Test("S34 v1.0.9: container inside an excluded path rides native delete - exclusions always win (same rule as files)", () =>
+{
+    var data = Path.Combine(tmpRoot, "s34-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var children = new List<BaseItem> { e1 };
+    var deletes = new List<BaseItem>();
+    var libOverride = (Func<MethodInfo, object[], object>)((m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season.Id ? (object)season : (g == e1.Id ? (object)e1 : null)) : null;
+        if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); return null; }
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    var env = MakeEnv(item: season, data: data, cfg: c => { c.ExcludedPaths = showDir; }, libOverride: libOverride);
+    var http = MakeHttpContext(env.Svc, "/Items/" + season.Id, "DELETE", userId: env.User.Id);
+    Check("S34 excluded container -> NotApplicable (native; never a 409 batch refusal)", Evaluate(env.Svc, http, season.Id.ToString()).Kind == "NotApplicable", Evaluate(env.Svc, http, season.Id.ToString()).Kind);
+    var r = RunFilterDelete(env.Svc, http, "DELETE");
+    Check("S34 native delete rides through, nothing archived", r.NextCalled && deletes.Count == 0 && !StubFormat.Inspect(e1.Path).IsConfirmedStub, "next=" + r.NextCalled + " del=" + deletes.Count);
+    Check("S34 bulk gate: excluded container not blocked", BulkBlocked(env.Svc, MakeHttpContext(env.Svc, "/Items", "DELETE", queryIds: season.Id.ToString(), userId: env.User.Id)).Count == 0);
+    // Control: without the exclusion the SAME container is batched - the exclusion is what flips the verdict
+    var env2 = MakeEnv(item: season, data: data, libOverride: libOverride);
+    var http2 = MakeHttpContext(env2.Svc, "/Items/" + season.Id, "DELETE", userId: env2.User.Id);
+    Check("S34 control: same container without exclusion -> ArchiveContainer", Evaluate(env2.Svc, http2, season.Id.ToString()).Kind == "ArchiveContainer");
+});
+
+Test("S35 v1.0.9: badge stash is never orphaned - cleanup runs even when a refresh replaced the picture (zero badge references)", () =>
+{
+    var data = Path.Combine(tmpRoot, "s35-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
+    var art = Path.Combine(data, "art.png");
+    using (var b = new SkiaSharp.SKBitmap(200, 120))
+    {
+        b.Erase(SkiaSharp.SKColors.Blue);
+        using var img = SkiaSharp.SKImage.FromBitmap(b);
+        using var d = img.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+        File.WriteAllBytes(art, d.ToArray());
+    }
+    var movie = MovieFile(BigFile(Path.Combine(data, "f.mkv"), 400000), "Orphan");
+    movie.ImageInfos = new[] { new MediaBrowser.Controller.Entities.ItemImageInfo { Path = art, Type = MediaBrowser.Model.Entities.ImageType.Primary, DateModified = DateTime.UtcNow } };
+    var env = MakeEnv(item: movie, data: data, persistResult: true);
+    Check("S35 archive ok + badged", env.Svc.StubItemCore(movie).ok && StubBadge.IsBadgePath(data, movie.ImageInfos[0].Path), movie.ImageInfos[0].Path);
+    var folder = StubBadge.ImagesFolder(data, movie.Id.ToString());
+    Check("S35 stash exists", Directory.Exists(folder));
+    // A metadata refresh replaced the badged picture with the provider image:
+    // no ImageInfo points at badge artwork anymore (re-badge skipped, badge off).
+    movie.ImageInfos = new[] { new MediaBrowser.Controller.Entities.ItemImageInfo { Path = art, Type = MediaBrowser.Model.Entities.ImageType.Primary, DateModified = DateTime.UtcNow } };
+    var (ok1, m1) = env.Svc.UnstubItem(movie.Id.ToString()); // placeholder removed -> awaiting-restoration
+    Check("S35 placeholder removed", ok1 && EntryState(env.Reg, movie.Path) == "awaiting-restoration", m1);
+    BigFile(movie.Path); // the real file lands
+    var (ok, msg) = env.Svc.UnstubItem(movie.Id.ToString());
+    Check("S35 restored", ok && (msg ?? "").Contains("restored"), msg);
+    Check("S35 stash folder deleted despite zero badge references (never orphaned)", !Directory.Exists(folder));
+});
+
+Test("S31 v1.0.9: mixed container delete reports honestly - kept already-archived children are never a silent 204 (single-container path)", () =>
+{
+    var data = Path.Combine(tmpRoot, "s31-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E2"; e2.ParentId = season.Id;
+    e2.Path = Path.Combine(showDir, "S01E02.mkv"); WriteStub(e2.Path, "opS31");
+    var children = new List<BaseItem> { e1, e2 };
+    var deletes = new List<BaseItem>();
+    var env = MakeEnv(item: season, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season.Id ? (object)season : children.FirstOrDefault(c => c.Id == g)) : null;
+        if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); return null; }
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    PutEntry(env.Reg, e2.Id.ToString(), e2.Path, "stubbed", "opS31");
+    var http = MakeHttpContext(env.Svc, "/Items/" + season.Id, "DELETE", userId: env.User.Id);
+    var r = RunFilterDelete(env.Svc, http, "DELETE");
+    var txt = r.Result is Microsoft.AspNetCore.Mvc.ObjectResult o ? (string)o.Value : "";
+    Check("S31 mixed container honest 200 (not a silent 204)", r.Status == 200 && txt.Contains("kept"), "st=" + r.Status + " txt=" + txt);
+    Check("S31 regular archived, stub kept, no entry/native delete",
+        StubFormat.Inspect(e1.Path).IsConfirmedStub && StubFormat.Inspect(e2.Path).IsConfirmedStub
+        && deletes.Count == 0 && !r.NextCalled, "del=" + deletes.Count + " next=" + r.NextCalled);
+    // Zero-action variant: ONLY unvouched placeholders -> nothing was done, never a silent success
+    var data2 = Path.Combine(tmpRoot, "s31b-" + Guid.NewGuid().ToString("N"));
+    var showDir2 = Path.Combine(data2, "Show"); Directory.CreateDirectory(showDir2);
+    var season2 = new FakeSeason(); season2.Id = Guid.NewGuid(); season2.Name = "Season 2"; season2.Path = showDir2;
+    var e3 = new FakeEpisode(); e3.Id = Guid.NewGuid(); e3.Name = "E3"; e3.ParentId = season2.Id;
+    e3.Path = Path.Combine(showDir2, "S02E01.mkv"); WriteStub(e3.Path, "opS31b"); // no registry record -> unvouched
+    var children2 = new List<BaseItem> { e3 };
+    var env2 = MakeEnv(item: season2, data: data2, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children2;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season2.Id ? (object)season2 : children2.FirstOrDefault(c => c.Id == g)) : null;
+        if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); return null; }
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    var http2 = MakeHttpContext(env2.Svc, "/Items/" + season2.Id, "DELETE", userId: env2.User.Id);
+    var r2 = RunFilterDelete(env2.Svc, http2, "DELETE");
+    var txt2 = r2.Result is Microsoft.AspNetCore.Mvc.ObjectResult o2 ? (string)o2.Value : "";
+    Check("S31 zero-action container honest 200 (never a silent 204)", r2.Status == 200 && txt2.Contains("kept"), "st=" + r2.Status + " txt=" + txt2);
+    Check("S31 zero-action nothing deleted", deletes.Count == 0 && StubFormat.Inspect(e3.Path).IsConfirmedStub);
+});
+
+Test("S32 v1.0.9: bulk container selection with kept already-archived children reports honestly (200), never a silent clean 204", () =>
+{
+    var data = Path.Combine(tmpRoot, "s32-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E2"; e2.ParentId = season.Id;
+    e2.Path = Path.Combine(showDir, "S01E02.mkv"); WriteStub(e2.Path, "opS32");
+    var children = new List<BaseItem> { e1, e2 };
+    var env = MakeEnv(item: season, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season.Id ? (object)season : children.FirstOrDefault(c => c.Id == g)) : null;
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    PutEntry(env.Reg, e2.Id.ToString(), e2.Path, "stubbed", "opS32");
+    var h = MakeHttpContext(env.Svc, "/Items", "DELETE", queryIds: season.Id.ToString(), userId: env.User.Id);
+    var res = RunBulk(env.Svc, h, new[] { season.Id.ToString() });
+    Check("S32 bulk mixed container honest 200 + kept line", BulkStatus(res) == 200 && BulkText(res).Contains("kept"), BulkStatus(res) + " " + BulkText(res));
+    Check("S32 regular archived, stub kept", StubFormat.Inspect(e1.Path).IsConfirmedStub && StubFormat.Inspect(e2.Path).IsConfirmedStub);
+});
+
+Test("S33 v1.0.9: reconciliation never writes over a corruption-quarantined registry (history + journal evidence preserved)", () =>
+{
+    var data = Path.Combine(tmpRoot, "s33-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var mediaPath = Path.Combine(data, "gone.mkv"); // absent: recovery must not invent anything
+    StubJournal.Upsert(data, new JournalEntry { OpId = "opS33", Phase = JournalPhase.Preparing, Action = "stub",
+        ItemId = Guid.NewGuid().ToString(), Path = mediaPath, TempPath = mediaPath + ".aod-opS33.tmp", CreatedAt = DateTime.UtcNow.ToString("o") });
+    File.WriteAllText(Path.Combine(data, "registry.json"), "{ this is not json");
+    var env = MakeEnv(data: data); // registry ctor quarantines; service ctor runs Reconcile
+    Check("S33 registry flagged corrupted", env.Reg.CorruptionDetected);
+    Check("S33 no auto-created empty registry.json (history never silently lost)", !File.Exists(Path.Combine(data, "registry.json")));
+    Check("S33 quarantine copy kept", Directory.GetFiles(data, "registry.json.corrupt-*").Length == 1);
+    Check("S33 journal evidence preserved (record not consumed)", StubJournal.Load(data).Any(x => x.OpId == "opS33"));
+    Check("S33 ResolveCorruption refuses without a restored file", !env.Reg.ResolveCorruption());
 });
 
 Test("S2 exclusions always win: same id in allow+exclude lists, and excluded library nested inside a covered root", () =>
@@ -6401,6 +6571,11 @@ static class WinPaths
     public static extern uint GetShortPathName(string lpszLongPath, System.Text.StringBuilder lpszShortPath, uint cchBuffer);
 }
 class FakeVideo : MediaBrowser.Controller.Entities.Video
+{
+    public bool CanDeleteResult = true;
+    public override bool CanDelete(User user) => CanDeleteResult;
+}
+class FakeAudio : MediaBrowser.Controller.Entities.Audio.Audio
 {
     public bool CanDeleteResult = true;
     public override bool CanDelete(User user) => CanDeleteResult;

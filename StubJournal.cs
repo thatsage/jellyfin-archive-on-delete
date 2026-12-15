@@ -19,10 +19,12 @@ public class JournalEntry
 }
 
 /// <summary>
-/// Tiny crash journal for stub operations. Written BEFORE the file swap and
-/// marked Committed AFTER; on startup, uncommitted entries whose swap never
-/// happened are cleaned up (staged temp stubs removed) so a power cut mid-
-/// operation can never leave the library in a lie.
+/// Tiny crash journal for stub operations. An intent record is written BEFORE
+/// the file swap and REMOVED once the commit lands - recovery keys off the
+/// file evidence (stub signature + op-id), not a phase flag, so the Committed
+/// enum value is never written. On startup, records whose swap never happened
+/// are cleaned up (staged temp stubs removed) so a power cut mid-operation can
+/// never leave the library in a lie.
 /// </summary>
 public static class StubJournal
 {
@@ -112,6 +114,7 @@ public static class StubJournal
                 Directory.CreateDirectory(dataFolder);
                 var tmp = f + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 File.WriteAllText(tmp, JsonConvert.SerializeObject(entries, Formatting.None), new System.Text.UTF8Encoding(false));
+                using (var fs = new FileStream(tmp, FileMode.Open, FileAccess.Write)) fs.Flush(true); // power-cut durability before the rename
                 File.Move(tmp, f, true);
                 return true;
             }
