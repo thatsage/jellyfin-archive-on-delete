@@ -2657,6 +2657,27 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
     /// directories for video items - and removes them recursively).</summary>
     private static readonly DeleteOptions EntryOnlyDelete = new DeleteOptions { DeleteFileLocation = false };
 
+    /// <summary>True when any recursive descendant of a container has a file present at its
+    /// recorded path (media reappeared under the container). The entry-only container delete
+    /// cascades descendant entry removal inside Jellyfin, so such descendants must keep their
+    /// entries. Enumeration reuses the same child query as classification; a failed probe
+    /// fails closed (treated as restored).</summary>
+    public bool HasRestoredDescendant(BaseItem container)
+    {
+        if (container == null) return false;
+        try
+        {
+            foreach (var child in ContainerChildren(container))
+                if (child != null && !string.IsNullOrEmpty(child.Path) && File.Exists(child.Path)) return true;
+            return false;
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning(ex, "Archive on Delete: descendant probe failed for '{Name}' - entries kept", container.Name);
+            return true;
+        }
+    }
+
     /// <summary>Remove one already-purged library entry WITHOUT any filesystem operation.
     /// Used by the single-item purge path and by tombstoned retries. Verified against the
     /// installed server (JF13 assemblies) and Jellyfin source (master/10.11/10.10):

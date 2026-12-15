@@ -27,7 +27,10 @@ namespace Jellyfin.Plugin.ArchiveOnDelete;
 /// Inside archive scope (enabled libraries, or legacy kind toggles):
 ///   delete eligible video             -> archived as stub (204) - watched or not unless the
 ///                                        optional RequireWatched gate is on (off by default)
-///   repeat delete on a VERIFIED archive -> purges the stub (204; tombstoned, re-requestable).
+///   repeat delete on a VERIFIED archive -> purges the stub AND removes the library entry
+///                                        entry-only (204; tombstoned, re-requestable; no 3rd
+///                                        delete). A tombstoned/missing-file retry removes the
+///                                        leftover entry entry-only - never the native delete.
 ///                                        Real media is NEVER purged: the placeholder signature
 ///                                        AND the recorded op-id must match the registry record
 ///                                        (re-verified under the per-file lock), else refused.
@@ -46,7 +49,7 @@ namespace Jellyfin.Plugin.ArchiveOnDelete;
 ///                                        eligible stubs. Real media is never permanently
 ///                                        deleted here, and one file never gets two actions
 ///                                        (archive + purge) within a single request.
-/// Outside scope / excluded / file CONFIRMED absent -> normal Jellyfin behavior;
+/// Outside scope / excluded / file CONFIRMED absent (not tombstoned) -> normal Jellyfin behavior;
 /// unreachable/uncertain storage -> refused (fail closed). Route matching
 /// covers every native variation (trailing slash included, verified live).
 /// Permanent removal: a second delete of a verified archive purges it, or the admin API
@@ -240,10 +243,18 @@ public class StubOnDeleteFilter : IAsyncActionFilter
                     if (cleanNoRemainingManaged)
                     {
                         // Fully clean batch (nothing skipped/failed/pending/kept): remove the
-                        // container's library entries entry-only (DeleteFileLocation=false) -
-                        // no native recursive delete, no filesystem sweep. Truly-empty
-                        // directories are removed best-effort (non-recursive); any remaining
-                        // file (stub residue, sidecar, unrelated) keeps its directory alive.
+                        // container's library entries entry-only (DeleteFileLocation=false).
+                        // No filesystem operation of any kind happens here - directories
+                        // (empty or not) are left exactly as they are.
+                        // The entry-only container delete cascades descendant entry removal
+                        // inside Jellyfin - never discard a descendant whose media reappeared.
+                        if (svc.HasRestoredDescendant(verdict.Item))
+                        {
+                            log.LogWarning("Archive on Delete: '{Name}' clean batch but descendant media reappeared - container entries kept", cname);
+                            context.Result = new ObjectResult("Archive on Delete: '" + cname + "' - media reappeared under this container; its entries were kept. Delete again to re-archive.")
+                            { StatusCode = StatusCodes.Status409Conflict };
+                            return;
+                        }
                         if (svc.RemoveEntryOnly(verdict.Item))
                         {
                             // Verified: DeleteFileLocation=false cascades the DB-entry removal to
@@ -438,7 +449,7 @@ public class StubOnDeleteFilter : IAsyncActionFilter
         }
         var purgeSelection = archivedSel > 0 && regular == 0 && blocked == 0;
         // phase 2: act on the decided mode
-        int archived = 0, already = 0, purged = 0, failed = 0, pending = 0;
+        int archived = 0, already = 0, purged = 0, failed = 0, pending = 0, entriesRemoved = 0;
         var report = new List<string>();
         var notes = new List<string>(); // archived-but-persistence-pending: honest, never "kept"
         var seenPaths = new HashSet<string>(StringComparer.Ordinal);
@@ -488,6 +499,12 @@ public class StubOnDeleteFilter : IAsyncActionFilter
                     foreach (var line in fl) report.Add(name + " > " + line);
                     foreach (var line in pp) notes.Add(name + " > " + line);
                     break;
+                case VerdictKind.EntryRemove:
+                    // Tombstoned retry in a bulk selection: remove the leftover entry
+                    // entry-only - never native, never a filesystem operation.
+                    if (svc.RemoveEntryOnly(v.Item)) entriesRemoved++;
+                    else { failed++; report.Add(name + ": leftover entry could not be removed - kept"); }
+                    break;
                 case VerdictKind.Refused:
                 case VerdictKind.Indeterminate:
                     report.Add(name + ": " + (v.Message ?? "kept - not verifiable"));
@@ -500,10 +517,11 @@ public class StubOnDeleteFilter : IAsyncActionFilter
         var mode = purgeSelection ? "all-archived: purge" : (archivedSel > 0 ? "mixed: keep stubs" : "regular: archive");
         log.LogInformation("Archive on Delete: bulk batch ({Mode}) - archived {A}, already {Al}, purged {Pu}, failed {F}, pending {P}, report {R} line(s)",
             mode, archived, already, purged, failed, pending, report.Count);
-        var clean = archived + already + purged > 0 && report.Count == 0 && notes.Count == 0;
+        var clean = archived + already + purged + entriesRemoved > 0 && report.Count == 0 && notes.Count == 0;
         var summary = "Archive on Delete bulk: archived " + archived +
             (already > 0 ? ", already archived and kept " + already : "") +
             (purged > 0 ? ", purged " + purged + " verified archive(s) - stub removed, tombstoned and re-requestable" : "") +
+            (entriesRemoved > 0 ? ", removed " + entriesRemoved + " leftover entr" + (entriesRemoved == 1 ? "y" : "ies") + " of tombstoned item(s)" : "") +
             (pending > 0 ? " (" + pending + " file(s) replaced but registry persistence pending recovery)" : "") +
             ", kept/failed " + report.Count + ". Real media was never permanently deleted through this request; " +
             "library entries and watch history are preserved." +
@@ -537,7 +555,14 @@ public class StubOnDeleteFilter : IAsyncActionFilter
         // exactly like a failed authorization probe.
         var fs = ArchiveFileProbe.Probe(p);
         if (fs == ArchiveFileState.Uncertain) return true;
-        if (fs == ArchiveFileState.VerifiedMissing) return false;
+        if (fs == ArchiveFileState.VerifiedMissing)
+        {
+            // Tombstoned (we purged it before): block the bulk - RunBulk removes the
+            // leftover entry entry-only; a native bulk delete could sweep directories.
+            var tEntry = svc.FindEntry(itemId);
+            if (tEntry != null && string.Equals(tEntry.State, "deleted", StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
         return !svc.IsExcluded(p);
     }
 

@@ -2994,6 +2994,111 @@ Test("S18 v1.0.9: nested container media enumerated recursively - real nested vi
         StubFormat.Inspect(nestedReal.Path).IsConfirmedStub && StubFormat.Inspect(nestedStub.Path).IsConfirmedStub);
 });
 
+Test("S21 v1.0.9: HasRestoredDescendant - false when all descendant files absent, true when one reappeared (fail-closed probe)", () =>
+{
+    var data = Path.Combine(tmpRoot, "s21-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E2"; e2.ParentId = season.Id;
+    e2.Path = BigFile(Path.Combine(showDir, "S01E02.mkv"), 400000);
+    var children = new List<BaseItem> { e1, e2 };
+    var env = MakeEnv(item: season, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season.Id ? (object)season : children.FirstOrDefault(c => c.Id == g)) : null;
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    File.Delete(e1.Path); File.Delete(e2.Path); // purged state
+    Check("S21 all absent -> false (safe to remove entries)", !env.Svc.HasRestoredDescendant(season));
+    BigFile(e2.Path, 400000); // one descendant's media reappeared
+    Check("S21 one reappeared -> true (entries must be kept)", env.Svc.HasRestoredDescendant(season));
+    File.Delete(e2.Path);
+    Check("S21 absent again -> false", !env.Svc.HasRestoredDescendant(season));
+});
+
+Test("S22 v1.0.9: bulk tombstoned retry - leftover entry removed entry-only, never native, honest 204", () =>
+{
+    var data = Path.Combine(tmpRoot, "s22-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
+    var pth = BigFile(Path.Combine(data, "Movie.mkv"), 400000);
+    var mv = MovieFile(pth, "Movie");
+    var deletes = new List<BaseItem>(); var delOpts = new List<DeleteOptions>();
+    var env = MakeEnv(item: mv, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return new List<BaseItem> { mv };
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g && g == mv.Id ? (object)mv : null;
+        if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); delOpts.Add((DeleteOptions)a[1]); return null; }
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    var (ok1, m1) = env.Svc.StubItemCoreForUser(mv, env.User.Id.ToString());
+    Check("S22 archived", ok1 && StubFormat.Inspect(pth).IsConfirmedStub, m1);
+    var (ok2, m2) = env.Svc.PurgeItemForUser(mv.Id.ToString(), env.User.Id.ToString());
+    Check("S22 purged (tombstoned, file gone, entry still in library)", ok2 && !File.Exists(pth) && EntryState(env.Reg, pth) == "deleted", m2);
+    var http = MakeHttpContext(env.Svc, "/Items/", "DELETE", mv.Id.ToString(), userId: env.User.Id);
+    var r = RunFilterDelete(env.Svc, http, "DELETE");
+    Check("S22 bulk intercepts tombstoned id (no native), entry-only removal, 204",
+        r.Status == 204 && !r.NextCalled && deletes.Count == 1 && deletes[0].Id == mv.Id && !delOpts[0].DeleteFileLocation,
+        "st=" + r.Status + " next=" + r.NextCalled + " del=" + deletes.Count);
+    Check("S22 tombstone intact", EntryState(env.Reg, pth) == "deleted");
+});
+
+Test("S23 v1.0.9: bulk mixed - regular archives while the tombstoned selection member gets entry-only removal", () =>
+{
+    var data = Path.Combine(tmpRoot, "s23-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
+    var pth1 = BigFile(Path.Combine(data, "Movie1.mkv"), 400000);
+    var mv1 = MovieFile(pth1, "Movie1");
+    var pth2 = BigFile(Path.Combine(data, "Movie2.mkv"), 400000);
+    var mv2 = MovieFile(pth2, "Movie2");
+    var deletes = new List<BaseItem>();
+    var lib = new Dictionary<Guid, BaseItem> { [mv1.Id] = mv1, [mv2.Id] = mv2 };
+    var env = MakeEnv(item: mv1, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return new List<BaseItem> { mv1, mv2 };
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g && lib.TryGetValue(g, out var it) ? it : null;
+        if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); return null; }
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    var (ok1, _) = env.Svc.StubItemCoreForUser(mv1, env.User.Id.ToString());
+    var (ok2, _) = env.Svc.PurgeItemForUser(mv1.Id.ToString(), env.User.Id.ToString());
+    Check("S23 setup: mv1 tombstoned, mv2 real", ok1 && ok2 && !File.Exists(pth1) && EntryState(env.Reg, pth1) == "deleted");
+    var http = MakeHttpContext(env.Svc, "/Items/", "DELETE", mv1.Id + "," + mv2.Id, userId: env.User.Id);
+    var r = RunFilterDelete(env.Svc, http, "DELETE");
+    Check("S23 bulk: mv2 archived, mv1 entry removed entry-only, no native",
+        r.Status == 204 && !r.NextCalled && deletes.Count == 1 && deletes[0].Id == mv1.Id
+        && StubFormat.Inspect(pth2).IsConfirmedStub && !File.Exists(pth1),
+        "st=" + r.Status + " next=" + r.NextCalled + " del=" + deletes.Count);
+});
+
+Test("S24 v1.0.9: bulk entry-removal failure reported honestly (200 with details, tombstone intact, never native)", () =>
+{
+    var data = Path.Combine(tmpRoot, "s24-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
+    var pth = BigFile(Path.Combine(data, "Movie.mkv"), 400000);
+    var mv = MovieFile(pth, "Movie");
+    var env = MakeEnv(item: mv, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return new List<BaseItem> { mv };
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g && g == mv.Id ? (object)mv : null;
+        if (m.Name == "DeleteItem") throw new InvalidOperationException("db unavailable");
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    var (ok1, _) = env.Svc.StubItemCoreForUser(mv, env.User.Id.ToString());
+    var (ok2, _) = env.Svc.PurgeItemForUser(mv.Id.ToString(), env.User.Id.ToString());
+    Check("S24 setup purged", ok1 && ok2);
+    var http = MakeHttpContext(env.Svc, "/Items/", "DELETE", mv.Id.ToString(), userId: env.User.Id);
+    var r = RunFilterDelete(env.Svc, http, "DELETE");
+    Check("S24 honest 200 with failure detail (not a false 204), no native", r.Status == 200 && !r.NextCalled, "st=" + r.Status + " next=" + r.NextCalled);
+    Check("S24 tombstone intact for retry", EntryState(env.Reg, pth) == "deleted");
+});
+
 Test("S2 exclusions always win: same id in allow+exclude lists, and excluded library nested inside a covered root", () =>
 {
     var dataA = Path.Combine(tmpRoot, "s2a-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(dataA);
