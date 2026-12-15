@@ -1,0 +1,48 @@
+name: regression suite
+
+# Runs the synthetic regression harness (tests/) against the OFFICIAL Jellyfin 12.4
+# NuGet assemblies - no Jellyfin installation or container needed on the runner.
+# ubuntu-latest additionally exercises the real POSIX filesystem: case-sensitive
+# paths (CP6) and non-root permission failures (CP7); windows-latest the ignore-case
+# semantics. This is regression coverage, NOT full Docker integration testing (see
+# README "Linux / Docker" for the optional manual smoke procedure).
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Package release zip (must carry both license texts)
+        shell: pwsh
+        run: |
+          ./build.ps1 -Package
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = Get-ChildItem dist\*.zip | Select-Object -First 1
+          $names = ([System.IO.Compression.ZipFile]::OpenRead($zip.FullName)).Entries | ForEach-Object { $_.FullName }
+          foreach ($n in @('Jellyfin.Plugin.ArchiveOnDelete.dll', 'meta.json', 'LICENSE', 'licenses/GPL-3.0.txt'))
+          {
+              if ($names -notcontains $n) { throw "release zip is missing $n" }
+          }
+          Write-Host "release zip OK: $($names -join ', ')"
+  suite:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Run regression suite
+        run: dotnet run --project tests -v q

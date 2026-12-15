@@ -1,0 +1,59 @@
+# Archive on Delete regression harness
+
+Synthetic, dependency-free regression tests for the plugin: every Jellyfin service is
+a fake (`DispatchProxy` interfaces / `BaseItem` subclasses), every HTTP context is a
+synthetic `DefaultHttpContext`, and every file lives in a disposable temp directory.
+**Nothing here touches a real Jellyfin server, a real library, or production media** —
+passing these checks is regression coverage, NOT a live integration test (the main
+README's "Linux / Docker" section lists what remains unverified).
+
+## Requirements
+
+- .NET 10 SDK — that is all.
+- No Jellyfin installation needed: the default build compiles against the official
+  Jellyfin 12.4 NuGet packages. To compile against a specific server's assemblies
+  instead, pass `-p:JfDir="<Jellyfin server dir>"` (trailing separator optional).
+
+## Run
+
+```
+dotnet run --project tests -v q          # official 12.4 NuGet references (default)
+dotnet run --project tests -v q -p:JfDir="<Jellyfin server dir>"   # server assemblies
+```
+
+Expected output ends with:
+
+```
+=== 836 passed, 0 failed ===    (839 on Linux - platform checks exercise the real host filesystem)
+```
+
+Exit code is 0 only when everything passes (usable in CI — `.github/workflows/ci.yml`
+runs this on ubuntu-latest and windows-latest).
+
+## What is covered
+
+- **Delete-to-stub lifecycle:** stub creation under the path lock, op-id revalidation,
+  second-delete purge + persisted tombstones, journal commit/quarantine, crash
+  reconciliation (recovered stubs, missing ≠ restored, foreign temp files preserved).
+- **Authorization & scope:** admin vs non-admin delete semantics, tri-state auth probes,
+  library-scope resolution (id + physical roots, case-aware boundaries), fail-closed
+  refusals (unresolved scope, batch containers, storage probes), user-scoped per-child
+  checks for season/series deletes.
+- **Play-to-restore:** the `PlaybackStart` hook, provider identity verification (Radarr
+  path-first movie identity; Sonarr episode-level + recorded SxxExx identity), Seerr
+  movie/TV/anime fallback rules, honest failure reporting, retry semantics.
+- **Platform compatibility:** OS-aware path comparisons, real case-differing files on
+  POSIX, non-root permission failures, data-dir derivation + the atomic restart-safe
+  legacy migration, proxy-safe settings page + 12.x web-client credential lookup,
+  host-derived provider hints, no machine-specific literals anywhere.
+- **Badges:** ARCHIVED pill compositing, stash/restore safety, cleanup honesty.
+- **Dashboard:** settings page behavior (prefill, Save gating, library discovery),
+  status endpoints, honest standalone wording.
+
+## Not covered (needs a real server)
+
+Live authentication against a real Jellyfin, whether Web / Android TV / Moonfin clients
+actually expose Delete for authorized non-admin accounts, write-side Radarr/Sonarr/Seerr
+behavior against live instances, production-shaped registry migration, filesystem race
+behavior, and full Docker integration (volumes, PUID/PGID, container replacement,
+reverse proxies).

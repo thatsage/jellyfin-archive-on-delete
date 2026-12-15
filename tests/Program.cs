@@ -1,0 +1,5761 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Security.Claims;
+using Jellyfin.Database.Implementations.Entities;
+using Jellyfin.Plugin.ArchiveOnDelete;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Controller.Entities.TV;
+using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Session;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.Extensions.Primitives;
+using Microsoft.Extensions.DependencyInjection; // PR19 cold-start warmup (extension methods)
+using Microsoft.Extensions.Logging;
+using static Helpers;
+using HU = Helpers;
+
+// ============ harness plumbing (top-level) ============
+int pass = 0, fail = 0;
+var failures = new List<string>();
+void Check(string name, bool ok, string detail = "")
+{
+    Console.WriteLine((ok ? "PASS " : "FAIL ") + name + (ok || detail.Length == 0 ? "" : " :: " + detail));
+    if (ok) pass++; else { fail++; failures.Add(name); }
+}
+void Test(string name, Action body)
+{
+    try { body(); }
+    catch (Exception ex) { var e2 = ex.InnerException ?? ex; if (name.StartsWith("R5") || name.StartsWith("R10") || name.StartsWith("T3b") || name.StartsWith("T6") || name.StartsWith("D2") || name.StartsWith("D3") || name.StartsWith("AC")) Console.WriteLine(e2.ToString()); Check(name, false, e2.GetType().Name + ": " + e2.Message.Split('\n')[0]); }
+}
+
+object MakeProxy(Type iface, Func<MethodInfo, object[], object> fn)
+{
+    var p = DispatchProxy.Create(iface, typeof(Handler));
+    ((Handler)p).Fn = fn;
+    return p;
+}
+ILogger<T> LoggerFor<T>() => (ILogger<T>)MakeProxy(typeof(ILogger<>).MakeGenericType(typeof(T)), (m, a) => m.Name == "IsEnabled" ? (object)false : null);
+
+
+
+PluginConfiguration UseConfig(Action<PluginConfiguration> setup = null)
+{
+    var p = (Plugin)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(Plugin));
+    var cfg = new PluginConfiguration();
+    setup?.Invoke(cfg);
+    typeof(MediaBrowser.Common.Plugins.BasePlugin<PluginConfiguration>)
+        .GetProperty("Configuration", BindingFlags.Public | BindingFlags.Instance).SetValue(p, cfg);
+    typeof(Plugin).GetField("<Instance>k__BackingField", BindingFlags.NonPublic | BindingFlags.Static).SetValue(null, p);
+    return cfg;
+}
+
+var tmpRoot = Path.Combine(Path.GetTempPath(), "aod-r3-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(tmpRoot);
+
+Env MakeEnv(bool watched = true, Action<PluginConfiguration> cfg = null, BaseItem item = null, Func<string, bool> sees = null, string data = null, Func<MethodInfo, object[], object> libOverride = null, StubRegistry reg = null, Func<MethodInfo, object[], object> userOverride = null, Func<MethodInfo, object[], object> sessOverride = null, bool? persistResult = null, Func<ILibraryManager, IUserDataManager, IUserManager, StubRegistry, ISessionManager, ILogger<StubService>, StubService> svcFactory = null)
+{
+    UseConfig(cfg);
+    data ??= Path.Combine(tmpRoot, Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    reg ??= new StubRegistry(data);
+    var env = new Env { Reg = reg, Data = data, Sees = sees ?? (_ => true) };
+    var lib = MakeProxy(typeof(ILibraryManager), libOverride ?? ((m, a) =>
+    {
+        // default: one fake library covering the whole test tree (items always live under it)
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (item == null) return null;
+        if (m.Name == "GetItemList") return new List<BaseItem> { item };
+        if (m.Name == "GetItemById") return a[0] is Guid g && g == item.Id && env.Sees(item.Id.ToString()) ? item : null;
+        return null;
+    }));
+    var ud = MakeProxy(typeof(IUserDataManager), (m, a) => m.Name == "GetUserData" ? (watched ? NewUserData(true) : NewUserData(false)) : null);
+    var users = userOverride != null ? MakeProxy(typeof(IUserManager), userOverride)
+        : MakeProxy(typeof(IUserManager), (m, a) =>
+            m.Name == "GetUserById" ? (a[0].Equals(env.User.Id) ? env.User : null)
+            : m.Name == "GetUsers" ? new List<User> { env.User } : null);
+    var sessions = (ISessionManager)(sessOverride != null
+        ? MakeProxy(typeof(ISessionManager), sessOverride)
+        : MakeProxy(typeof(ISessionManager), (m, a) => m.Name == "GetSessions" ? Activator.CreateInstance(typeof(List<>).MakeGenericType(m.ReturnType.GetGenericArguments()[0])) : null));
+    env.Sessions = sessions;
+    TestStubService.PersistPinned = persistResult;
+    env.Svc = svcFactory != null
+        ? svcFactory((ILibraryManager)lib, (IUserDataManager)ud, (IUserManager)users, reg, sessions, LoggerFor<StubService>())
+        : persistResult.HasValue
+            ? new TestStubService((ILibraryManager)lib, (IUserDataManager)ud, (IUserManager)users, reg, sessions, LoggerFor<StubService>(), persistResult.Value)
+            : new StubService((ILibraryManager)lib, (IUserDataManager)ud, (IUserManager)users, reg, sessions, LoggerFor<StubService>());
+    return env;
+}
+FakeMovie MovieFile(string path, string name = "T")
+{
+    var m = new FakeMovie();
+    m.Id = Guid.NewGuid();
+    m.Name = name;
+    m.Path = path;
+    return m;
+}
+void PutEntry(StubRegistry reg, string itemId, string path, string state, string opId, DateTime? stubbedAt = null)
+{
+    var e = new StubEntry
+    {
+        ItemId = itemId, Title = "T", Path = path, State = state, OpId = opId, Kind = "movie",
+        StubbedAt = (stubbedAt ?? DateTime.UtcNow).ToString("o")
+    };
+    reg.Put(e);
+    reg.Save();
+}
+void WriteStub(string path, string opId) => File.WriteAllBytes(path, StubFormat.Build(opId, "body"));
+string EntryState(StubRegistry reg, string path)
+    => reg.Snapshot().FirstOrDefault(x => string.Equals(x.Path, path, StringComparison.OrdinalIgnoreCase))?.State;
+
+// ---- HTTP fakes ----
+HttpContext MakeHttpContext(StubService svc, string urlPath, string method, string queryIds = null, bool apiKey = false, bool authed = true, Guid? userId = null, string userName = "tester", bool nameIdOnly = false)
+{
+    var ctx = new DefaultHttpContext();
+    PropSet(ctx.Request, "Path", new PathString(urlPath));
+    PropSet(ctx.Request, "Method", method);
+    if (queryIds != null)
+        ctx.Features.Set<IQueryFeature>(new TestQueryFeature(new Dictionary<string, StringValues> { ["ids"] = queryIds }));
+    var prov = new MapProvider();
+    prov.Map(typeof(StubService), svc);
+    prov.Map(typeof(ILogger<StubOnDeleteFilter>), LoggerFor<StubOnDeleteFilter>());
+    ctx.RequestServices = prov;
+    if (authed)
+    {
+        var claims = new List<Claim>();
+        // Jellyfin 13 layout: GUID in internal Jellyfin-UserId / Jellyfin-IsApiKey claims while
+        // ClaimTypes.NameIdentifier carries the USERNAME. nameIdOnly reproduces that quirk.
+        if (apiKey) { claims.Add(new Claim("Jellyfin-IsApiKey", "true")); claims.Add(new Claim("IsApiKey", "true")); }
+        else if (userId != null)
+        {
+            if (!nameIdOnly) claims.Add(new Claim("Jellyfin-UserId", userId.Value.ToString()));
+            claims.Add(new Claim(ClaimTypes.NameIdentifier, nameIdOnly ? userName : userName));
+        }
+        var ident = new ClaimsIdentity(claims, apiKey ? "Jellyfin.ApiKey" : "test-auth");
+        PropSet(ctx, "User", new ClaimsPrincipal(ident));
+    }
+    return ctx;
+}
+VerdictBox Evaluate(StubService svc, HttpContext http, string itemId)
+{
+    var mi = typeof(StubOnDeleteFilter).GetMethod("Evaluate", BindingFlags.NonPublic | BindingFlags.Static);
+    return new VerdictBox(mi.Invoke(null, new object[] { http, svc, itemId }));
+}
+List<string> BulkBlocked(StubService svc, HttpContext http)
+{
+    var mi = typeof(StubOnDeleteFilter).GetMethod("BulkBlocked", BindingFlags.NonPublic | BindingFlags.Static);
+    return ((IEnumerable<string>)mi.Invoke(null, new object[] { svc, http })).ToList();
+}
+object RunBulk(StubService svc, HttpContext http, string[] ids) // drive the real batch pipeline
+{
+    var mi = typeof(StubOnDeleteFilter).GetMethod("RunBulk", BindingFlags.NonPublic | BindingFlags.Static);
+    return mi.Invoke(null, new object[] { svc, http, LoggerFor<StubOnDeleteFilter>(), ids });
+}
+string BulkText(object res) => res is Microsoft.AspNetCore.Mvc.ObjectResult o ? (string)o.Value : "";
+int BulkStatus(object res) => res is Microsoft.AspNetCore.Mvc.ObjectResult o ? o.StatusCode ?? -1
+    : res is Microsoft.AspNetCore.Mvc.StatusCodeResult s ? s.StatusCode : -1;
+string BigFile(string path, int bytes = 400000)
+{
+    Directory.CreateDirectory(Path.GetDirectoryName(path));
+    var rnd = new Random(7); var arr = new byte[bytes]; rnd.NextBytes(arr);
+    File.WriteAllBytes(path, arr);
+    return path;
+}
+
+// ================= round-2 regressions (kept) =================
+Test("T1a unstub refuses op-id mismatch (file survives)", () =>
+{
+    var env = MakeEnv();
+    var pth = Path.Combine(env.Data, "real.mkv");
+    WriteStub(pth, "other-op");
+    PutEntry(env.Reg, Guid.NewGuid().ToString(), pth, "stubbed", "my-op");
+    var (ok, msg) = env.Svc.UnstubItem(env.Reg.Snapshot()[0].ItemId, false);
+    Check("T1a refused", !ok, msg);
+    Check("T1a file intact", File.Exists(pth));
+    Check("T1a state unchanged", EntryState(env.Reg, pth) == "stubbed");
+});
+Test("T1b unstub refuses when a real video sits at the path", () =>
+{
+    var env = MakeEnv();
+    var pth = BigFile(Path.Combine(env.Data, "real.mkv"), 300000);
+    PutEntry(env.Reg, Guid.NewGuid().ToString(), pth, "stubbed", "my-op");
+    var (ok, _) = env.Svc.UnstubItem(env.Reg.Snapshot()[0].ItemId, false);
+    Check("T1b refused", !ok);
+    Check("T1b video intact", new FileInfo(pth).Length == 300000);
+});
+Test("T1c unstub succeeds on verified matching stub", () =>
+{
+    var env = MakeEnv();
+    var pth = Path.Combine(env.Data, "real.mkv");
+    WriteStub(pth, "my-op");
+    var id = Guid.NewGuid().ToString();
+    PutEntry(env.Reg, id, pth, "stubbed", "my-op");
+    var (ok, msg) = env.Svc.UnstubItem(id, false);
+    Check("T1c ok", ok, msg);
+    Check("T1c stub gone", !File.Exists(pth));
+    Check("T1c awaiting restoration (unstub is NOT restoration)", EntryState(env.Reg, pth) == "awaiting-restoration", EntryState(env.Reg, pth) ?? "null");
+});
+Test("T2 MutateEntry persists to disk", () =>
+{
+    var env = MakeEnv();
+    var id = Guid.NewGuid().ToString();
+    var pth = Path.Combine(env.Data, "x.mkv");
+    PutEntry(env.Reg, id, pth, "stubbed", "op");
+    var ok = env.Reg.MutateEntry(id, null, e => { e.State = "deleted"; e.DeletedAt = DateTime.UtcNow.ToString("o"); });
+    Check("T2 mutate true", ok);
+    var reloaded = new StubRegistry(env.Data);
+    Check("T2 tombstone on disk", EntryState(reloaded, pth) == "deleted");
+});
+Test("T2b MutateEntry no-match false, nothing changed", () =>
+{
+    var env = MakeEnv();
+    var pth = Path.Combine(env.Data, "x.mkv");
+    PutEntry(env.Reg, Guid.NewGuid().ToString(), pth, "stubbed", "op");
+    var ok = env.Reg.MutateEntry(Guid.NewGuid().ToString(), null, e => e.State = "deleted");
+    Check("T2b false", !ok);
+    Check("T2b unchanged", EntryState(env.Reg, pth) == "stubbed");
+});
+Test("T3 journal failure reported (not swallowed)", () =>
+{
+    var blocker = Path.Combine(tmpRoot, "blocker-" + Guid.NewGuid().ToString("N"));
+    File.WriteAllText(blocker, "file, not folder");
+    var ok = StubJournal.Upsert(blocker, new JournalEntry { OpId = "opX" });
+    Check("T3 false on failure", !ok);
+});
+Test("T3b full stub cycle commits, second stub idempotent-refused", () =>
+{
+    var env = MakeEnv(item: null);
+    var pth = BigFile(Path.Combine(env.Data, "cyc.mkv"), 500000);
+    var item = MovieFile(pth);
+    var env2 = MakeEnv(item: item, data: env.Data);
+    // replace registry with the shared one: rebuild env manually is overkill - use env2's own registry on same dir
+    var r = env2.Svc.StubItemCore(item);
+    Check("T3b stubbed ok", r.ok, r.message);
+    Check("T3b magic stub on disk", StubFormat.Inspect(pth).Kind.ToString() == "Confirmed");
+    Check("T3b registry stubbed", EntryState(env2.Reg, pth) == "stubbed");
+    var r2 = env2.Svc.StubItemCore(item);
+    Check("T3b idempotent refusal", !r2.ok && r2.message.Contains("Already stubbed"), r2.message);
+});
+Test("T4 corrupted registry quarantined + lockout survives restart", () =>
+{
+    var data = Path.Combine(tmpRoot, "corr-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    File.WriteAllText(Path.Combine(data, "registry.json"), "{ this is not json !!!");
+    var reg = new StubRegistry(data);
+    Check("T4 flag", reg.CorruptionDetected);
+    Check("T4 quarantined copy", Directory.GetFiles(data, "registry.json.corrupt-*").Length == 1);
+    Check("T4 marker written", File.Exists(Path.Combine(data, "registry.corruption.lock")));
+    var pth = BigFile(Path.Combine(data, "v.mkv"), 100000);
+    var item = MovieFile(pth);
+    var svc = MakeEnv(data: data, item: item).Svc;
+    var r = svc.StubItemCore(item);
+    Check("T4 stub blocked", !r.ok && r.message.Contains("corrupted"), r.message);
+    Check("T4 file untouched", File.Exists(pth));
+    // restart simulation: a NEW registry instance on the same folder must stay locked out
+    var reg2 = new StubRegistry(data);
+    Check("T4 lockout survives restart", reg2.CorruptionDetected);
+    Check("T4 resolve without restored json refused", !reg2.ResolveCorruption());
+    File.WriteAllText(Path.Combine(data, "registry.json"), "[]");
+    Check("T4 resolve after restore ok", reg2.ResolveCorruption());
+    Check("T4 flag cleared", !reg2.CorruptionDetected);
+    var reg3 = new StubRegistry(data);
+    Check("T4 still clear after second restart", !reg3.CorruptionDetected);
+});
+Test("T4b migration aborts without backup", () =>
+{
+    var data = Path.Combine(tmpRoot, "mig-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    File.WriteAllText(Path.Combine(data, "registry.json"), "[{\"ItemId\":\"a1\",\"Title\":\"Old\",\"Path\":\"M:\\\\Old.mkv\",\"OriginalSize\":10,\"State\":\"stubbed\"}]");
+    Directory.CreateDirectory(Path.Combine(data, "registry.json.pre-v2.bak")); // blocks File.Copy
+    var reg = new StubRegistry(data);
+    Check("T4b warning", !string.IsNullOrEmpty(reg.MigrationWarning));
+    Check("T4b original intact", File.ReadAllText(Path.Combine(data, "registry.json")).Contains("Old"));
+});
+Test("T6a crash after swap -> recovers to stubbed, journal cleared", () =>
+{
+    var data = Path.Combine(tmpRoot, "r6a-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = Path.Combine(data, "v.mkv");
+    WriteStub(pth, "opA");
+    var id = Guid.NewGuid().ToString();
+    var reg = new StubRegistry(data);
+    PutEntry(reg, id, pth, "stubbing", "opA");
+    StubJournal.Upsert(data, new JournalEntry { OpId = "opA", Phase = JournalPhase.Preparing, Action = "stub", ItemId = id, Path = pth, TempPath = pth + ".aod-opA.tmp", CreatedAt = DateTime.UtcNow.ToString("o") });
+    var svc = MakeEnv(data: data, reg: reg).Svc; // constructor runs Reconcile
+    Check("T6a stubbed", EntryState(reg, pth) == "stubbed", EntryState(reg, pth) ?? "null");
+    Check("T6a journal cleared", StubJournal.Load(data).Count == 0);
+});
+Test("T6b missing file -> missing (never 'restored')", () =>
+{
+    var data = Path.Combine(tmpRoot, "r6b-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = Path.Combine(data, "gone.mkv");
+    var reg = new StubRegistry(data);
+    PutEntry(reg, "mid", pth, "stubbed", "opB");
+    _ = MakeEnv(data: data, reg: reg).Svc;
+    Check("T6b missing", EntryState(reg, pth) == "missing", EntryState(reg, pth) ?? "null");
+});
+Test("T6c foreign temp preserved + journal retained", () =>
+{
+    var data = Path.Combine(tmpRoot, "r6c-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = BigFile(Path.Combine(data, "orig.mkv"), 200000);
+    var temp = pth + ".aod-opC.tmp";
+    File.WriteAllText(temp, "unrelated content, definitely not our stub marker");
+    var reg = new StubRegistry(data);
+    PutEntry(reg, "cid", pth, "stubbing", "opC");
+    StubJournal.Upsert(data, new JournalEntry { OpId = "opC", Phase = JournalPhase.Preparing, Action = "stub", ItemId = "cid", Path = pth, TempPath = temp, CreatedAt = DateTime.UtcNow.ToString("o") });
+    _ = MakeEnv(data: data, reg: reg).Svc;
+    Check("T6c temp preserved", File.Exists(temp));
+    Check("T6c journal retained", StubJournal.Load(data).Count == 1);
+});
+Test("T8a session lookup failure -> refuses", () =>
+{
+    var env = MakeEnv();
+    var svcNoSess = new StubService((ILibraryManager)MakeProxy(typeof(ILibraryManager), (m, a) => null),
+        (IUserDataManager)MakeProxy(typeof(IUserDataManager), (m, a) => null),
+        (IUserManager)MakeProxy(typeof(IUserManager), (m, a) => new List<User>()),
+        env.Reg, null, LoggerFor<StubService>());
+    var item = MovieFile(BigFile(Path.Combine(env.Data, "f8a.mkv"), 300000));
+    Check("T8a IsPlayingNow true on error", svcNoSess.IsPlayingNow(item));
+});
+Test("T8b library failure -> refuses, file untouched", () =>
+{
+    var env = MakeEnv(item: null, libOverride: (m, a) => null); // GetItemList -> null => CountItemsWithPath -1
+    var pth = BigFile(Path.Combine(env.Data, "f8b.mkv"), 300000);
+    var item = MovieFile(pth);
+    var svc = MakeEnv(item: item, libOverride: (m, a) => null).Svc;
+    var r = svc.StubItemCore(item);
+    Check("T8b refused", !r.ok && (r.message.Contains("Cannot verify") || r.message.Contains("fail closed")), r.message);
+    Check("T8b untouched", File.Exists(pth));
+});
+// ================= filter verdicts (round-3 semantics) =================
+Test("T5a eligible watched movie -> Stub (non-admin with delete rights)", () =>
+{
+    var env = MakeEnv(item: null);
+    var item = MovieFile(BigFile(Path.Combine(env.Data, "f5a.mkv"), 400000));
+    var e2 = MakeEnv(item: item);
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
+    var v = Evaluate(e2.Svc, http, item.Id.ToString());
+    Check("T5a Stub", v.Kind == "Stub", v.Kind + " " + v.Message);
+});
+Test("T5b ambiguous + watched -> Indeterminate (fail closed)", () =>
+{
+    var item = MovieFile(BigFile(Path.Combine(MakeEnv().Data, "f5b.mkv"), 5000));
+    var e2 = MakeEnv(item: item);
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
+    var v = Evaluate(e2.Svc, http, item.Id.ToString());
+    Check("T5b Indeterminate", v.Kind == "Indeterminate", v.Kind);
+});
+Test("T5c ambiguous + unwatched -> also refused (uncertain never deletes)", () =>
+{
+    var data = Path.Combine(tmpRoot, "r5c-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var item = MovieFile(BigFile(Path.Combine(data, "f5c.mkv"), 5000));
+    var e2 = MakeEnv(watched: false, item: item, data: data);
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
+    var v = Evaluate(e2.Svc, http, item.Id.ToString());
+    Check("T5c Indeterminate", v.Kind == "Indeterminate", v.Kind);
+    Check("T5c file intact", File.Exists(item.Path));
+});
+Test("T5d series container in scope -> batch verdict, never a native delete", () =>
+{
+    var data = Path.Combine(tmpRoot, "r5d-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var s = new FakeSeries();
+    s.Id = Guid.NewGuid(); s.Name = "Show"; s.Path = Path.Combine(data, "Show");
+    var e2 = MakeEnv(item: s, data: data);
+    var http = MakeHttpContext(e2.Svc, "/Items/" + s.Id, "DELETE", userId: e2.User.Id);
+    var v = Evaluate(e2.Svc, http, s.Id.ToString());
+    Check("T5d ArchiveContainer verdict", v.Kind == "ArchiveContainer", v.Kind);
+});
+Test("R1 non-admin WITHOUT delete rights -> fall through, file untouched", () =>
+{
+    var data = Path.Combine(tmpRoot, "r1-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var item = MovieFile(BigFile(Path.Combine(data, "r1.mkv"), 300000));
+    item.CanDeleteResult = false;
+    var e2 = MakeEnv(item: item, data: data);
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
+    var v = Evaluate(e2.Svc, http, item.Id.ToString());
+    Check("R1 NotApplicable", v.Kind == "NotApplicable", v.Kind);
+    Check("R1 file intact", File.Exists(item.Path));
+});
+Test("R2 non-admin WITH delete rights -> Stub, attributed archive succeeds", () =>
+{
+    var data = Path.Combine(tmpRoot, "r2-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var item = MovieFile(BigFile(Path.Combine(data, "r2.mkv"), 400000));
+    var e2 = MakeEnv(item: item, data: data);
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
+    var v = Evaluate(e2.Svc, http, item.Id.ToString());
+    Check("R2 Stub", v.Kind == "Stub", v.Kind);
+    var (ok, msg) = e2.Svc.StubItemCoreForUser(item, e2.User.Id.ToString());
+    Check("R2 archived", ok, msg);
+    Check("R2 stub on disk", StubFormat.Inspect(item.Path).IsConfirmedStub);
+});
+Test("R3 forged/inaccessible item id -> NotApplicable (core 404s)", () =>
+{
+    var data = Path.Combine(tmpRoot, "r3-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var item = MovieFile(BigFile(Path.Combine(data, "r3.mkv"), 300000));
+    var e2 = MakeEnv(item: item, data: data, sees: _ => false);
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
+    var v = Evaluate(e2.Svc, http, item.Id.ToString());
+    Check("R3 NotApplicable", v.Kind == "NotApplicable", v.Kind);
+});
+Test("R4 API-key caller handled like upstream (no user, unscoped)", () =>
+{
+    var data = Path.Combine(tmpRoot, "r4-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var item = MovieFile(BigFile(Path.Combine(data, "r4.mkv"), 400000));
+    var e2 = MakeEnv(item: item, data: data);
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", apiKey: true);
+    var v = Evaluate(e2.Svc, http, item.Id.ToString());
+    Check("R4 Stub", v.Kind == "Stub", v.Kind);
+});
+Test("R5 bulk DELETE: in-scope target is batch-handled (never native); unknown ids pass", () =>
+{
+    var data = Path.Combine(tmpRoot, "r5-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var item = MovieFile(BigFile(Path.Combine(data, "r5.mkv"), 400000));
+    var e2 = MakeEnv(item: item, data: data);
+    var unknown = Guid.NewGuid().ToString();
+    var h1 = MakeHttpContext(e2.Svc, "/Items", "DELETE", queryIds: unknown + "," + item.Id, userId: e2.User.Id);
+    Check("R5 one blocked", BulkBlocked(e2.Svc, h1).Count == 1);
+    var h2 = MakeHttpContext(e2.Svc, "/Items", "DELETE", queryIds: unknown, userId: e2.User.Id);
+    Check("R5 none blocked", BulkBlocked(e2.Svc, h2).Count == 0);
+    var h3 = MakeHttpContext(e2.Svc, "/Items", "DELETE", queryIds: item.Id.ToString(), authed: false);
+    Check("R5 unauthenticated never blocked (core 401s)", BulkBlocked(e2.Svc, h3).Count == 0);
+});
+Test("R6 second delete of a verified archive purges it (tombstone, re-requestable) - real media never", () =>
+{
+    var data = Path.Combine(tmpRoot, "r6-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = BigFile(Path.Combine(data, "r6.mkv"), 400000);
+    var item = MovieFile(pth);
+    var e2 = MakeEnv(item: item, data: data);
+    var id = item.Id.ToString();
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
+    var v1 = Evaluate(e2.Svc, http, id);
+    Check("R6 first delete -> Stub verdict", v1.Kind == "Stub", v1.Kind);
+    var (ok1, m1) = e2.Svc.StubItemCoreForUser(item, e2.User.Id.ToString());
+    Check("R6 first delete archived", ok1 && StubFormat.Inspect(pth).IsConfirmedStub, m1);
+    // second delete of the VERIFIED archive purges it (reuses the purge logic)
+    var v2 = Evaluate(e2.Svc, http, id);
+    Check("R6 second delete -> Purge verdict", v2.Kind == "Purge", v2.Kind);
+    var (ok2, m2) = e2.Svc.PurgeItemForUser(id, e2.User.Id.ToString());
+    Check("R6 purged", ok2 && !File.Exists(pth), m2);
+    Check("R6 tombstoned (re-requestable)", EntryState(e2.Reg, pth) == "deleted", EntryState(e2.Reg, pth) ?? "null");
+    Check("R6 registry record retained", e2.Reg.FindByItem(id) != null);
+});
+Test("R7 admin purge tombstones; a delete after purge falls through (no file)", () =>
+{
+    var data = Path.Combine(tmpRoot, "r7-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = Path.Combine(data, "r7.mkv");
+    WriteStub(pth, "opR7");
+    var item = MovieFile(pth);
+    var e2 = MakeEnv(item: item, data: data);
+    var id = item.Id.ToString();
+    PutEntry(e2.Reg, id, pth, "stubbed", "opR7");
+    var (ok1, m1) = e2.Svc.PurgeItem(id);
+    Check("R7 purged", ok1, m1);
+    Check("R7 stub gone", !File.Exists(pth));
+    Check("R7 tombstoned", EntryState(e2.Reg, pth) == "deleted");
+    var (ok2, _) = e2.Svc.PurgeItem(id);
+    Check("R7 double purge refused", !ok2);
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
+    var v = Evaluate(e2.Svc, http, item.Id.ToString());
+    Check("R7 delete after purge falls through (no file)", v.Kind == "NotApplicable", v.Kind);
+});
+Test("R8 unwatched + RequireWatched -> Refused 409, file kept", () =>
+{
+    var data = Path.Combine(tmpRoot, "r8-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var item = MovieFile(BigFile(Path.Combine(data, "r8.mkv"), 400000));
+    var e2 = MakeEnv(watched: false, item: item, data: data, cfg: c => c.RequireWatched = true); // explicit gate pin
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
+    var v = Evaluate(e2.Svc, http, item.Id.ToString());
+    Check("R8 Refused", v.Kind == "Refused", v.Kind);
+    Check("R8 kept", File.Exists(item.Path));
+});
+Test("R9 library selection: scope gates kind toggles, containers and foreign libs", () =>
+{
+    var data = Path.Combine(tmpRoot, "r9-" + Guid.NewGuid().ToString("N"));
+    var libA = Path.Combine(data, "LibA"); var libB = Path.Combine(data, "LibB");
+    Directory.CreateDirectory(libA); Directory.CreateDirectory(libB);
+    var libId = Guid.NewGuid().ToString();
+    var folder = new Folder(); folder.Path = libA;
+    var movieA = MovieFile(BigFile(Path.Combine(libA, "Movies", "a.mkv"), 400000));
+    var e2 = MakeEnv(item: movieA, data: data, cfg: c => { c.UseLibrarySelection = true; c.EnabledLibraryIds = libId; },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "GetItemById")
+            {
+                if (a[0] is Guid g && g.ToString() == libId) return folder;
+                return movieA;
+            }
+            return null;
+        });
+    var httpA = MakeHttpContext(e2.Svc, "/Items/" + movieA.Id, "DELETE", userId: e2.User.Id);
+    Check("R9 in-libA movie -> Stub", Evaluate(e2.Svc, httpA, movieA.Id.ToString()).Kind == "Stub");
+    var movieB = MovieFile(BigFile(Path.Combine(libB, "b.mkv"), 400000));
+    var e3 = MakeEnv(item: movieB, data: data, cfg: c => { c.UseLibrarySelection = true; c.EnabledLibraryIds = libId; },
+        libOverride: (m, a) => m.Name == "GetItemById" ? (a[0] is Guid g && g.ToString() == libId ? folder : movieB) : null);
+    var httpB = MakeHttpContext(e3.Svc, "/Items/" + movieB.Id, "DELETE", userId: e3.User.Id);
+    Check("R9 foreign-lib movie -> NotApplicable", Evaluate(e3.Svc, httpB, movieB.Id.ToString()).Kind == "NotApplicable");
+    var ep = new FakeEpisode(); ep.Id = Guid.NewGuid(); ep.Name = "E1"; ep.Path = BigFile(Path.Combine(libA, "Show", "e1.mkv"), 100000);
+    var e4 = MakeEnv(item: ep, data: data, cfg: c => { c.UseLibrarySelection = true; c.EnabledLibraryIds = libId; }, // StubEpisodes stays false
+        libOverride: (m, a) => m.Name == "GetItemById" ? (a[0] is Guid g && g.ToString() == libId ? folder : ep) : null);
+    var httpE = MakeHttpContext(e4.Svc, "/Items/" + ep.Id, "DELETE", userId: e4.User.Id);
+    Check("R9 episode in-libA -> Stub despite toggle off", Evaluate(e4.Svc, httpE, ep.Id.ToString()).Kind == "Stub");
+    var s = new FakeSeries(); s.Id = Guid.NewGuid(); s.Name = "Show"; s.Path = Path.Combine(libA, "Show");
+    var e5 = MakeEnv(item: s, data: data, cfg: c => { c.UseLibrarySelection = true; c.EnabledLibraryIds = libId; },
+        libOverride: (m, a) => m.Name == "GetItemById" ? (a[0] is Guid g && g.ToString() == libId ? folder : s) : null);
+    var httpS = MakeHttpContext(e5.Svc, "/Items/" + s.Id, "DELETE", userId: e5.User.Id);
+    Check("R9 in-libA series -> ArchiveContainer batch", Evaluate(e5.Svc, httpS, s.Id.ToString()).Kind == "ArchiveContainer");
+});
+Test("R10 generic video + legacy toggles still work (no library ids)", () =>
+{
+    var data = Path.Combine(tmpRoot, "r10-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var vid = new FakeVideo(); vid.Id = Guid.NewGuid(); vid.Name = "Home video";
+    vid.Path = BigFile(Path.Combine(data, "hv.mkv"), 400000);
+    var e2 = MakeEnv(item: vid, data: data, cfg: c => c.UseLibrarySelection = false); // legacy mode (explicit), StubOtherVideo=false
+    var http = MakeHttpContext(e2.Svc, "/Items/" + vid.Id, "DELETE", userId: e2.User.Id);
+    Check("R10 legacy toggle off -> NotApplicable", Evaluate(e2.Svc, http, vid.Id.ToString()).Kind == "NotApplicable");
+    var e3 = MakeEnv(item: vid, data: data, cfg: c => { c.UseLibrarySelection = false; c.StubOtherVideo = true; });
+    var http3 = MakeHttpContext(e3.Svc, "/Items/" + vid.Id, "DELETE", userId: e3.User.Id);
+    Check("R10 toggle on -> Stub", Evaluate(e3.Svc, http3, vid.Id.ToString()).Kind == "Stub");
+});
+Test("R11 unauthenticated request -> fall through (core 401s)", () =>
+{
+    var data = Path.Combine(tmpRoot, "r11-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var item = MovieFile(BigFile(Path.Combine(data, "r11.mkv"), 400000));
+    var e2 = MakeEnv(item: item, data: data);
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", authed: false);
+    var v = Evaluate(e2.Svc, http, item.Id.ToString());
+    Check("R11 NotApplicable", v.Kind == "NotApplicable", v.Kind);
+});
+Test("R12 unknown user id -> fall through", () =>
+{
+    var data = Path.Combine(tmpRoot, "r12-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var item = MovieFile(BigFile(Path.Combine(data, "r12.mkv"), 400000));
+    var e2 = MakeEnv(item: item, data: data);
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: Guid.NewGuid());
+    var v = Evaluate(e2.Svc, http, item.Id.ToString());
+    Check("R12 NotApplicable", v.Kind == "NotApplicable", v.Kind);
+});
+
+// ================= targeted fixes =================
+Test("D1a empty selection covers every library", () =>
+{
+    var data = Path.Combine(tmpRoot, "d1a-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var item = MovieFile(BigFile(Path.Combine(data, "d1a.mkv"), 400000));
+    var e2 = MakeEnv(item: item, data: data, cfg: c => { c.UseLibrarySelection = true; c.EnabledLibraryIds = ""; });
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
+    Check("D1a filter: covered -> Stub", Evaluate(e2.Svc, http, item.Id.ToString()).Kind == "Stub");
+    var r = e2.Svc.StubItemCore(item);
+    Check("D1a core archives", r.ok, r.message);
+});
+Test("D1b invalid library ids are ignored -> coverage stays 'every library'", () =>
+{
+    var data = Path.Combine(tmpRoot, "d1b-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var item = MovieFile(BigFile(Path.Combine(data, "d1b.mkv"), 400000));
+    var e2 = MakeEnv(item: item, data: data, cfg: c => { c.UseLibrarySelection = true; c.EnabledLibraryIds = "not-a-guid, 42, ,x"; });
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
+    Check("D1b filter: covered -> Stub", Evaluate(e2.Svc, http, item.Id.ToString()).Kind == "Stub");
+    Check("D1b core archives", e2.Svc.StubItemCore(item).ok);
+});
+Test("D1c unresolved scope REFUSES the delete (failed resolution != out-of-scope)", () =>
+{
+    var data = Path.Combine(tmpRoot, "d1c-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var libId = Guid.NewGuid().ToString();
+    var item = MovieFile(BigFile(Path.Combine(data, "d1c.mkv"), 400000));
+    var e2 = MakeEnv(item: item, data: data, cfg: c => { c.UseLibrarySelection = true; c.EnabledLibraryIds = libId; },
+        libOverride: (m, a) => m.Name == "GetItemById" && a.Length > 0 && a[0] is Guid g && g == item.Id ? item : null);
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
+    var v = Evaluate(e2.Svc, http, item.Id.ToString());
+    Check("D1c delete refused (Indeterminate, never native delete)", v.Kind == "Indeterminate", v.Kind);
+    Check("D1c file intact", File.Exists(item.Path));
+    var r = e2.Svc.StubItemCore(item);
+    Check("D1c core refuses with scope-unresolved wording", !r.ok && r.message.Contains("Cannot verify library scope"), r.message);
+    var hBulk = MakeHttpContext(e2.Svc, "/Items", "DELETE", queryIds: item.Id.ToString(), userId: e2.User.Id);
+    Check("D1c unresolved blocks the bulk too", BulkBlocked(e2.Svc, hBulk).Count == 1);
+});
+Test("D1d multi-root libraries: every physical root counts", () =>
+{
+    var data = Path.Combine(tmpRoot, "d1d-" + Guid.NewGuid().ToString("N"));
+    var libA = Path.Combine(data, "RootA"); var libC = Path.Combine(data, "RootC"); var libOut = Path.Combine(data, "Outside");
+    Directory.CreateDirectory(libA); Directory.CreateDirectory(libC); Directory.CreateDirectory(libOut);
+    var libId = Guid.NewGuid();
+    var vf = new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = libId.ToString(), Locations = new[] { libA, libC } };
+    Func<MediaBrowser.Controller.Entities.BaseItem, Func<MethodInfo, object[], object>> makeOv = it => (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo> { vf };
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g && g == it.Id ? it : null;
+        return null;
+    };
+    var cfgL = (Action<PluginConfiguration>)(c => { c.UseLibrarySelection = true; c.EnabledLibraryIds = libId.ToString(); });
+    var inC = MovieFile(BigFile(Path.Combine(libC, "c.mkv"), 400000));
+    var e2 = MakeEnv(item: inC, data: data, cfg: cfgL, libOverride: makeOv(inC));
+    var h2 = MakeHttpContext(e2.Svc, "/Items/" + inC.Id, "DELETE", userId: e2.User.Id);
+    Check("D1d file under the SECOND root -> Stub", Evaluate(e2.Svc, h2, inC.Id.ToString()).Kind == "Stub");
+    var outX = MovieFile(BigFile(Path.Combine(libOut, "x.mkv"), 400000));
+    var e3 = MakeEnv(item: outX, data: data, cfg: cfgL, libOverride: makeOv(outX));
+    var h3 = MakeHttpContext(e3.Svc, "/Items/" + outX.Id, "DELETE", userId: e3.User.Id);
+    Check("D1d file outside all roots -> NotApplicable", Evaluate(e3.Svc, h3, outX.Id.ToString()).Kind == "NotApplicable");
+});
+Test("D1e Windows path case handling (root match is case-insensitive)", () =>
+{
+    if (!OperatingSystem.IsWindows()) { Check("D1e skipped (non-Windows)", true); return; }
+    var data = Path.Combine(tmpRoot, "d1e-" + Guid.NewGuid().ToString("N"));
+    var root = Path.Combine(data, "MoviesLib");
+    Directory.CreateDirectory(root);
+    var odd = Path.Combine(data, "movieslib", "SUB"); // deliberately different case
+    var item = MovieFile(BigFile(Path.Combine(odd, "v.mkv"), 400000));
+    var folder = new Folder(); folder.Path = root;
+    var libId = Guid.NewGuid().ToString();
+    var e2 = MakeEnv(item: item, data: data, cfg: c => { c.UseLibrarySelection = true; c.EnabledLibraryIds = libId; },
+        libOverride: (m, a) => m.Name == "GetItemById"
+            ? (a.Length > 0 && a[0] is Guid g && g.ToString() == libId ? folder : (a.Length > 0 && a[0] is Guid g2 && g2 == item.Id ? item : null))
+            : null);
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
+    Check("D1e case-different path still in scope -> Stub", Evaluate(e2.Svc, http, item.Id.ToString()).Kind == "Stub");
+});
+Test("D1i 8.3 short-form library root matches long-form item paths (Windows)", () =>
+{
+    if (!OperatingSystem.IsWindows()) { Check("D1i skipped (non-Windows)", true); return; }
+    var data = Path.Combine(tmpRoot, "d1i-" + Guid.NewGuid().ToString("N"));
+    var root = Path.Combine(data, "My Movies Lib");
+    Directory.CreateDirectory(root);
+    var sb = new System.Text.StringBuilder(Math.Max(512, root.Length + 2));
+    uint slen = WinPaths.GetShortPathName(root, sb, (uint)sb.Capacity);
+    var shortRoot = slen == 0 || slen >= sb.Capacity ? "" : sb.ToString(0, (int)slen);
+    if (shortRoot.Length == 0 || string.Equals(shortRoot, root, StringComparison.OrdinalIgnoreCase))
+    { Check("D1i skipped (8.3 names unavailable on this volume)", true); return; }
+    var item = MovieFile(BigFile(Path.Combine(root, "v.mkv"), 400000));
+    var folder = new Folder(); folder.Path = shortRoot; // library configured in SHORT form
+    var libId = Guid.NewGuid().ToString();
+    var e2 = MakeEnv(item: item, data: data, cfg: c => { c.UseLibrarySelection = true; c.EnabledLibraryIds = libId; },
+        libOverride: (m, a) => m.Name == "GetItemById"
+            ? (a.Length > 0 && a[0] is Guid g && g.ToString() == libId ? folder : (a.Length > 0 && a[0] is Guid g2 && g2 == item.Id ? item : null))
+            : null);
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
+    Check("D1i short-form root vs long-form path -> in scope (Stub)", Evaluate(e2.Svc, http, item.Id.ToString()).Kind == "Stub");
+    e2.Svc.Cfg.ExcludedPaths = shortRoot; // exclusion spelled short must still win
+    var http2 = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
+    Check("D1i short-form exclusion wins -> NotApplicable", Evaluate(e2.Svc, http2, item.Id.ToString()).Kind == "NotApplicable");
+});
+Test("D1f no permanent root cache: settings and library-location changes take effect immediately", () =>
+{
+    var data = Path.Combine(tmpRoot, "d1f-" + Guid.NewGuid().ToString("N"));
+    var libA = Path.Combine(data, "LibA"); var libB = Path.Combine(data, "LibB"); var extra = Path.Combine(data, "Extra");
+    Directory.CreateDirectory(libA); Directory.CreateDirectory(libB); Directory.CreateDirectory(extra);
+    var idA = Guid.NewGuid().ToString(); var idB = Guid.NewGuid().ToString();
+    var locsA = new List<string> { libA }; // mutable: simulates a library gaining a location
+    var folderA = new Folder(); folderA.Path = libA;
+    var folderB = new Folder(); folderB.Path = libB;
+    var item = MovieFile(BigFile(Path.Combine(extra, "x.mkv"), 400000)); // lives under 'extra', NOT yet in any root
+    var e2 = MakeEnv(item: item, data: data, cfg: c => { c.UseLibrarySelection = true; c.EnabledLibraryIds = idA; },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+            {
+                new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = idA, Locations = locsA.ToArray() },
+                new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = idB, Locations = new[] { libB } }
+            };
+            if (m.Name == "GetItemById" && a.Length > 0 && a[0] is Guid g)
+            {
+                if (g.ToString() == idA) return folderA;
+                if (g.ToString() == idB) return folderB;
+                if (g == item.Id) return item;
+            }
+            return null;
+        });
+    var http = () => MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
+    Check("D1f item outside selected roots -> NotApplicable", Evaluate(e2.Svc, http(), item.Id.ToString()).Kind == "NotApplicable");
+    // runtime LIBRARY LOCATION change: LibA gains the 'extra' folder -> same item now in scope
+    locsA.Add(extra);
+    Check("D1f location change detected (no stale cache) -> Stub", Evaluate(e2.Svc, http(), item.Id.ToString()).Kind == "Stub");
+    // runtime SETTINGS change: selection switches to LibB -> item positively outside -> fall through
+    e2.Svc.Cfg.EnabledLibraryIds = idB;
+    Check("D1f selection change detected -> NotApplicable", Evaluate(e2.Svc, http(), item.Id.ToString()).Kind == "NotApplicable");
+});
+Test("D1g library resolution throwing refuses deletion (and blocks the bulk)", () =>
+{
+    var data = Path.Combine(tmpRoot, "d1g-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var libId = Guid.NewGuid().ToString();
+    var item = MovieFile(BigFile(Path.Combine(data, "d1g.mkv"), 400000));
+    var e2 = MakeEnv(item: item, data: data, cfg: c => { c.UseLibrarySelection = true; c.EnabledLibraryIds = libId; },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "GetVirtualFolders") throw new InvalidOperationException("library db down");
+            if (m.Name == "GetItemById" && a.Length > 0 && a[0] is Guid g && g == item.Id) return item;
+            return null;
+        });
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
+    var v = Evaluate(e2.Svc, http, item.Id.ToString());
+    Check("D1g delete refused (Indeterminate)", v.Kind == "Indeterminate", v.Kind);
+    Check("D1g file intact", File.Exists(item.Path));
+    var hBulk = MakeHttpContext(e2.Svc, "/Items", "DELETE", queryIds: item.Id.ToString(), userId: e2.User.Id);
+    Check("D1g bulk blocked", BulkBlocked(e2.Svc, hBulk).Count == 1);
+    var r = e2.Svc.StubItemCore(item);
+    Check("D1g core refuses", !r.ok && r.message.Contains("Cannot verify library scope"), r.message);
+});
+Test("D1h bulk container: InScope AND Unresolved are batch-handled (never native); confirmed OutOfScope falls through", () =>
+{
+    var data = Path.Combine(tmpRoot, "d1h-" + Guid.NewGuid().ToString("N"));
+    var libA = Path.Combine(data, "LibA"); Directory.CreateDirectory(libA);
+    var idA = Guid.NewGuid().ToString(); var idB = Guid.NewGuid().ToString();
+    var folderA = new Folder(); folderA.Path = libA;
+    var show = new FakeSeries(); show.Id = Guid.NewGuid(); show.Name = "Show"; show.Path = Path.Combine(libA, "Show");
+    // unresolved: selection configured, library does not resolve -> container MUST block the bulk
+    var eU = MakeEnv(item: show, data: data, cfg: c => { c.UseLibrarySelection = true; c.EnabledLibraryIds = idA; },
+        libOverride: (m, a) => m.Name == "GetItemById" && a.Length > 0 && a[0] is Guid g && g == show.Id ? show : null);
+    var hU = MakeHttpContext(eU.Svc, "/Items", "DELETE", queryIds: show.Id.ToString(), userId: eU.User.Id);
+    Check("D1h unresolved container blocks bulk", BulkBlocked(eU.Svc, hU).Count == 1);
+    // in scope: selection resolves to LibA, series sits inside -> blocks
+    var eIn = MakeEnv(item: show, data: data, cfg: c => { c.UseLibrarySelection = true; c.EnabledLibraryIds = idA; },
+        libOverride: (m, a) => m.Name == "GetItemById" && a.Length > 0 && a[0] is Guid g
+            ? (g.ToString() == idA ? folderA : (g == show.Id ? show : null)) : null);
+    var hIn = MakeHttpContext(eIn.Svc, "/Items", "DELETE", queryIds: show.Id.ToString(), userId: eIn.User.Id);
+    Check("D1h in-scope container blocks bulk", BulkBlocked(eIn.Svc, hIn).Count == 1);
+    // confirmed out-of-scope: selection resolves to LibB only -> falls through (core deletes natively)
+    var eOut = MakeEnv(item: show, data: data, cfg: c => { c.UseLibrarySelection = true; c.EnabledLibraryIds = idB; },
+        libOverride: (m, a) => m.Name == "GetItemById" && a.Length > 0 && a[0] is Guid g
+            ? (g.ToString() == idB ? new Folder { Path = Path.Combine(data, "LibB") } : (g == show.Id ? show : null)) : null);
+    var hOut = MakeHttpContext(eOut.Svc, "/Items", "DELETE", queryIds: show.Id.ToString(), userId: eOut.User.Id);
+    Check("D1h out-of-scope container not blocked", BulkBlocked(eOut.Svc, hOut).Count == 0);
+});
+Test("D1i library names are irrelevant: any library (Anime, Dragon Ball, whatever) archives", () =>
+{
+    var data = Path.Combine(tmpRoot, "d1i-" + Guid.NewGuid().ToString("N"));
+    var animeDir = Path.Combine(data, "Anime"); var dbDir = Path.Combine(data, "DBZ");
+    Directory.CreateDirectory(animeDir); Directory.CreateDirectory(dbDir);
+    var idA = Guid.NewGuid().ToString(); var idB = Guid.NewGuid().ToString();
+    Func<MediaBrowser.Controller.Entities.BaseItem, string, string, Func<MethodInfo, object[], object>> ov = (it, lid, lpath) => (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = lid, Name = "ignored-on-purpose", Locations = new[] { lpath } } };
+        if (m.Name == "GetItemList") return new List<BaseItem> { it };
+        if (m.Name == "GetItemById" && a.Length > 0 && a[0] is Guid g && g == it.Id) return it;
+        return null;
+    };
+    var ep = new FakeEpisode(); ep.Id = Guid.NewGuid(); ep.Name = "EP 1"; ep.Path = BigFile(Path.Combine(animeDir, "e1.mkv"), 400000);
+    var e1 = MakeEnv(item: ep, data: data, cfg: c => { c.UseLibrarySelection = true; c.EnabledLibraryIds = idA; }, libOverride: ov(ep, idA, animeDir));
+    var h1 = MakeHttpContext(e1.Svc, "/Items/" + ep.Id, "DELETE", userId: e1.User.Id);
+    Check("D1i episode under any-named library -> Stub", Evaluate(e1.Svc, h1, ep.Id.ToString()).Kind == "Stub");
+    var mv = MovieFile(BigFile(Path.Combine(dbDir, "movie.mkv"), 400000));
+    var e2 = MakeEnv(item: mv, data: data, cfg: c => { c.UseLibrarySelection = true; c.EnabledLibraryIds = idB; }, libOverride: ov(mv, idB, dbDir));
+    var h2 = MakeHttpContext(e2.Svc, "/Items/" + mv.Id, "DELETE", userId: e2.User.Id);
+    Check("D1i movie under any-named library -> Stub", Evaluate(e2.Svc, h2, mv.Id.ToString()).Kind == "Stub");
+});
+Test("D2 library + watched policy enforced in the shared core (every entry point)", () =>
+{
+    var data = Path.Combine(tmpRoot, "d2-" + Guid.NewGuid().ToString("N"));
+    var libA = Path.Combine(data, "A"); var libB = Path.Combine(data, "B");
+    Directory.CreateDirectory(libA); Directory.CreateDirectory(libB);
+    var folder = new Folder(); folder.Path = libA;
+    var libId = Guid.NewGuid().ToString();
+    var item = MovieFile(BigFile(Path.Combine(libB, "b.mkv"), 400000));
+    var e2 = MakeEnv(item: item, data: data, cfg: c => { c.UseLibrarySelection = true; c.EnabledLibraryIds = libId; },
+        libOverride: (m, a) => m.Name == "GetItemList" ? new List<BaseItem> { item }
+            : m.Name == "GetItemById"
+                ? (a.Length > 0 && a[0] is Guid g && g.ToString() == libId ? folder : (a.Length > 0 && a[0] is Guid g2 && g2 == item.Id ? item : null))
+                : null);
+    var r1 = e2.Svc.StubItemCore(item);
+    Check("D2 StubItemCore refuses out-of-scope", !r1.ok && r1.message.Contains("scope policy"), r1.message);
+    var r2 = e2.Svc.StubItemCoreForUser(item, "someone");
+    Check("D2 ForUser refuses out-of-scope", !r2.ok && r2.message.Contains("scope policy"), r2.message);
+    var r3 = e2.Svc.StubItem(item.Id.ToString());
+    Check("D2 admin endpoint refuses out-of-scope", !r3.ok && r3.message.Contains("scope policy"), r3.message);
+    Check("D2 file intact", File.Exists(item.Path));
+    var wItem = MovieFile(BigFile(Path.Combine(data, "w.mkv"), 400000));
+    var e3 = MakeEnv(watched: false, item: wItem, data: Path.Combine(tmpRoot, "d2w-" + Guid.NewGuid().ToString("N")), cfg: c => c.RequireWatched = true); // explicit pin
+    var r4 = e3.Svc.StubItemCore(wItem);
+    Check("D2 core also enforces the watched policy", !r4.ok && r4.message.Contains("Not watched"), r4.message);
+});
+Test("D3a user-lookup failure refuses the delete (never falls through to native delete)", () =>
+{
+    var data = Path.Combine(tmpRoot, "d3a-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var item = MovieFile(BigFile(Path.Combine(data, "d3a.mkv"), 400000));
+    var e2 = MakeEnv(item: item, data: data, userOverride: (m, a) => throw new InvalidOperationException("user db down"));
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
+    var v = Evaluate(e2.Svc, http, item.Id.ToString());
+    Check("D3a Indeterminate (refused, 500)", v.Kind == "Indeterminate", v.Kind);
+    Check("D3a file intact", File.Exists(item.Path));
+});
+Test("D3b CanDelete exception refuses the delete (probe failure != denial)", () =>
+{
+    var data = Path.Combine(tmpRoot, "d3b-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var item = MovieFile(BigFile(Path.Combine(data, "d3b.mkv"), 400000));
+    item.CanDeleteThrows = true;
+    var e2 = MakeEnv(item: item, data: data);
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
+    var v = Evaluate(e2.Svc, http, item.Id.ToString());
+    Check("D3b Indeterminate", v.Kind == "Indeterminate", v.Kind);
+    Check("D3b file intact", File.Exists(item.Path));
+});
+Test("D3c API-key caller: user manager never consulted (claim/scheme detection)", () =>
+{
+    var data = Path.Combine(tmpRoot, "d3c-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var item = MovieFile(BigFile(Path.Combine(data, "d3c.mkv"), 400000));
+    var apiUser = Helpers.NewUser("apikey-session");
+    var e2 = MakeEnv(item: item, data: data, userOverride: (m, a) =>
+        m.Name == "GetUserById" ? throw new InvalidOperationException("must not be called for api-key")
+        : m.Name == "GetUsers" ? new List<User> { apiUser } : null);
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", apiKey: true);
+    var v = Evaluate(e2.Svc, http, item.Id.ToString());
+    Check("D3c Stub without any user lookup", v.Kind == "Stub", v.Kind);
+});
+Test("D4 identity guard: length + head bytes (narrows the race window, does not close it)", () =>
+{
+    var mi = typeof(StubService).GetMethod("FileIdentityUnchanged", BindingFlags.NonPublic | BindingFlags.Static);
+    var pth = BigFile(Path.Combine(tmpRoot, "d4-" + Guid.NewGuid().ToString("N"), "f.bin"), 100000);
+    var head = new byte[64]; Array.Copy(File.ReadAllBytes(pth), head, 64);
+    Check("D4 unchanged -> true", (bool)mi.Invoke(null, new object[] { pth, 100000L, head }));
+    var diff = new byte[100000]; for (var i = 0; i < diff.Length; i++) diff[i] = 0xFF;
+    File.WriteAllBytes(pth, diff);
+    Check("D4 head changed (same size) -> false", !(bool)mi.Invoke(null, new object[] { pth, 100000L, head }));
+    File.WriteAllBytes(pth, new byte[50000]);
+    Check("D4 size changed -> false", !(bool)mi.Invoke(null, new object[] { pth, 100000L, head }));
+    File.Delete(pth);
+    Check("D4 vanished -> false", !(bool)mi.Invoke(null, new object[] { pth, 100000L, head }));
+});
+Test("D5a purge/unstub refuse a placeholder with a foreign op-id (shared verified removal)", () =>
+{
+    var data = Path.Combine(tmpRoot, "d5a-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = Path.Combine(data, "d5a.mkv");
+    WriteStub(pth, "foreign-op");
+    var item = MovieFile(pth);
+    var e2 = MakeEnv(item: item, data: data);
+    PutEntry(e2.Reg, item.Id.ToString(), pth, "stubbed", "my-op");
+    var (ok1, m1) = e2.Svc.PurgeItem(item.Id.ToString());
+    Check("D5a purge refuses", !ok1 && m1.Contains("does not match"), m1);
+    Check("D5a file intact", File.Exists(pth));
+    var (ok2, m2) = e2.Svc.UnstubItem(item.Id.ToString(), false);
+    Check("D5a unstub refuses too", !ok2 && m2.Contains("does not match"), m2);
+    Check("D5a state unchanged", EntryState(e2.Reg, pth) == "stubbed");
+});
+Test("D5b registry save failure after placeholder removal is reported honestly", () =>
+{
+    var data = Path.Combine(tmpRoot, "d5b-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = Path.Combine(data, "d5b.mkv");
+    WriteStub(pth, "opB5");
+    var item = MovieFile(pth);
+    // Linux has no mandatory locks - use the seam registry there (FailFrom=2: the
+    // commit save fails, mirroring the locked-file behaviour below).
+    var e2 = MakeEnv(item: item, data: data, reg: OperatingSystem.IsWindows() ? null : new FailAfterSave(data) { FailFrom = 2 });
+    PutEntry(e2.Reg, item.Id.ToString(), pth, "stubbed", "opB5");
+    if (OperatingSystem.IsWindows())
+    {
+        // Windows: a real exclusive lock makes the registry write fail for real.
+        var regPath = Path.Combine(data, "registry.json");
+        using (var lockFs = new FileStream(regPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var (ok, msg) = e2.Svc.UnstubItem(item.Id.ToString(), false);
+            Check("D5b honest failure reported", !ok && msg.Contains("registry save failed"), msg);
+        }
+    }
+    else
+    {
+        // POSIX has no mandatory file locks: fail the save itself through the seam
+        // (same contract: the placeholder is gone, the registry write honestly fails).
+        var (ok, msg) = e2.Svc.UnstubItem(item.Id.ToString(), false);
+        Check("D5b honest failure reported", !ok && msg.Contains("registry save failed"), msg);
+    }
+    Check("D5b placeholder was removed (state changed, registry not persisted)", !File.Exists(pth));
+});
+Test("D6 restoration semantics: awaiting state, reconcile, honest re-request", () =>
+{
+    var data = Path.Combine(tmpRoot, "d6-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = Path.Combine(data, "d6.mkv");
+    WriteStub(pth, "opD6");
+    var item = MovieFile(pth);
+    var e2 = MakeEnv(item: item, data: data);
+    PutEntry(e2.Reg, item.Id.ToString(), pth, "stubbed", "opD6");
+    var (okU, msgU) = e2.Svc.UnstubItem(item.Id.ToString(), false);
+    Check("D6a unstub ok + awaiting wording", okU && msgU.Contains("awaits"), msgU);
+    Check("D6a state awaiting-restoration", EntryState(e2.Reg, pth) == "awaiting-restoration", EntryState(e2.Reg, pth) ?? "null");
+    File.WriteAllBytes(pth, new byte[300000]); // real file dropped back
+    _ = MakeEnv(data: data, reg: e2.Reg).Svc; // constructor runs Reconcile
+    Check("D6b reconcile completes restoration", EntryState(e2.Reg, pth) == "restored", EntryState(e2.Reg, pth) ?? "null");
+
+    var dataC = Path.Combine(tmpRoot, "d6c-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(dataC);
+    var regC = new StubRegistry(dataC);
+    var epId = Guid.NewGuid().ToString();
+    regC.Put(new StubEntry { ItemId = epId, Title = "E1", Path = Path.Combine(dataC, "e1.mkv"), State = "deleted", OpId = "opx", Kind = "episode", StubbedAt = DateTime.UtcNow.AddHours(-2).ToString("o"), DeletedAt = DateTime.UtcNow.AddHours(-1).ToString("o") });
+    regC.Save();
+    var eC = MakeEnv(data: dataC, reg: regC);
+    var (okC, msgC) = eC.Svc.Reacquire(epId);
+    Check("D6c episode: no provider, honest refusal", !okC && msgC.Contains("No restoration provider"), msgC);
+    Check("D6c state unchanged", regC.FindByItem(epId).State == "deleted");
+
+    var dataD = Path.Combine(tmpRoot, "d6d-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(dataD);
+    var regD = new StubRegistry(dataD);
+    var mId = Guid.NewGuid().ToString();
+    regD.Put(new StubEntry { ItemId = mId, Title = "M", Path = Path.Combine(dataD, "m.mkv"), State = "deleted", OpId = "opy", Kind = "movie", StubbedAt = DateTime.UtcNow.AddHours(-2).ToString("o"), DeletedAt = DateTime.UtcNow.AddHours(-1).ToString("o") });
+    regD.Save();
+    var eD = MakeEnv(data: dataD, reg: regD);
+    var (okD, msgD) = eD.Svc.Reacquire(mId);
+    Check("D6d no provider configured -> refusal", !okD && msgD.Contains("No restoration provider configured"), msgD);
+    Check("D6d state unchanged (never a false success)", regD.FindByItem(mId).State == "deleted");
+
+    var dataE = Path.Combine(tmpRoot, "d6e-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(dataE);
+    var regE = new StubRegistry(dataE);
+    var mId2 = Guid.NewGuid().ToString();
+    regE.Put(new StubEntry { ItemId = mId2, Title = "M2", Path = Path.Combine(dataE, "m2.mkv"), State = "deleted", OpId = "opz", Kind = "movie", RadarrMovieId = 4242, StubbedAt = DateTime.UtcNow.AddHours(-2).ToString("o"), DeletedAt = DateTime.UtcNow.AddHours(-1).ToString("o") });
+    regE.Save();
+    var eE = MakeEnv(data: dataE, reg: regE, cfg: c => { c.RadarrUrl = "http://127.0.0.1:9/"; c.RadarrApiKey = "test"; });
+    var (okE, msgE) = eE.Svc.Reacquire(mId2);
+    Check("D6e unreachable provider -> NOT accepted", !okE && msgE.Contains("NOT accepted"), msgE);
+    Check("D6e state unchanged", regE.FindByItem(mId2).State == "deleted");
+});
+
+// ================= maintenance defects, acquisition providers, markers =================
+System.Net.Http.HttpResponseMessage ArrOk(string json) =>
+    new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new System.Net.Http.StringContent(json, System.Text.Encoding.UTF8, "application/json") };
+
+(Env env, List<string> Calls, FakeEpisode Ep) SonarrEnv(bool shared, Action<PluginConfiguration> extra = null, bool seasonFolder = false, string seriesPath = null)
+{
+    var data = Path.Combine(tmpRoot, "sv12-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var ep = new FakeEpisode(); ep.Id = Guid.NewGuid(); ep.Name = "EP2"; ep.ParentIndexNumber = 1; ep.IndexNumber = 2;
+    // standard Sonarr layout keeps season files in <series>\Season N\; flat layouts in <series>\
+    var fileDir = seasonFolder ? Path.Combine(showDir, "Season 1") : showDir;
+    Directory.CreateDirectory(fileDir);
+    ep.Path = BigFile(Path.Combine(fileDir, "S01E02.mkv"), 400000);
+    var calls = new List<string>();
+    var env = MakeEnv(item: ep, data: data, cfg: c => { c.StubEpisodes = true; c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; extra?.Invoke(c); });
+    // Live Sonarr contract (verified against the running server): episodeFileId is a
+    // SINGULAR int (0 = no file); there is no episodeFileIds array.
+    env.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        var b = req.Content == null ? "" : req.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+        calls.Add(m + " " + q + " " + b);
+        if (m == "GET" && q.StartsWith("/api/v3/series?"))
+        {
+            var sp = (seriesPath ?? showDir).Replace('\\', '/');
+            return ArrOk("[{\"id\":3,\"path\":\"" + sp + "\"}]");
+        }
+        if (m == "GET" && q.StartsWith("/api/v3/episode?"))
+            return shared
+                ? ArrOk("[{\"id\":11,\"seasonNumber\":1,\"episodeNumber\":2,\"episodeFileId\":21},{\"id\":12,\"seasonNumber\":1,\"episodeNumber\":3,\"episodeFileId\":21}]")
+                : ArrOk("[{\"id\":11,\"seasonNumber\":1,\"episodeNumber\":2,\"episodeFileId\":21},{\"id\":12,\"seasonNumber\":1,\"episodeNumber\":3,\"episodeFileId\":22}]");
+        if (m == "GET" && q.StartsWith("/api/v3/episodefile/21")) return ArrOk("{\"id\":21,\"path\":\"" + ep.Path.Replace('\\', '/') + "\"}");
+        if (m == "GET" && q.StartsWith("/api/v3/episode/11")) return ArrOk("{\"id\":11,\"title\":\"EP2\",\"monitored\":true,\"seasonNumber\":1}");
+        if (m == "PUT") return ArrOk("{\"id\":11}");
+        return ArrOk("[]");
+    };
+    return (env, calls, ep);
+}
+
+Test("J1 corrupted journal is quarantined, never silently treated as empty", () =>
+{
+    var data = Path.Combine(tmpRoot, "j1-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var jf = Path.Combine(data, "journal.json");
+    File.WriteAllText(jf, "[{\"OpId\":\"opX\", broken json");
+    var entries = StubJournal.Load(data, out var corrupted);
+    Check("J1 corrupted flagged", corrupted);
+    Check("J1 entries empty (quarantined)", entries.Count == 0);
+    Check("J1 quarantined copy kept", Directory.GetFiles(data, "journal.json.corrupt-*").Length == 1);
+    Check("J1 quarantine kept original bytes", File.ReadAllText(Directory.GetFiles(data, "journal.json.corrupt-*")[0]).StartsWith("[{\"OpId\":\"opX\""));
+    Check("J1 active journal gone", !File.Exists(jf));
+});
+Test("J2 corrupt journal refuses archive until an operator restores it (file untouched)", () =>
+{
+    var data = Path.Combine(tmpRoot, "j2-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    File.WriteAllText(Path.Combine(data, "journal.json"), "not json at all");
+    var pth = BigFile(Path.Combine(data, "v.mkv"), 400000);
+    var item = MovieFile(pth);
+    var env = MakeEnv(item: item, data: data);
+    var r = env.Svc.StubItemCore(item);
+    Check("J2 refused with journal wording", !r.ok && r.message.Contains("Journal is corrupted"), r.message);
+    Check("J2 file untouched", File.Exists(pth) && new FileInfo(pth).Length == 400000);
+    Check("J2 refusal wrote no fresh journal", !File.Exists(Path.Combine(data, "journal.json")));
+});
+Test("R13 Radarr monitor PUT is the FULL movie object (no field wipe)", () =>
+{
+    var data = Path.Combine(tmpRoot, "r13-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T", "T.mkv"), 400000);
+    var item = MovieFile(pth);
+    var calls = new List<string>();
+    var env = MakeEnv(item: item, data: data, cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; });
+    env.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        var b = req.Content == null ? "" : req.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+        calls.Add(m + " " + q + " " + b);
+        if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[{\"id\":7,\"title\":\"Kept\",\"monitored\":true,\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
+        if (m == "GET" && q.StartsWith("/api/v3/movie/7")) return ArrOk("{\"id\":7,\"title\":\"Kept\",\"tmdbId\":123,\"monitored\":true,\"folder\":\"" + Path.Combine(data, "T").Replace('\\', '/') + "\"}");
+        if (m == "PUT") return ArrOk("{\"id\":7}");
+        return ArrOk("[]");
+    };
+    var r = env.Svc.StubItemCore(item);
+    Check("R13 stubbed", r.ok, r.message);
+    var put = calls.FirstOrDefault(c => c.StartsWith("PUT"));
+    Check("R13 PUT keeps other fields + flips monitored", put != null && put.Contains("\"title\":\"Kept\"") && put.Contains("\"tmdbId\":123") && put.Contains("\"monitored\":false"), put);
+});
+Test("R14/R15 re-request search is targeted with movieIds (and only when configured)", () =>
+{
+    Func<bool, (List<string>, bool)> run = trigger =>
+    {
+        var data = Path.Combine(tmpRoot, "r14-" + Guid.NewGuid().ToString("N"));
+        var pth = BigFile(Path.Combine(data, "T.mkv"), 400000);
+        var item = MovieFile(pth);
+        var calls = new List<string>();
+        var env = MakeEnv(item: item, data: data, cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; c.TriggerSearchOnReacquire = trigger; });
+        env.Svc.Sender = req =>
+        {
+            var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+            var b = req.Content == null ? "" : req.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+            calls.Add(m + " " + q + " " + b);
+            if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[{\"id\":7,\"title\":\"Kept\",\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
+            if (m == "GET" && q.StartsWith("/api/v3/movie/7")) return ArrOk("{\"id\":7,\"title\":\"Kept\",\"monitored\":false}");
+            if (m == "PUT") return ArrOk("{\"id\":7}");
+            if (m == "POST") return ArrOk("{\"id\":1}");
+            return ArrOk("[]");
+        };
+        var s = env.Svc.StubItemCore(item);
+        env.Svc.PurgeItem(item.Id.ToString());
+        var rc = env.Svc.Reacquire(item.Id.ToString());
+        return (calls, rc.ok && s.ok);
+    };
+    var (callsOn, okOn) = run(true);
+    Check("R14 re-request accepted", okOn);
+    var cmd = callsOn.FirstOrDefault(c => c.StartsWith("POST"));
+    Check("R14 MoviesSearch carries movieIds", cmd != null && cmd.Contains("MoviesSearch") && cmd.Contains("\"movieIds\":[7]"), cmd);
+    var (callsOff, okOff) = run(false);
+    Check("R15 off = re-mark only, no search command", okOff && !callsOff.Any(c => c.StartsWith("POST")), string.Join(" | ", callsOff));
+});
+Test("S13 episode archive unmonitors exactly its path-verified Sonarr episode", () =>
+{
+    var (env, calls, ep) = SonarrEnv(false);
+    var item = ep;
+    var r = env.Svc.StubItemCore(item);
+    Check("S13 stubbed", r.ok, r.message);
+    var put = calls.FirstOrDefault(c => c.StartsWith("PUT"));
+    Check("S13 episode PUT keeps fields + unmonitored", put != null && put.Contains("/api/v3/episode/11") && put.Contains("\"title\":\"EP2\"") && put.Contains("\"monitored\":false"), put);
+    var ent = env.Reg.FindByItem(item.Id.ToString());
+    Check("S13 registry links series+episode, not shared", ent != null && ent.SonarrSeriesId == 3 && ent.SonarrEpisodeIds == "11" && !ent.SonarrSharedFile);
+});
+Test("S14 shared multi-episode file: Sonarr left untouched (conservative)", () =>
+{
+    var (env, calls, ep) = SonarrEnv(true);
+    var item = ep;
+    var r = env.Svc.StubItemCore(item);
+    Check("S14 stubbed anyway", r.ok, r.message);
+    Check("S14 no provider writes at all", !calls.Any(c => c.StartsWith("PUT") || c.StartsWith("POST")), string.Join(" | ", calls));
+    var ent = env.Reg.Snapshot().FirstOrDefault(e => e.Kind == "episode");
+    Check("S14 flagged shared in registry", ent != null && ent.SonarrSharedFile);
+});
+Test("S15 episode re-request: re-mark + targeted EpisodeSearch with recorded ids", () =>
+{
+    var (env, calls, ep) = SonarrEnv(false, c => c.TriggerSearchOnReacquire = true);
+    var item = ep;
+    var s = env.Svc.StubItemCore(item);
+    env.Svc.PurgeItem(item.Id.ToString());
+    var rc = env.Svc.Reacquire(item.Id.ToString());
+    Check("S15 re-request accepted", s.ok && rc.ok, rc.message);
+    var put = calls.LastOrDefault(c => c.StartsWith("PUT"));
+    var cmd = calls.LastOrDefault(c => c.StartsWith("POST"));
+    Check("S15 re-marked monitored", put != null && put.Contains("\"monitored\":true"), put);
+    Check("S15 EpisodeSearch carries episodeIds", cmd != null && cmd.Contains("EpisodeSearch") && cmd.Contains("\"episodeIds\":[11]"), cmd);
+});
+Test("S16 unstub re-marks the episode (ResmonitorOnUnstub honored)", () =>
+{
+    var (env, calls, ep) = SonarrEnv(false);
+    var item = ep;
+    env.Svc.StubItemCore(item);
+    calls.Clear();
+    var (ok, msg) = env.Svc.UnstubItem(item.Id.ToString(), true);
+    Check("S16 unstub ok", ok, msg);
+    var put = calls.FirstOrDefault(c => c.StartsWith("PUT"));
+    Check("S16 re-monitored", put != null && put.Contains("\"monitored\":true"), put);
+});
+Test("M13 archive applies [Archived] + notice once; markers survive unstub until the real file is verified back", () =>
+{
+    var data = Path.Combine(tmpRoot, "m13-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T.mkv"), 400000);
+    var item = MovieFile(pth);
+    var env = MakeEnv(item: item, data: data);
+    var r = env.Svc.StubItemCore(item);
+    Check("M13 title marker appended", r.ok && item.Name.EndsWith(" [Archived]"), item.Name);
+    Check("M13 notice prepended", item.Overview.StartsWith(StubService.OverviewNotice), item.Overview);
+    Check("M13 Archived tag added once", item.Tags != null && item.Tags.Count(t => t == StubService.ArchiveTag) == 1, string.Join(",", item.Tags ?? Array.Empty<string>()));
+    var (ok, _) = env.Svc.UnstubItem(item.Id.ToString(), false);
+    Check("M13 unstub ok", ok);
+    Check("M13 markers SURVIVE unstub (title still awaits its file)", item.Name == "T [Archived]" && item.Overview.StartsWith(StubService.OverviewNotice) && item.Tags.Contains(StubService.ArchiveTag), item.Name + " / " + item.Overview);
+    File.WriteAllBytes(pth, new byte[400000]); // real file back at the path
+    var env2 = MakeEnv(item: item, data: data); // constructor runs Reconcile
+    Check("M13 reconcile verified the restore", env2.Reg.FindByItem(item.Id.ToString()).State == "restored");
+    Check("M13 markers gone on verified restore, nothing else touched", item.Name == "T" && item.Overview == "" && !item.Tags.Contains(StubService.ArchiveTag), item.Name + " / " + item.Overview);
+});
+Test("M14 no duplicate markers when one is already present at re-archive", () =>
+{
+    var data = Path.Combine(tmpRoot, "m14-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T.mkv"), 400000);
+    var item = MovieFile(pth);
+    var env = MakeEnv(item: item, data: data);
+    env.Svc.StubItemCore(item);
+    env.Svc.UnstubItem(item.Id.ToString(), false);
+    File.WriteAllBytes(pth, new byte[400000]); // real file back
+    item.Name = "T [Archived]"; item.Overview = StubService.OverviewNotice + "old";
+    item.Tags = new[] { "User Tag" };
+    var r2 = env.Svc.StubItemCore(item);
+    Check("M14 re-archived", r2.ok, r2.message);
+    Check("M14 single suffix", item.Name == "T [Archived]", item.Name);
+    Check("M14 single notice", item.Overview.Split(StubService.OverviewNotice).Length == 2, item.Overview);
+    Check("M14 tag added once, user tag preserved", item.Tags.Count(t => t == StubService.ArchiveTag) == 1 && item.Tags.Contains("User Tag"), string.Join(",", item.Tags));
+});
+Test("M15 metadata refresh wiping/overwriting markers: strip never eats provider data", () =>
+{
+    var data = Path.Combine(tmpRoot, "m15-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T.mkv"), 400000);
+    var item = MovieFile(pth);
+    var env = MakeEnv(item: item, data: data);
+    env.Svc.StubItemCore(item);
+    item.Name = "Provider Refreshed Title"; item.Overview = "Provider overview"; // refresh overwrote our markers
+    env.Svc.UnstubItem(item.Id.ToString(), false);
+    Check("M15 unstub alone never strips", item.Name == "Provider Refreshed Title", item.Name);
+    File.WriteAllBytes(pth, new byte[400000]); // real file back
+    _ = MakeEnv(item: item, data: data); // reconcile does the only strip pass
+    Check("M15 overwritten metadata untouched by strip", item.Name == "Provider Refreshed Title" && item.Overview == "Provider overview", item.Name + " / " + item.Overview);
+});
+Test("M17 archive indicators SURVIVE a library refresh (ItemUpdated re-applies; provider data otherwise kept)", () =>
+{
+    var data = Path.Combine(tmpRoot, "m17-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T.mkv"), 400000);
+    var item = MovieFile(pth);
+    var reg = new StubRegistry(data);
+    EventHandler<ItemChangeEventArgs> captured = null;
+    Func<MethodInfo, object[], object> libCap = (m, a) =>
+    {
+        if (m.Name == "add_ItemUpdated") { captured = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetItemList") return new List<BaseItem> { item };
+        if (m.Name == "GetItemById") return a[0] is Guid g && g == item.Id ? item : null;
+        return null;
+    };
+    var env = MakeEnv(item: item, data: data, reg: reg, libOverride: libCap);
+    Check("M17 archived", env.Svc.StubItemCore(item).ok);
+    Check("M17 tag applied once", item.Tags.Count(t => t == StubService.ArchiveTag) == 1, string.Join(",", item.Tags));
+    // a metadata re-scrape overwrites everything the plugin stamped
+    item.Name = "Provider Title"; item.Overview = "Provider overview"; item.Tags = new[] { "Provider Tag" };
+    captured?.Invoke(null, new ItemChangeEventArgs { Item = item });
+    Check("M17 title marker back", item.Name == "Provider Title [Archived]", item.Name);
+    Check("M17 notice back, provider overview kept under the paragraph break", item.Overview == StubService.OverviewNotice + StubService.PlayRestoreNotice + "\n\nProvider overview", item.Overview);
+    Check("M17 Archived tag back, provider tag kept", item.Tags.Contains(StubService.ArchiveTag) && item.Tags.Contains("Provider Tag"), string.Join(",", item.Tags));
+    // re-applying with everything intact changes nothing (no duplicates, no persist storm)
+    captured?.Invoke(null, new ItemChangeEventArgs { Item = item });
+    Check("M17 idempotent re-apply", item.Name.EndsWith(" [Archived]") && item.Tags.Count(t => t == StubService.ArchiveTag) == 1 && item.Overview.Split(StubService.OverviewNotice).Length == 2, item.Name);
+});
+Test("M18 description notice is the fixed wording; the OLD wording is never duplicated and still strips", () =>
+{
+    Check("M18 notice wording", StubService.OverviewNotice == "ARCHIVED — This video is no longer stored locally. ", StubService.OverviewNotice);
+    Check("M18 fixed play sentence wording", StubService.PlayRestoreNotice == "Press Play to request restoration if a compatible provider is configured. ", StubService.PlayRestoreNotice);
+    Check("M18 legacy sentences differ from the fixed one", StubService.LegacyPlayRestoreNotice != StubService.PlayRestoreNotice && StubService.LegacyNoProviderRestoreNotice != StubService.PlayRestoreNotice);
+    var data = Path.Combine(tmpRoot, "m18-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T.mkv"), 400000);
+    var item = MovieFile(pth);
+    item.Overview = StubService.LegacyOverviewNotice + "user text"; // archived by an older version
+    var env = MakeEnv(item: item, data: data);
+    var r = env.Svc.StubItemCore(item);
+    Check("M18 re-archived", r.ok, r.message);
+    Check("M18 old notice kept (not duplicated), user text intact", item.Overview == StubService.LegacyOverviewNotice + "user text", item.Overview);
+    Check("M18 title + tag still applied", item.Name == "T [Archived]" && item.Tags.Contains(StubService.ArchiveTag), item.Name);
+    env.Svc.UnstubItem(item.Id.ToString(), false);
+    File.WriteAllBytes(pth, new byte[400000]); // real file back
+    _ = MakeEnv(item: item, data: data); // reconcile = the strip pass
+    Check("M18 legacy notice strips on verified restore", item.Overview == "user text" && item.Name == "T" && !item.Tags.Contains(StubService.ArchiveTag), item.Name + " / " + item.Overview);
+    // (2) an RC-era item carrying the legacy SENTENCE: any marker pass upgrades it to the
+    // current wording; a legacy sentence that survives to restore still strips byte-identical
+    var dataG = Path.Combine(tmpRoot, "m18g-" + Guid.NewGuid().ToString("N"));
+    var pthG = BigFile(Path.Combine(dataG, "T.mkv"), 400000);
+    var itemG = MovieFile(pthG);
+    itemG.Overview = StubService.OverviewNotice + StubService.LegacyPlayRestoreNotice + "user text";
+    var envG = MakeEnv(item: itemG, data: dataG);
+    Check("M18g marker pass upgrades the legacy sentence, user text intact", envG.Svc.StubItemCore(itemG).ok && itemG.Overview == StubService.OverviewNotice + StubService.PlayRestoreNotice + "\n\nuser text", itemG.Overview);
+    envG.Svc.UnstubItem(itemG.Id.ToString(), false);
+    File.WriteAllBytes(pthG, new byte[400000]); // real file back
+    itemG.Overview = StubService.OverviewNotice + StubService.LegacyPlayRestoreNotice + "user text"; // never saw a marker pass since
+    _ = MakeEnv(item: itemG, data: dataG); // reconcile = the strip pass
+    Check("M18g legacy sentence strips on verified restore, text byte-identical", itemG.Overview == "user text", itemG.Overview);
+    // (3) a user description that STARTS with a blank line: our break is ours, theirs stays
+    var dataH = Path.Combine(tmpRoot, "m18h-" + Guid.NewGuid().ToString("N"));
+    var pthH = BigFile(Path.Combine(dataH, "T.mkv"), 400000);
+    var itemH = MovieFile(pthH);
+    itemH.Overview = "\n\ndouble-start text";
+    var envH = MakeEnv(item: itemH, data: dataH);
+    Check("M18h archived", envH.Svc.StubItemCore(itemH).ok);
+    Check("M18h user's leading blank line kept under our break", itemH.Overview == StubService.OverviewNotice + StubService.PlayRestoreNotice + "\n\n\n\ndouble-start text", itemH.Overview);
+    envH.Svc.UnstubItem(itemH.Id.ToString(), false);
+    File.WriteAllBytes(pthH, new byte[400000]);
+    _ = MakeEnv(item: itemH, data: dataH);
+    Check("M18h restore round-trips the user's blank line byte-identical", itemH.Overview == "\n\ndouble-start text", itemH.Overview);
+    // (4) RC-era item whose description starts with a blank line: the break was never ours there
+    var dataI = Path.Combine(tmpRoot, "m18i-" + Guid.NewGuid().ToString("N"));
+    var pthI = BigFile(Path.Combine(dataI, "T.mkv"), 400000);
+    var itemI = MovieFile(pthI);
+    itemI.Overview = StubService.OverviewNotice + StubService.LegacyPlayRestoreNotice + "\n\ndouble-start text";
+    var envI = MakeEnv(item: itemI, data: dataI);
+    Check("M18i archived", envI.Svc.StubItemCore(itemI).ok);
+    envI.Svc.ResweepRestoreSentences();
+    Check("M18i resweep keeps the user's leading blank line (RC-era had no break)", itemI.Overview == StubService.OverviewNotice + StubService.PlayRestoreNotice + "\n\n\n\ndouble-start text", itemI.Overview);
+    envI.Svc.UnstubItem(itemI.Id.ToString(), false);
+    File.WriteAllBytes(pthI, new byte[400000]);
+    _ = MakeEnv(item: itemI, data: dataI);
+    Check("M18i restore keeps the user's leading blank line", itemI.Overview == "\n\ndouble-start text", itemI.Overview);
+});
+Test("M19 a restart re-applies indicators a refresh wiped while the server was not watching", () =>
+{
+    var data = Path.Combine(tmpRoot, "m19-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T.mkv"), 400000);
+    var item = MovieFile(pth);
+    var reg = new StubRegistry(data);
+    var env = MakeEnv(item: item, data: data, reg: reg);
+    Check("M19 archived", env.Svc.StubItemCore(item).ok);
+    // a refresh overwrote the indicators; the stub file itself is untouched
+    item.Name = "Rescraped"; item.Overview = "Fresh provider text"; item.Tags = Array.Empty<string>();
+    var env2 = MakeEnv(item: item, data: data, reg: reg); // constructor Reconcile = the restart pass
+    Check("M19 indicators back after restart", item.Name == "Rescraped [Archived]" && item.Overview.StartsWith(StubService.OverviewNotice) && item.Tags.Contains(StubService.ArchiveTag), item.Name + " / " + string.Join(",", item.Tags));
+    Check("M19 provider text kept under the notice, paragraph break included", item.Overview == StubService.OverviewNotice + StubService.PlayRestoreNotice + "\n\nFresh provider text", item.Overview);
+});
+Test("M20 a user-created Archived tag is the user's: restore removes only OUR tag", () =>
+{
+    var data = Path.Combine(tmpRoot, "m20-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T.mkv"), 400000);
+    var item = MovieFile(pth);
+    item.Tags = new[] { "Archived" }; // the user tagged it BEFORE the archive
+    var env = MakeEnv(item: item, data: data);
+    Check("M20 archived", env.Svc.StubItemCore(item).ok);
+    Check("M20 no duplicate tag", item.Tags.Count(t => t == StubService.ArchiveTag) == 1, string.Join(",", item.Tags));
+    Check("M20 entry records the tag as the USER's", !env.Reg.FindByItem(item.Id.ToString()).TagAdded);
+    env.Svc.UnstubItem(item.Id.ToString(), false);
+    File.WriteAllBytes(pth, new byte[400000]); // real file back
+    var env2 = MakeEnv(item: item, data: data); // reconcile = verified restore + strip
+    Check("M20 restored", env2.Reg.FindByItem(item.Id.ToString()).State == "restored");
+    Check("M20 user tag SURVIVES the restore; title/notice cleared", item.Tags.Contains("Archived") && item.Name == "T" && item.Overview == "", item.Name + " / " + string.Join(",", item.Tags));
+    // control: the tag the plugin itself added still goes on verified restore
+    var data3 = Path.Combine(tmpRoot, "m20c-" + Guid.NewGuid().ToString("N"));
+    var pth3 = BigFile(Path.Combine(data3, "T.mkv"), 400000);
+    var item3 = MovieFile(pth3);
+    var envA = MakeEnv(item: item3, data: data3);
+    Check("M20c archived", envA.Svc.StubItemCore(item3).ok);
+    Check("M20c entry records the tag as OURS", envA.Reg.FindByItem(item3.Id.ToString()).TagAdded);
+    envA.Svc.UnstubItem(item3.Id.ToString(), false);
+    File.WriteAllBytes(pth3, new byte[400000]);
+    var envB = MakeEnv(item: item3, data: data3);
+    Check("M20c plugin-added tag removed on verified restore", !item3.Tags.Contains(StubService.ArchiveTag) && item3.Name == "T", string.Join(",", item3.Tags));
+});
+Test("M21 stale refresh events never re-mark a non-stubbed entry; badge-less strip retry needs no manifest", () =>
+{
+    var data = Path.Combine(tmpRoot, "m21-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T.mkv"), 400000);
+    var item = MovieFile(pth);
+    var reg = new StubRegistry(data);
+    EventHandler<ItemChangeEventArgs> captured = null;
+    Func<MethodInfo, object[], object> libCap = (m, a) =>
+    {
+        if (m.Name == "add_ItemUpdated") { captured = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetItemList") return new List<BaseItem> { item };
+        if (m.Name == "GetItemById") return a[0] is Guid g && g == item.Id ? item : null;
+        return null;
+    };
+    var env = MakeEnv(item: item, data: data, reg: reg, libOverride: libCap);
+    Check("M21 archived", env.Svc.StubItemCore(item).ok);
+    // the entry gets restored (registry says so); a STALE refresh event for the same
+    // item arrives afterwards - it must never put the markers back
+    reg.Mutate(item.Id.ToString(), x => x.State = "restored");
+    item.Name = "T"; item.Overview = ""; item.Tags = Array.Empty<string>();
+    captured?.Invoke(null, new ItemChangeEventArgs { Item = item });
+    Check("M21 stale event does NOT re-mark a restored entry", item.Name == "T" && !item.Overview.StartsWith(StubService.OverviewNotice) && !item.Tags.Contains(StubService.ArchiveTag), item.Name + " / " + item.Overview);
+    // badge-less deferred cleanup: state restored + MarkersPending but NO manifest on
+    // disk - the retry must still run on the next item update
+    var data2 = Path.Combine(tmpRoot, "m21b-" + Guid.NewGuid().ToString("N"));
+    var pth2 = BigFile(Path.Combine(data2, "T.mkv"), 400000);
+    var item2 = MovieFile(pth2);
+    var reg2 = new StubRegistry(data2);
+    EventHandler<ItemChangeEventArgs> captured2 = null;
+    Func<MethodInfo, object[], object> libCap2 = (m, a) =>
+    {
+        if (m.Name == "add_ItemUpdated") { captured2 = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data2 } } };
+        if (m.Name == "GetItemList") return new List<BaseItem> { item2 };
+        if (m.Name == "GetItemById") return a[0] is Guid g && g == item2.Id ? item2 : null;
+        return null;
+    };
+    var env2 = MakeEnv(item: item2, data: data2, reg: reg2, persistResult: true, libOverride: libCap2);
+    Check("M21b archived", env2.Svc.StubItemCore(item2).ok);
+    reg2.Mutate(item2.Id.ToString(), x => { x.State = "restored"; x.MarkersPending = true; });
+    Check("M21b no manifest on disk", !File.Exists(StubBadge.ManifestPath(data2, item2.Id.ToString())));
+    captured2?.Invoke(null, new ItemChangeEventArgs { Item = item2 });
+    Check("M21b badge-less pending strip retried without a manifest", !reg2.FindByItem(item2.Id.ToString()).MarkersPending && item2.Name == "T", item2.Name);
+});
+Test("M22 a deferred marker persist is retried even though the in-memory markers already look right", () =>
+{
+    var data = Path.Combine(tmpRoot, "m22-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T.mkv"), 400000);
+    var item = MovieFile(pth);
+    var reg = new StubRegistry(data);
+    var env = MakeEnv(item: item, data: data, reg: reg, persistResult: false); // repository DEFERS
+    Check("M22 archived", env.Svc.StubItemCore(item).ok);
+    Check("M22 markers present in memory", item.Name.EndsWith(" [Archived]") && item.Tags.Contains(StubService.ArchiveTag), item.Name);
+    Check("M22 apply flagged PENDING (persist deferred)", reg.FindByItem(item.Id.ToString()).ApplyPending);
+    var env2 = MakeEnv(item: item, data: data, reg: reg, persistResult: true); // ctor Reconcile = the retry pass
+    Check("M22 retry cleared the flag (markers already correct in memory)", !reg.FindByItem(item.Id.ToString()).ApplyPending);
+    // INLINE recursion pin: the persist raises ItemUpdated INLINE (exactly like Jellyfin) -
+    // an unchanged apply-pending retry must not bounce into itself (unguarded, that is a
+    // StackOverflow, which no catch can stop; this test would die instead of reporting).
+    var dataR = Path.Combine(tmpRoot, "m22r-" + Guid.NewGuid().ToString("N"));
+    var itemR = MovieFile(BigFile(Path.Combine(dataR, "T.mkv"), 400000));
+    var regR = new StubRegistry(dataR);
+    EventHandler<ItemChangeEventArgs> capturedR = null;
+    Func<MethodInfo, object[], object> libCapR = (m, a) =>
+    {
+        if (m.Name == "add_ItemUpdated") { capturedR = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, dataR } } };
+        if (m.Name == "GetItemList") return new List<BaseItem> { itemR };
+        if (m.Name == "GetItemById") return a[0] is Guid g && g == itemR.Id ? itemR : null;
+        return null;
+    };
+    var envR = MakeEnv(item: itemR, data: dataR, reg: regR, libOverride: libCapR,
+        svcFactory: (lib, ud, users, reg2, sess, log) => new EventFiringStubService(lib, ud, users, reg2, sess, log));
+    var ef = (EventFiringStubService)envR.Svc;
+    ef.OnPersist = it => capturedR?.Invoke(null, new ItemChangeEventArgs { Item = it }); // the INLINE bounce, exactly like Jellyfin
+    Check("M22r archived (every persist deferred)", envR.Svc.StubItemCore(itemR).ok);
+    Check("M22r apply pending after the deferred persist", regR.FindByItem(itemR.Id.ToString()).ApplyPending);
+    ef.Result = true; // the repository accepts from here on; inline events keep firing
+    capturedR?.Invoke(null, new ItemChangeEventArgs { Item = itemR });
+    Check("M22r retry stuck WITHOUT inline recursion (one extra persist, flag cleared)",
+        !regR.FindByItem(itemR.Id.ToString()).ApplyPending && ef.PersistCount == 2, "persistCount=" + ef.PersistCount);
+});
+Test("M23 upgrade: an OLD badge is re-stamped centered from the stashed original (no double-darkening, original intact)", () =>
+{
+    var data = Path.Combine(tmpRoot, "m23-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T.mkv"), 400000);
+    WriteStub(pth, "op-m23");
+    var item = MovieFile(pth);
+    byte[] orig;
+    using (var b = new SkiaSharp.SKBitmap(120, 180))
+    {
+        b.Erase(SkiaSharp.SKColors.Blue);
+        using var img = SkiaSharp.SKImage.FromBitmap(b);
+        using var d = img.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+        orig = d.ToArray();
+    }
+    var oldBadge = (byte[])orig.Clone(); oldBadge[10] ^= 0xFF; // an outdated badge: definitely NOT the current composite
+    var iid = item.Id.ToString();
+    var bp = StubBadge.BadgePathFor(data, iid, "Primary", false);
+    var op = StubBadge.OrigPath(data, iid, "Primary");
+    Directory.CreateDirectory(StubBadge.ImagesFolder(data, iid));
+    File.WriteAllBytes(op, orig);
+    File.WriteAllBytes(bp, oldBadge);
+    var fakeProviderPath = Path.Combine(data, "cache", "poster.jpg"); // manifest OrigPath stays as an older build wrote it
+    File.WriteAllText(StubBadge.ManifestPath(data, iid), Newtonsoft.Json.JsonConvert.SerializeObject(
+        new List<StubBadgeManifestEntry> { new() { Type = "Primary", OrigPath = fakeProviderPath, BadgePath = bp } }));
+    item.ImageInfos = new[] { new MediaBrowser.Controller.Entities.ItemImageInfo { Path = bp, Type = MediaBrowser.Model.Entities.ImageType.Primary, DateModified = DateTime.UtcNow } };
+    item.Name = "T [Archived]"; item.Overview = StubService.OverviewNotice; item.Tags = new[] { StubService.ArchiveTag }; // markers present: isolate the badge
+    var reg = new StubRegistry(data);
+    PutEntry(reg, iid, pth, "stubbed", "op-m23");
+    var env = MakeEnv(item: item, data: data, reg: reg); // ctor Reconcile = the upgrade pass
+    Check("M23 old badge replaced by the current centered composite", File.ReadAllBytes(bp).SequenceEqual(StubBadge.Composite(orig)));
+    Check("M23 stashed original untouched", File.ReadAllBytes(op).SequenceEqual(orig));
+    Check("M23 manifest OrigPath semantics preserved (restore repoint unchanged)",
+        Newtonsoft.Json.JsonConvert.DeserializeObject<List<StubBadgeManifestEntry>>(File.ReadAllText(StubBadge.ManifestPath(data, iid)))[0].OrigPath == fakeProviderPath);
+    Check("M23 item still points at its badge path", item.ImageInfos[0].Path == bp && !StubBadge.IsBadgePath(data, op));
+    var env2 = MakeEnv(item: item, data: data, reg: reg); // second pass: current -> no rewrite
+    Check("M23 re-apply is a no-op (never double-darkened)", File.ReadAllBytes(bp).SequenceEqual(StubBadge.Composite(orig)));
+});
+Test("M24 the restore sentence is FIXED self-qualifying text - provider config never changes it", () =>
+{
+    Check("M24 legacy wording survives only as strip-only constants", StubService.LegacyPlayRestoreNotice.Length > 0 && StubService.LegacyNoProviderRestoreNotice.Length > 0);
+    var want = StubService.OverviewNotice + StubService.PlayRestoreNotice;
+    // (a) no provider at all -> the SAME fixed sentence (self-qualifying; M17/M19/PR18 pin it end to end)
+    var dataA = Path.Combine(tmpRoot, "m24a-" + Guid.NewGuid().ToString("N"));
+    var itemA = MovieFile(BigFile(Path.Combine(dataA, "T.mkv"), 400000));
+    var envA = MakeEnv(item: itemA, data: dataA); // default cfg: RestoreOnPlayback = true
+    Check("M24a archived", envA.Svc.StubItemCore(itemA).ok);
+    Check("M24a no provider -> same fixed sentence", itemA.Overview == want, itemA.Overview.Substring(0, Math.Min(90, itemA.Overview.Length)));
+    // (b) Radarr link resolved at archive time -> the promise
+    var dataB = Path.Combine(tmpRoot, "m24b-" + Guid.NewGuid().ToString("N"));
+    var itemB = MovieFile(BigFile(Path.Combine(dataB, "T", "T.mkv"), 400000));
+    var envB = MakeEnv(item: itemB, data: dataB, cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; });
+    envB.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        if (m == "GET" && q.StartsWith("/api/v3/movie?"))
+            return ArrOk("[{\"id\":8,\"path\":\"" + Path.Combine(dataB, "T").Replace('\\', '/') + "\",\"movieFile\":{\"path\":\"" + Path.Combine(dataB, "T", "T.mkv").Replace('\\', '/') + "\"}}]");
+        return ArrOk("[]");
+    };
+    Check("M24b archived", envB.Svc.StubItemCore(itemB).ok);
+    Check("M24b Radarr link -> identical sentence, link recorded", itemB.Overview == want && envB.Reg.FindByItem(itemB.Id.ToString()).RadarrMovieId == 8, itemB.Overview.Substring(0, Math.Min(90, itemB.Overview.Length)));
+    // (c) Seerr identity only (no Radarr at all) -> the promise
+    var dataC = Path.Combine(tmpRoot, "m24c-" + Guid.NewGuid().ToString("N"));
+    var pthC = BigFile(Path.Combine(dataC, "T.mkv"), 400000);
+    WriteStub(pthC, "op-m24c");
+    var itemC = MovieFile(pthC);
+    itemC.Name = "Rescraped"; itemC.Overview = ""; itemC.Tags = Array.Empty<string>();
+    var regC = new StubRegistry(dataC);
+    PutEntry(regC, itemC.Id.ToString(), pthC, "stubbed", "op-m24c");
+    regC.Mutate(itemC.Id.ToString(), x => x.SeerrTmdbId = "321");
+    var envC = MakeEnv(item: itemC, data: dataC, reg: regC, cfg: c => { c.SeerrEnabled = true; c.SeerrUrl = "http://seerr.test"; c.SeerrApiKey = "sk"; });
+    Check("M24c Seerr fallback -> identical sentence", itemC.Overview == want, itemC.Overview);
+    // (d) setting off -> no sentence either way
+    var dataD = Path.Combine(tmpRoot, "m24d-" + Guid.NewGuid().ToString("N"));
+    var itemD = MovieFile(BigFile(Path.Combine(dataD, "T.mkv"), 400000));
+    var envD = MakeEnv(item: itemD, data: dataD, cfg: c => { c.RestoreOnPlayback = false; });
+    Check("M24d archived", envD.Svc.StubItemCore(itemD).ok);
+    Check("M24d setting off -> bare notice", itemD.Overview == StubService.OverviewNotice, itemD.Overview);
+    // (e) Seerr-only title: the SAME fixed sentence - the notice never queries availability
+    var dataE = Path.Combine(tmpRoot, "m24e-" + Guid.NewGuid().ToString("N"));
+    var itemE = MovieFile(BigFile(Path.Combine(dataE, "T.mkv"), 400000));
+    itemE.ProviderIds[MediaBrowser.Model.Entities.MetadataProvider.Tmdb.ToString()] = "321";
+    var envE = MakeEnv(item: itemE, data: dataE, cfg: c => { c.SeerrEnabled = true; c.SeerrUrl = "http://seerr.test"; c.SeerrApiKey = "sk"; });
+    Check("M24e archived", envE.Svc.StubItemCore(itemE).ok);
+    Check("M24e Seerr-only (live identity) -> identical sentence", itemE.Overview == want, itemE.Overview.Substring(0, Math.Min(90, itemE.Overview.Length)));
+    // (f) the original description is kept verbatim under the notice (paragraph break)
+    // and comes back byte-identical when restore strips ONLY our notice
+    var dataF = Path.Combine(tmpRoot, "m24f-" + Guid.NewGuid().ToString("N"));
+    var pthF = BigFile(Path.Combine(dataF, "T.mkv"), 400000);
+    var itemF = MovieFile(pthF);
+    itemF.Overview = "Original description";
+    var envF = MakeEnv(item: itemF, data: dataF);
+    Check("M24f archived", envF.Svc.StubItemCore(itemF).ok);
+    Check("M24f description kept verbatim under a paragraph break", itemF.Overview == want + "\n\nOriginal description", itemF.Overview.Substring(0, Math.Min(90, itemF.Overview.Length)));
+    envF.Svc.UnstubItem(itemF.Id.ToString(), false);
+    File.WriteAllBytes(pthF, new byte[400000]); // real file lands
+    _ = MakeEnv(item: itemF, data: dataF); // reconcile = the strip pass
+    Check("M24f restore strips ONLY our notice - description byte-identical", itemF.Overview == "Original description" && itemF.Name == "T", itemF.Name + " | " + itemF.Overview);
+});
+Test("H16 dashboard save keeps the stored selection when library discovery fails", () =>
+{
+    var d = AppContext.BaseDirectory; string html = null;
+    for (var i = 0; i < 6 && d != null; i++) { var c = Path.Combine(d, "Configuration", "configPage.html"); if (File.Exists(c)) { html = File.ReadAllText(c); break; } d = Path.GetDirectoryName(d); }
+    Check("H16 page found", html != null);
+    Check("H16 sync guarded when discovery failed", html != null && html.Contains("if (!aodLibsOk) return false;"));
+    Check("H16 ok flag only on rendered checkboxes", html != null && html.Contains("aodLibsOk = true;"));
+    Check("H16 submit reports kept selection", html != null && html.Contains("stored library selection was kept"));
+    Check("H16 save disabled until config loads", html != null && html.Contains("id=\"AodSaveBtn\" disabled"));
+    Check("H16 save enabled only after prefill succeeded", html != null && html.Contains("aodSaveReady();"));
+    Check("H16 load failure keeps save blocked + explains", html != null && html.Contains("Save stays disabled") && html.Contains("aodSaveBlocked"));
+    Check("H16 submit re-checks the load guard", html != null && html.Contains("if (!aodCfgLoaded)"));
+});
+
+// ================= restoration completion, marker policy, play-to-restore =================
+Test("S17 standard season-folder layout still matches the series (boundary-aware)", () =>
+{
+    var (env, calls, ep) = SonarrEnv(false, seasonFolder: true);
+    var r = env.Svc.StubItemCore(ep);
+    Check("S17 stubbed", r.ok, r.message);
+    var put = calls.FirstOrDefault(c => c.StartsWith("PUT"));
+    Check("S17 episode linked + unmonitored", put != null && put.Contains("/api/v3/episode/11") && put.Contains("\"monitored\":false"), put);
+    var ent = env.Reg.FindByItem(ep.Id.ToString());
+    Check("S17 registry links series+episode", ent != null && ent.SonarrSeriesId == 3 && ent.SonarrEpisodeIds == "11");
+});
+Test("S18 ambiguous series match refuses to guess (no provider link, archive ok)", () =>
+{
+    // two series both covering the file folder (one nested inside the other's season dir)
+    var data = Path.Combine(tmpRoot, "s18-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); var seasonDir = Path.Combine(showDir, "Season 1");
+    Directory.CreateDirectory(seasonDir);
+    var ep = new FakeEpisode(); ep.Id = Guid.NewGuid(); ep.Name = "EP2"; ep.ParentIndexNumber = 1; ep.IndexNumber = 2;
+    ep.Path = BigFile(Path.Combine(seasonDir, "S01E02.mkv"), 400000);
+    var calls = new List<string>();
+    var env = MakeEnv(item: ep, data: data, cfg: c => { c.StubEpisodes = true; c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; });
+    env.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        calls.Add(m + " " + q);
+        if (m == "GET" && q.StartsWith("/api/v3/series?"))
+            return ArrOk("[{\"id\":3,\"path\":\"" + showDir.Replace('\\', '/') + "\"},{\"id\":9,\"path\":\"" + seasonDir.Replace('\\', '/') + "\"}]");
+        return ArrOk("[]");
+    };
+    var r = env.Svc.StubItemCore(ep);
+    Check("S18 archive still succeeds", r.ok, r.message);
+    var ent = env.Reg.FindByItem(ep.Id.ToString());
+    Check("S18 no series/episode link on ambiguity", ent != null && ent.SonarrSeriesId == null && string.IsNullOrEmpty(ent.SonarrEpisodeIds));
+    Check("S18 zero provider writes", !calls.Any(c => c.StartsWith("PUT") || c.StartsWith("POST")), string.Join(" | ", calls));
+});
+Test("S19 episode-file path mismatch: series kept, episode refused (no unmonitor)", () =>
+{
+    var data = Path.Combine(tmpRoot, "s19-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var ep = new FakeEpisode(); ep.Id = Guid.NewGuid(); ep.Name = "EP2"; ep.ParentIndexNumber = 1; ep.IndexNumber = 2;
+    ep.Path = BigFile(Path.Combine(showDir, "S01E02.mkv"), 400000);
+    var calls = new List<string>();
+    var env = MakeEnv(item: ep, data: data, cfg: c => { c.StubEpisodes = true; c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; });
+    env.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        calls.Add(m + " " + q);
+        if (m == "GET" && q.StartsWith("/api/v3/series?")) return ArrOk("[{\"id\":3,\"path\":\"" + showDir.Replace('\\', '/') + "\"}]");
+        if (m == "GET" && q.StartsWith("/api/v3/episode?")) return ArrOk("[{\"id\":11,\"seasonNumber\":1,\"episodeNumber\":2,\"episodeFileId\":21}]");
+        if (m == "GET" && q.StartsWith("/api/v3/episodefile/21")) return ArrOk("{\"id\":21,\"path\":\"" + Path.Combine(showDir, "SomeOther.mkv").Replace('\\', '/') + "\"}");
+        return ArrOk("[]");
+    };
+    var r = env.Svc.StubItemCore(ep);
+    Check("S19 archive ok", r.ok, r.message);
+    var ent = env.Reg.FindByItem(ep.Id.ToString());
+    Check("S19 series linked, episode refused", ent != null && ent.SonarrSeriesId == 3 && string.IsNullOrEmpty(ent.SonarrEpisodeIds) && !ent.SonarrSharedFile);
+    Check("S19 no provider writes", !calls.Any(c => c.StartsWith("PUT") || c.StartsWith("POST")), string.Join(" | ", calls));
+});
+Test("R16 Radarr identity: full file path wins; folder match needs NO competing file record", () =>
+{
+    // movie 7: same FILENAME as our file but a different folder -> decoy, must not match
+    // movie 8: same folder, NO file record on the movie -> legitimate folder match
+    var data = Path.Combine(tmpRoot, "r16-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T", "Movie.mkv"), 400000);
+    var item = MovieFile(pth);
+    var calls = new List<string>();
+    var env = MakeEnv(item: item, data: data, cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; });
+    env.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        var b = req.Content == null ? "" : req.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+        calls.Add(m + " " + q + " " + b);
+        if (m == "GET" && q.StartsWith("/api/v3/movie?"))
+            return ArrOk("[{\"id\":7,\"title\":\"Decoy\",\"movieFile\":{\"path\":\"" + Path.Combine(data, "Other", "Movie.mkv").Replace('\\', '/') + "\"}},{ \"id\":8,\"title\":\"Real\",\"path\":\"" + Path.Combine(data, "T").Replace('\\', '/') + "\"}]");
+        if (m == "GET" && q.StartsWith("/api/v3/movie/8")) return ArrOk("{\"id\":8,\"title\":\"Real\",\"monitored\":true}");
+        if (m == "PUT") return ArrOk("{\"id\":8}");
+        return ArrOk("[]");
+    };
+    var r = env.Svc.StubItemCore(item);
+    Check("R16 stubbed", r.ok, r.message);
+    var ent = env.Reg.FindByItem(item.Id.ToString());
+    Check("R16 folder match picked the right movie (not the filename decoy)", ent != null && ent.RadarrMovieId == 8);
+    var put = calls.FirstOrDefault(c => c.StartsWith("PUT"));
+    Check("R16 unmonitor targeted movie 8", put != null && put.Contains("/api/v3/movie/8"), put ?? "(no PUT at all)");
+    // HARDENED CASE: movie 9 claims the SAME folder but its OWN file record is a
+    // different file -> the folder match is ambiguous -> NO link and NO side
+    // effects on anybody (linking would unmonitor a title nobody archived).
+    var data2 = Path.Combine(tmpRoot, "r16b-" + Guid.NewGuid().ToString("N"));
+    var pth2 = BigFile(Path.Combine(data2, "T", "Movie.mkv"), 400000);
+    var item2 = MovieFile(pth2);
+    int puts2 = 0;
+    var env2 = MakeEnv(item: item2, data: data2, cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; });
+    env2.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        if (m == "GET" && q.StartsWith("/api/v3/movie?"))
+            return ArrOk("[{\"id\":8,\"title\":\"Real\",\"path\":\"" + Path.Combine(data2, "T").Replace('\\', '/') + "\"},{ \"id\":9,\"title\":\"Neighbour\",\"path\":\"" + Path.Combine(data2, "T").Replace('\\', '/') + "\",\"movieFile\":{\"path\":\"" + Path.Combine(data2, "T", "Z.mkv").Replace('\\', '/') + "\"}]}]");
+        if (m == "PUT") { puts2++; return ArrOk("{\"id\":8}"); }
+        return ArrOk("[]");
+    };
+    var r2 = env2.Svc.StubItemCore(item2);
+    Check("R16 competing file record refuses the link (archive still ok)", r2.ok && env2.Reg.FindByItem(item2.Id.ToString()).RadarrMovieId == null, r2.message);
+    Check("R16 nobody unmonitored on ambiguity", puts2 == 0, "puts=" + puts2);
+});
+Test("R17 two movies claiming one folder: no provider link (archive ok)", () =>
+{
+    var data = Path.Combine(tmpRoot, "r17-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T", "T.mkv"), 400000);
+    var item = MovieFile(pth);
+    var folder = Path.Combine(data, "T").Replace('\\', '/');
+    var env = MakeEnv(item: item, data: data, cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; });
+    env.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        if (m == "GET" && q.StartsWith("/api/v3/movie?"))
+            return ArrOk("[{\"id\":7,\"path\":\"" + folder + "\"},{\"id\":8,\"path\":\"" + folder + "\"}]");
+        return ArrOk("[]");
+    };
+    var r = env.Svc.StubItemCore(item);
+    Check("R17 archive ok", r.ok, r.message);
+    var ent = env.Reg.FindByItem(item.Id.ToString());
+    Check("R17 no movie link on ambiguity", ent != null && ent.RadarrMovieId == null);
+});
+// ---- SW: sweep-fix regressions (acceptance-round audit fixes) ----
+Test("SW1 missing state: Unstub refuses honestly with guidance, state untouched", () =>
+{
+    var data = Path.Combine(tmpRoot, "sw1-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = Path.Combine(data, "T", "Movie.mkv"); // NO file: the commit never landed
+    var id = Guid.NewGuid().ToString();
+    var reg = new StubRegistry(data);
+    PutEntry(reg, id, pth, "missing", "opSW1");
+    var calls = new List<string>();
+    var env = MakeEnv(data: data, reg: reg, cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; });
+    env.Svc.Sender = req => { calls.Add(req.Method.ToString() + " " + req.RequestUri.PathAndQuery); return ArrOk("[]"); };
+    var (ok, msg) = env.Svc.UnstubItem(id, true);
+    Check("SW1 refused with guidance", !ok && msg.Contains("Drop the real file back") && msg.Contains("Reacquire"), msg);
+    Check("SW1 state untouched", EntryState(reg, pth) == "missing", EntryState(reg, pth) ?? "null");
+    Check("SW1 zero provider calls", calls.Count == 0, string.Join(" | ", calls));
+});
+Test("SW2 missing + real file dropped back -> reconciled to restored", () =>
+{
+    var data = Path.Combine(tmpRoot, "sw2-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = BigFile(Path.Combine(data, "T", "Movie.mkv"), 400000);
+    var item = MovieFile(pth);
+    var reg = new StubRegistry(data);
+    PutEntry(reg, item.Id.ToString(), pth, "missing", "opSW2");
+    _ = MakeEnv(item: item, data: data, reg: reg); // constructor runs Reconcile
+    Check("SW2 restored on a verified real file", EntryState(reg, pth) == "restored", EntryState(reg, pth) ?? "null");
+    Check("SW2 file untouched", new FileInfo(pth).Length == 400000);
+    Check("SW2 no archive markers on a restored title", !(item.Overview ?? "").Contains(StubService.OverviewNotice), item.Overview ?? "");
+});
+Test("SW3 dead-end fix e2e: commit save fails -> restart -> file gone -> missing -> Reacquire accepted", () =>
+{
+    var data = Path.Combine(tmpRoot, "sw3-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = BigFile(Path.Combine(data, "T", "Movie.mkv"), 400000);
+    var item = MovieFile(pth);
+    var fileJson = "{\"id\":8,\"title\":\"Real\",\"monitored\":true}";
+    var listing = "[{\"id\":8,\"title\":\"Real\",\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]";
+    // 1. archive with the POST-SWAP registry commit failing (FailFrom 2: intent ok, commit fails)
+    var reg1 = new FailAfterSave(data) { FailFrom = 2 };
+    var env1 = MakeEnv(item: item, data: data, reg: reg1, cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; });
+    env1.Svc.Sender = req => req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie?") ? ArrOk(listing) : ArrOk(fileJson);
+    var r1 = env1.Svc.StubItemCore(item);
+    Check("SW3 honest recovery-pending verdict", r1.ok && r1.message.Contains("recovery"), r1.message);
+    // 2. restart: startup recovery finishes the interrupted commit
+    var reg2 = new StubRegistry(data);
+    _ = MakeEnv(item: item, data: data, reg: reg2, cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; });
+    Check("SW3 recovered to stubbed after restart", EntryState(reg2, pth) == "stubbed", EntryState(reg2, pth) ?? "null");
+    // 3. the library/user delete takes the placeholder away -> Reconcile calls it missing
+    File.Delete(pth);
+    var reg3 = new StubRegistry(data);
+    var env3 = MakeEnv(item: item, data: data, reg: reg3, cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; });
+    Check("SW3 confirmed absence -> missing (never 'restored')", EntryState(reg3, pth) == "missing", EntryState(reg3, pth) ?? "null");
+    // 4. THE DEAD END: Reacquire must accept the re-request (nothing to lose - no file)
+    var puts = new List<string>();
+    env3.Svc.Sender = req => { var q = req.RequestUri.PathAndQuery; puts.Add(req.Method.ToString() + " " + q); return q.StartsWith("/api/v3/movie?") ? ArrOk(listing) : ArrOk(fileJson); };
+    var (okR, msgR) = env3.Svc.Reacquire(item.Id.ToString());
+    Check("SW3 Reacquire accepted from missing", okR && msgR.Contains("accepted"), msgR);
+    Check("SW3 state re-requested", EntryState(reg3, pth) == "re-requested", EntryState(reg3, pth) ?? "null");
+    Check("SW3 re-marked monitored on the verified movie", puts.Any(p => p.StartsWith("PUT") && p.Contains("/api/v3/movie/8")), string.Join(" | ", puts));
+});
+Test("SW6 StubSizeBytes honored: the stub is padded to the configured size", () =>
+{
+    var data = Path.Combine(tmpRoot, "sw6-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = BigFile(Path.Combine(data, "T", "Movie.mkv"), 400000);
+    var item = MovieFile(pth);
+    var env = MakeEnv(item: item, data: data, cfg: c => { c.StubSizeBytes = 5000; });
+    Check("SW6 archived", env.Svc.StubItemCore(item).ok);
+    Check("SW6 stub padded to the configured size", new FileInfo(pth).Length == 5000, new FileInfo(pth).Length.ToString());
+    Check("SW6 identity still a confirmed stub", StubFormat.Inspect(pth).IsConfirmedStub);
+    var ent = env.Reg.FindByItem(item.Id.ToString());
+    Check("SW6 original size recorded", ent != null && ent.OriginalSize == 400000);
+    // default size stands when unset
+    var pth2 = BigFile(Path.Combine(data, "T2", "Movie.mkv"), 400000);
+    var item2 = MovieFile(pth2);
+    var env2 = MakeEnv(item: item2, data: data);
+    Check("SW6 default stub size", env2.Svc.StubItemCore(item2).ok && new FileInfo(pth2).Length == 3000, new FileInfo(pth2).Length.ToString());
+});
+Test("SW7 registry resolve reloads entries (no restart needed)", () =>
+{
+    var data = Path.Combine(tmpRoot, "sw7-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = Path.Combine(data, "v.mkv");
+    WriteStub(pth, "opSW7");
+    var id = Guid.NewGuid().ToString();
+    var reg = new StubRegistry(data);
+    PutEntry(reg, id, pth, "stubbed", "opSW7");
+    reg.Save();
+    var goodContent = File.ReadAllText(Path.Combine(data, "registry.json"));
+    File.WriteAllText(Path.Combine(data, "registry.json"), "{ garbage !!!");
+    var reg2 = new StubRegistry(data);
+    Check("SW7 lockout flagged, entries empty", reg2.CorruptionDetected && reg2.Snapshot().Count == 0);
+    // operator restores registry.json (here: from the captured good copy) and resolves
+    File.WriteAllText(Path.Combine(data, "registry.json"), goodContent);
+    Check("SW7 resolve ok", reg2.ResolveCorruption());
+    Check("SW7 entries reloaded without a restart", reg2.FindByItem(id) != null && reg2.FindByItem(id).State == "stubbed");
+    Check("SW7 lock marker gone", !File.Exists(Path.Combine(data, "registry.corruption.lock")));
+});
+Test("SW8 verified purge/unstub push Jellyfin's native library-change notification (refusals and metadata-changing archives do not double-fire)", () =>
+{
+    var data = Path.Combine(tmpRoot, "sw8-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var notify = new List<BaseItem>();
+    var reasons = new List<ItemUpdateType>();
+    var throwOnNotify = false;
+    Func<MethodInfo, object[], object> NotifyLibFor(BaseItem it) => (m, a) =>
+    {
+        if (m.Name == "UpdateItemAsync")
+        {
+            if (throwOnNotify) throw new InvalidOperationException("notify boom");
+            notify.Add((BaseItem)a[0]);
+            reasons.Add((ItemUpdateType)a[2]);
+            return null;
+        }
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (it == null) return null;
+        if (m.Name == "GetItemList") return new List<BaseItem> { it };
+        if (m.Name == "GetItemById") return a[0] is Guid g && g == it.Id ? it : null;
+        return null;
+    };
+    var pth = BigFile(Path.Combine(data, "T", "Movie.mkv"), 400000);
+    var item = MovieFile(pth);
+    var env = MakeEnv(item: item, data: data, libOverride: NotifyLibFor(item));
+    // 1. normal archive: the marker persist fires ItemUpdated natively - the plugin
+    //    must NOT add its own notification on top (no double-fire).
+    Check("SW8 archive ok", env.Svc.StubItemCore(item).ok);
+    Check("SW8 normal archive adds no extra notification (persist already raised it)", notify.Count == 0, notify.Count.ToString());
+    // 2. purge: metadata untouched by design -> the native notification must fire once.
+    Check("SW8 purge ok", env.Svc.PurgeItem(item.Id.ToString()).ok);
+    Check("SW8 purge notified once with the item", notify.Count == 1 && ReferenceEquals(notify[0], item), notify.Count.ToString());
+    Check("SW8 purge notified with ItemUpdateType.None", reasons.Count == 1 && reasons[0] == ItemUpdateType.None);
+    // 3. refused purge (nothing archived anymore) -> nothing notified.
+    Check("SW8 purge refused when not archived", !env.Svc.PurgeItem(item.Id.ToString()).ok);
+    Check("SW8 refusal notified nothing", notify.Count == 1);
+    // 4. unstub of a fresh archive -> notified once.
+    var pth2 = BigFile(Path.Combine(data, "T2", "Movie2.mkv"), 400000);
+    var item2 = MovieFile(pth2, "M2");
+    var env2 = MakeEnv(item: item2, data: data, libOverride: NotifyLibFor(item2));
+    notify.Clear(); reasons.Clear();
+    Check("SW8 second archive ok", env2.Svc.StubItemCore(item2).ok);
+    Check("SW8 second archive no extra notification", notify.Count == 0);
+    Check("SW8 unstub ok", env2.Svc.UnstubItem(item2.Id.ToString()).ok);
+    Check("SW8 unstub notified once", notify.Count == 1 && ReferenceEquals(notify[0], item2), notify.Count.ToString());
+    // 5. idempotent re-archive (all markers already present -> nothing persisted) ->
+    //    the plugin raises the native change exactly once.
+    var pth3 = BigFile(Path.Combine(data, "T3", "Movie3.mkv"), 400000);
+    var item3 = MovieFile(pth3, "M3");
+    item3.Name = "M3" + StubService.TitleMarker;
+    item3.Overview = StubService.OverviewNotice + "already notified once";
+    item3.Tags = new[] { StubService.ArchiveTag };
+    var env3 = MakeEnv(item: item3, data: data, libOverride: NotifyLibFor(item3));
+    notify.Clear(); reasons.Clear();
+    Check("SW8 idempotent archive ok", env3.Svc.StubItemCore(item3).ok);
+    Check("SW8 idempotent archive notified once", notify.Count == 1 && ReferenceEquals(notify[0], item3), notify.Count.ToString());
+    // 6. a failing notification never fails the operation itself.
+    var pth4 = BigFile(Path.Combine(data, "T4", "Movie4.mkv"), 400000);
+    var item4 = MovieFile(pth4, "M4");
+    var env4 = MakeEnv(item: item4, data: data, libOverride: NotifyLibFor(item4));
+    notify.Clear();
+    throwOnNotify = true;
+    Check("SW8 archive survives notification failure", env4.Svc.StubItemCore(item4).ok);
+    Check("SW8 purge survives notification failure", env4.Svc.PurgeItem(item4.Id.ToString()).ok);
+    throwOnNotify = false;
+});
+Test("J3 journal lockout survives restarts; operator resolve re-enables archives", () =>
+{
+    var data = Path.Combine(tmpRoot, "j3-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    File.WriteAllText(Path.Combine(data, "journal.json"), "{ broken");
+    var pth = BigFile(Path.Combine(data, "v.mkv"), 400000);
+    var item = MovieFile(pth);
+    var env1 = MakeEnv(item: item, data: data); // startup: quarantine + lock
+    var r1 = env1.Svc.StubItemCore(item);
+    Check("J3 first run refused", !r1.ok && r1.message.Contains("Journal is corrupted"), r1.message);
+    Check("J3 lock marker written", StubJournal.IsLockedOut(data));
+    var env2 = MakeEnv(item: item, data: data); // "restart": fresh instance, same folder
+    var r2 = env2.Svc.StubItemCore(item);
+    Check("J3 lockout persists across restart", !r2.ok && r2.message.Contains("Journal is corrupted"), r2.message);
+    Check("J3 file untouched", File.Exists(pth) && new FileInfo(pth).Length == 400000);
+    Check("J3 resolve without a valid journal refused", !env2.Svc.ResolveJournalCorruption());
+    File.WriteAllText(Path.Combine(data, "journal.json"), "[]");
+    Check("J3 resolve after restore ok", env2.Svc.ResolveJournalCorruption());
+    var r3 = env2.Svc.StubItemCore(item);
+    Check("J3 archive works after resolve", r3.ok, r3.message);
+});
+Test("M16 re-request keeps markers until the provider's file verifiably lands", () =>
+{
+    var data = Path.Combine(tmpRoot, "m16-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T", "T.mkv"), 400000);
+    var item = MovieFile(pth);
+    var env = MakeEnv(item: item, data: data, cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; });
+    env.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[{\"id\":7,\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
+        if (m == "GET" && q.StartsWith("/api/v3/movie/7")) return ArrOk("{\"id\":7,\"monitored\":false}");
+        if (m == "PUT") return ArrOk("{\"id\":7}");
+        return ArrOk("[]");
+    };
+    env.Svc.StubItemCore(item);
+    env.Svc.PurgeItem(item.Id.ToString());
+    var rc = env.Svc.Reacquire(item.Id.ToString());
+    Check("M16 re-request accepted", rc.ok, rc.message);
+    Check("M16 markers survive re-request", item.Name.EndsWith(" [Archived]"), item.Name);
+    File.WriteAllBytes(pth, new byte[400000]); // provider delivers the real file later
+    var env2 = MakeEnv(item: item, data: data);
+    Check("M16 reconcile recognizes the provider restore", env2.Reg.FindByItem(item.Id.ToString()).State == "restored");
+    Check("M16 markers cleared on verified restore", item.Name == "T" && !item.Overview.StartsWith(StubService.OverviewNotice), item.Name);
+});
+Test("P1 play-to-restore spike (TEST-ONLY hook wiring + mocked provider - not shipped)", () =>
+{
+    // Feasibility spike. ISessionManager.PlaybackStart is ALREADY
+    // injected into StubService (verified against the Jellyfin 13 assemblies), so a
+    // play-triggered restoration needs no new dependency. This test wires the proposed
+    // hook on the TEST side only, fires it, and proves the restoration chain it would
+    // drive. The hook itself is not part of the plugin - shipping is approval-gated.
+    var data = Path.Combine(tmpRoot, "p1-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T", "T.mkv"), 400000);
+    var item = MovieFile(pth);
+    var calls = new List<string>();
+    var handlers = new List<EventHandler<PlaybackStartEventArgs>>();
+    var env = MakeEnv(item: item, data: data,
+        cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; c.TriggerSearchOnReacquire = true; },
+        sessOverride: (m, a) =>
+        {
+            if (m.Name == "add_PlaybackStart") { handlers.Add((EventHandler<PlaybackStartEventArgs>)a[0]); return null; }
+            return m.Name == "GetSessions" ? Activator.CreateInstance(typeof(List<>).MakeGenericType(m.ReturnType.GetGenericArguments()[0])) : null;
+        });
+    env.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        var b = req.Content == null ? "" : req.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+        calls.Add(m + " " + q + " " + b);
+        if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[{\"id\":7,\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
+        if (m == "GET" && q.StartsWith("/api/v3/movie/7")) return ArrOk("{\"id\":7,\"monitored\":false}");
+        if (m == "PUT") return ArrOk("{\"id\":8}");
+        if (m == "POST") return ArrOk("{\"id\":1}");
+        return ArrOk("[]");
+    };
+    var s = env.Svc.StubItemCore(item);
+    Check("P1 stubbed", s.ok, s.message);
+    env.Svc.PurgeItem(item.Id.ToString());
+    // --- the spike: proposed hook, test-side only ---
+    int fired = 0;
+    env.Sessions.PlaybackStart += (_, ev) =>
+    {
+        fired++;
+        var ent = env.Reg.FindByItem(ev.Item?.Id.ToString());
+        if (ent == null) return;
+        if (ent.State == "stubbed") env.Svc.UnstubItem(ent.ItemId, true);
+        else if (ent.State == "deleted") env.Svc.Reacquire(ent.ItemId);
+    };
+    // simulate the server raising PlaybackStart for this item
+    foreach (var h in handlers) h(null, new PlaybackStartEventArgs { Item = item, MediaSourceId = "ms1" });
+    Check("P1 hook fired on playback attempt", fired == 1);
+    var put = calls.LastOrDefault(c => c.StartsWith("PUT")); // the re-mark PUT, not the stub-time unmonitor
+    var cmd = calls.FirstOrDefault(c => c.StartsWith("POST"));
+    Check("P1 play drove re-mark + targeted search", put != null && put.Contains("\"monitored\":true") && cmd != null && cmd.Contains("MoviesSearch") && cmd.Contains("\"movieIds\":[7]"), (put ?? "-") + " | " + (cmd ?? "-"));
+    Check("P1 playback is NOT restoration: state re-requested", env.Reg.FindByItem(item.Id.ToString()).State == "re-requested");
+    Check("P1 markers kept (no real file yet)", item.Name.EndsWith(" [Archived]"), item.Name);
+    File.WriteAllBytes(pth, new byte[400000]); // provider delivers later; restart reconciles
+    var env2 = MakeEnv(item: item, data: data);
+    Check("P1 restore verified on reconcile, markers cleared", env2.Reg.FindByItem(item.Id.ToString()).State == "restored" && item.Name == "T", item.Name);
+});
+
+// ================= play-to-restore (RestoreOnPlayback) =================
+void WaitUntil(Func<bool> cond, int ms = 8000)
+{
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    while (!cond() && sw.ElapsedMilliseconds < ms) System.Threading.Thread.Sleep(20);
+}
+PlaybackStartEventArgs PlayEv(BaseItem item, Env env, Guid? uid)
+{
+    var ev = new PlaybackStartEventArgs { Item = item, MediaSourceId = "ms1" };
+    if (uid != null)
+    {
+        // SessionInfo's ctor wants a session manager + logger; the hook only reads
+        // UserId/UserName, so build it uninitialized exactly like Helpers.NewUser.
+        var s = (SessionInfo)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(SessionInfo));
+        HU.PropSet(s, "UserId", uid.Value);
+        HU.PropSet(s, "UserName", env.User.Username);
+        ev.Session = s;
+    }
+    return ev;
+}
+Func<MethodInfo, object[], object> SessCapture(List<EventHandler<PlaybackStartEventArgs>> handlers) =>
+    (m, a) =>
+    {
+        if (m.Name == "add_PlaybackStart") { handlers.Add((EventHandler<PlaybackStartEventArgs>)a[0]); return null; }
+        return m.Name == "GetSessions" ? Activator.CreateInstance(typeof(List<>).MakeGenericType(m.ReturnType.GetGenericArguments()[0])) : null;
+    };
+void FireAll(List<EventHandler<PlaybackStartEventArgs>> handlers, PlaybackStartEventArgs ev)
+{
+    foreach (var h in handlers) h(null, ev);
+}
+
+Test("PR1 play-to-restore ON by default; explicit off keeps playback inert", () =>
+{
+    Check("PR1 setting defaults to on", new PluginConfiguration().RestoreOnPlayback);
+    var data = Path.Combine(tmpRoot, "pr1-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T", "T.mkv"), 400000);
+    var item = MovieFile(pth);
+    var calls = new List<string>();
+    var handlers = new List<EventHandler<PlaybackStartEventArgs>>();
+    var env = MakeEnv(item: item, data: data,
+        cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; c.RestoreOnPlayback = false; },
+        sessOverride: SessCapture(handlers));
+    env.Svc.Sender = req => { calls.Add(req.Method + " " + req.RequestUri.PathAndQuery); return ArrOk("[]"); };
+    var s = env.Svc.StubItemCore(item);
+    Check("PR1 stubbed", s.ok, s.message);
+    calls.Clear();
+    FireAll(handlers, PlayEv(item, env, env.User.Id));
+    System.Threading.Thread.Sleep(300);
+    Check("PR1 zero provider calls while off", calls.Count == 0, string.Join(" | ", calls));
+    Check("PR1 state untouched", env.Reg.FindByItem(item.Id.ToString()).State == "stubbed");
+    Check("PR1 stub file intact", File.Exists(pth) && new FileInfo(pth).Length < 10000);
+    var (ok, msg) = env.Svc.RequestRestorationOnPlayback(item, env.User.Id);
+    Check("PR1 direct call refuses while off", !ok && msg.Contains("disabled"), msg);
+});
+
+Test("PR2 play on a stubbed movie drives the normal restoration workflow (re-mark + targeted search)", () =>
+{
+    var data = Path.Combine(tmpRoot, "pr2-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T", "T.mkv"), 400000);
+    var item = MovieFile(pth);
+    var calls = new List<string>();
+    var handlers = new List<EventHandler<PlaybackStartEventArgs>>();
+    var env = MakeEnv(item: item, data: data,
+        cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; c.RestoreOnPlayback = true; c.TriggerSearchOnUnstub = true; },
+        sessOverride: SessCapture(handlers));
+    env.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        calls.Add(m + " " + q);
+        if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[{\"id\":7,\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
+        if (m == "GET" && q.StartsWith("/api/v3/movie/7")) return ArrOk("{\"id\":7,\"monitored\":false,\"path\":\"" + Path.Combine(data, "T").Replace('\\', '/') + "\"}");
+        if (m == "PUT") return ArrOk("{\"id\":7}");
+        if (m == "POST") return ArrOk("{\"id\":1}");
+        return ArrOk("[]");
+    };
+    var s = env.Svc.StubItemCore(item);
+    Check("PR2 stubbed", s.ok, s.message);
+    Check("PR2 Radarr link recorded at archive time", env.Reg.FindByItem(item.Id.ToString()).RadarrMovieId == 7);
+    calls.Clear();
+    FireAll(handlers, PlayEv(item, env, env.User.Id));
+    WaitUntil(() => env.Reg.FindByItem(item.Id.ToString()).State == "awaiting-restoration");
+    Check("PR2 state -> awaiting-restoration", env.Reg.FindByItem(item.Id.ToString()).State == "awaiting-restoration", env.Reg.FindByItem(item.Id.ToString()).State);
+    var put = calls.FirstOrDefault(c => c.StartsWith("PUT"));
+    Check("PR2 re-marked monitored", put != null, string.Join(" | ", calls));
+    var cmd = calls.FirstOrDefault(c => c.StartsWith("POST"));
+    Check("PR2 targeted search pressed", cmd != null, string.Join(" | ", calls));
+    Check("PR2 placeholder removed", !File.Exists(pth));
+    Check("PR2 markers stay until the real file lands", item.Name.EndsWith(" [Archived]"), item.Name);
+});
+
+Test("PR3 play on a stubbed episode drives the Sonarr side", () =>
+{
+    var data = Path.Combine(tmpRoot, "pr3-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var spath = Path.Combine(data, "Show", "e1.mkv");
+    Directory.CreateDirectory(Path.GetDirectoryName(spath));
+    WriteStub(spath, "oppr3");
+    var ep = new FakeEpisode(); ep.Id = Guid.NewGuid(); ep.Name = "E1 [Archived]"; ep.Path = spath; ep.ParentIndexNumber = 1; ep.IndexNumber = 1;
+    var reg = new StubRegistry(data);
+    reg.Put(new StubEntry { ItemId = ep.Id.ToString(), Title = "E1", Path = spath, State = "stubbed", OpId = "oppr3", Kind = "episode", SonarrSeriesId = 7, SonarrEpisodeIds = "11", SonarrSharedFile = false, StubbedAt = DateTime.UtcNow.ToString("o") });
+    reg.Save();
+    var calls = new List<string>();
+    var handlers = new List<EventHandler<PlaybackStartEventArgs>>();
+    var env = MakeEnv(item: ep, data: data, reg: reg,
+        cfg: c => { c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; c.RestoreOnPlayback = true; c.TriggerSearchOnUnstub = false; },
+        sessOverride: SessCapture(handlers));
+    env.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        calls.Add(m + " " + q);
+        if (m == "GET" && q.StartsWith("/api/v3/episode/11")) return ArrOk("{\"id\":11,\"title\":\"E1\",\"monitored\":false,\"seasonNumber\":1,\"episodeNumber\":1,\"episodeFileId\":21,\"series\":{\"id\":7,\"path\":\"" + Path.Combine(data, "Show").Replace('\\', '/') + "\"}}");
+        if (m == "GET" && q.StartsWith("/api/v3/episodefile/21")) return ArrOk("{\"id\":21,\"path\":\"" + spath.Replace('\\', '/') + "\"}");
+        if (m == "PUT") return ArrOk("{\"id\":11}");
+        return ArrOk("[]");
+    };
+    FireAll(handlers, PlayEv(ep, env, env.User.Id));
+    WaitUntil(() => reg.FindByItem(ep.Id.ToString()).State == "awaiting-restoration");
+    Check("PR3 state -> awaiting-restoration", reg.FindByItem(ep.Id.ToString()).State == "awaiting-restoration", reg.FindByItem(ep.Id.ToString()).State);
+    var put = calls.FirstOrDefault(c => c.StartsWith("PUT"));
+    Check("PR3 episode re-marked monitored", put != null && put.StartsWith("PUT /api/v3/episode/11"), string.Join(" | ", calls));
+    Check("PR3 no search when not configured for it", !calls.Any(c => c.StartsWith("POST")), string.Join(" | ", calls));
+    Check("PR3 placeholder removed", !File.Exists(spath));
+    Check("PR3 markers stay", ep.Name.EndsWith(" [Archived]"), ep.Name);
+});
+
+Test("PR4 duplicate play attempts never double-request (in-flight guard)", () =>
+{
+    var data = Path.Combine(tmpRoot, "pr4-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T", "T.mkv"), 400000);
+    var item = MovieFile(pth);
+    var calls = new List<string>();
+    var handlers = new List<EventHandler<PlaybackStartEventArgs>>();
+    var gate = new System.Threading.ManualResetEventSlim(false);
+    var env = MakeEnv(item: item, data: data,
+        cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; c.RestoreOnPlayback = true; },
+        sessOverride: SessCapture(handlers));
+    env.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        calls.Add(m + " " + q);
+        if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[{\"id\":7,\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
+        if (m == "GET" && q.StartsWith("/api/v3/movie/7")) { gate.Wait(5000); return ArrOk("{\"id\":7,\"monitored\":false,\"path\":\"" + Path.Combine(data, "T").Replace('\\', '/') + "\"}"); }
+        if (m == "PUT") return ArrOk("{\"id\":7}");
+        return ArrOk("[]");
+    };
+    var s = env.Svc.StubItemCore(item);
+    Check("PR4 stubbed", s.ok, s.message);
+    calls.Clear();
+    var ev = PlayEv(item, env, env.User.Id);
+    FireAll(handlers, ev);          // first play: TryAdd wins, task blocks on the gate
+    FireAll(handlers, ev);          // second play while in flight: must be a no-op
+    FireAll(handlers, ev);          // third: same
+    System.Threading.Thread.Sleep(200);
+    Check("PR4 verify called exactly once while in flight", calls.Count(c => c == "GET /api/v3/movie/7") == 1, string.Join(" | ", calls));
+    gate.Set();
+    WaitUntil(() => env.Reg.FindByItem(item.Id.ToString()).State == "awaiting-restoration");
+    Check("PR4 single re-mark after release", calls.Count(c => c.StartsWith("PUT")) == 1, string.Join(" | ", calls));
+    Check("PR4 state awaiting-restoration", env.Reg.FindByItem(item.Id.ToString()).State == "awaiting-restoration");
+});
+
+Test("PR5 unmanaged videos and provider-less kinds stay untouched", () =>
+{
+    var data = Path.Combine(tmpRoot, "pr5-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var calls = new List<string>();
+    var handlers = new List<EventHandler<PlaybackStartEventArgs>>();
+    var mv = MovieFile(BigFile(Path.Combine(data, "m.mkv"), 400000));
+    // a stubbed generic video has no restoration provider at all - build it up front so
+    // the library proxy can serve BOTH items (the access check needs the user-scoped lookup)
+    var vpath = Path.Combine(data, "v.mkv"); WriteStub(vpath, "oppr5v");
+    var vItem = new FakeMovie { Id = Guid.NewGuid(), Name = "V", Path = vpath };
+    var env = MakeEnv(item: mv, data: data, cfg: c => { c.RestoreOnPlayback = true; }, sessOverride: SessCapture(handlers),
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "GetItemList") return new List<BaseItem> { mv, vItem };
+            if (m.Name == "GetItemById") return a[0] is Guid g && g == mv.Id ? mv : (a[0] is Guid g2 && g2 == vItem.Id ? vItem : null);
+            return null;
+        });
+    env.Svc.Sender = req => { calls.Add(req.Method + " " + req.RequestUri.PathAndQuery); return ArrOk("[]"); };
+    var (okA, msgA) = env.Svc.RequestRestorationOnPlayback(mv, env.User.Id);
+    Check("PR5 unmanaged -> not archived, untouched", !okA && msgA.Contains("not an archived title"), msgA);
+    FireAll(handlers, PlayEv(mv, env, env.User.Id));
+    System.Threading.Thread.Sleep(200);
+    Check("PR5 unmanaged playback -> zero provider calls", calls.Count == 0, string.Join(" | ", calls));
+    var reg = env.Reg;
+    reg.Put(new StubEntry { ItemId = vItem.Id.ToString(), Title = "V", Path = vpath, State = "stubbed", OpId = "oppr5v", Kind = "video", StubbedAt = DateTime.UtcNow.ToString("o") });
+    reg.Save();
+    var vid = vItem.Id.ToString();
+    var (okB, msgB) = env.Svc.RequestRestorationOnPlayback(vItem, env.User.Id);
+    Check("PR5 video kind refused - no provider", !okB && msgB.Contains("no restoration provider"), msgB);
+    Check("PR5 video stub intact", File.Exists(vpath) && reg.FindByItem(vid).State == "stubbed");
+});
+
+Test("PR6 stub without a verified provider match stays archived", () =>
+{
+    var data = Path.Combine(tmpRoot, "pr6-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var p6 = Path.Combine(data, "M", "m.mkv"); Directory.CreateDirectory(Path.GetDirectoryName(p6));
+    WriteStub(p6, "oppr6");
+    var reg = new StubRegistry(data);
+    var id6 = Guid.NewGuid().ToString();
+    reg.Put(new StubEntry { ItemId = id6, Title = "M", Path = p6, State = "stubbed", OpId = "oppr6", Kind = "movie", StubbedAt = DateTime.UtcNow.ToString("o") }); // NO RadarrMovieId
+    reg.Save();
+    var item = new FakeMovie { Id = Guid.Parse(id6), Name = "M [Archived]", Path = p6 };
+    var calls = new List<string>();
+    var env = MakeEnv(item: item, data: data, reg: reg, cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; c.RestoreOnPlayback = true; });
+    env.Svc.Sender = req => { calls.Add(req.Method + " " + req.RequestUri.PathAndQuery); return ArrOk("[]"); }; // no movie matches the path
+    var (ok, msg) = env.Svc.RequestRestorationOnPlayback(item, env.User.Id);
+    Check("PR6 unverified match -> refusal", !ok && msg.Contains("no verified Radarr match"), msg);
+    Check("PR6 stub stays, no provider writes", reg.FindByItem(id6).State == "stubbed" && File.Exists(p6) && !calls.Any(c => c.StartsWith("PUT") || c.StartsWith("POST")), string.Join(" | ", calls));
+});
+
+Test("PR7 provider failure keeps the stub archived (retry later)", () =>
+{
+    var data = Path.Combine(tmpRoot, "pr7-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var p7 = Path.Combine(data, "m.mkv"); WriteStub(p7, "oppr7");
+    var reg = new StubRegistry(data);
+    var id7 = Guid.NewGuid().ToString();
+    reg.Put(new StubEntry { ItemId = id7, Title = "M", Path = p7, State = "stubbed", OpId = "oppr7", Kind = "movie", RadarrMovieId = 7, StubbedAt = DateTime.UtcNow.ToString("o") });
+    reg.Save();
+    var item = new FakeMovie { Id = Guid.Parse(id7), Name = "M [Archived]", Path = p7 };
+    var calls = new List<string>();
+    var env = MakeEnv(item: item, data: data, reg: reg, cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; c.RestoreOnPlayback = true; });
+    env.Svc.Sender = req =>
+    {
+        calls.Add(req.Method + " " + req.RequestUri.PathAndQuery);
+        return req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie/7")
+            ? new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.InternalServerError)
+            : ArrOk("[]");
+    };
+    var (ok, msg) = env.Svc.RequestRestorationOnPlayback(item, env.User.Id);
+    Check("PR7 unreachable provider -> refusal, not success", !ok && msg.Contains("unreachable"), msg);
+    Check("PR7 stub intact, state stubbed", reg.FindByItem(id7).State == "stubbed" && File.Exists(p7));
+    Check("PR7 no provider writes", !calls.Any(c => c.StartsWith("PUT") || c.StartsWith("POST")), string.Join(" | ", calls));
+});
+
+Test("PR8 real file already back at the path -> reconcile, never re-request", () =>
+{
+    var data = Path.Combine(tmpRoot, "pr8-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var p8 = Path.Combine(data, "m.mkv");
+    WriteStub(p8, "oppr8"); // archived first...
+    var reg = new StubRegistry(data);
+    var id8 = Guid.NewGuid().ToString();
+    reg.Put(new StubEntry { ItemId = id8, Title = "M", Path = p8, State = "stubbed", OpId = "oppr8", Kind = "movie", RadarrMovieId = 7, StubbedAt = DateTime.UtcNow.ToString("o") });
+    reg.Save();
+    var item = new FakeMovie { Id = Guid.Parse(id8), Name = "M [Archived]", Path = p8, Overview = StubService.OverviewNotice + " history" };
+    var calls = new List<string>();
+    var env = MakeEnv(item: item, data: data, reg: reg, cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; c.RestoreOnPlayback = true; });
+    env.Svc.Sender = req => { calls.Add(req.Method + " " + req.RequestUri.PathAndQuery); return ArrOk(req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie/7") ? "{\"id\":7,\"monitored\":false}" : "[]"); };
+    File.WriteAllBytes(p8, new byte[200000]); // ... provider delivers the real file AFTER the service is up
+    var (ok, msg) = env.Svc.RequestRestorationOnPlayback(item, env.User.Id);
+    Check("PR8 verified restoration", ok && msg.Contains("already at the path"), msg);
+    Check("PR8 state restored, markers cleared", reg.FindByItem(id8).State == "restored" && item.Name == "M" && !item.Overview.StartsWith(StubService.OverviewNotice), item.Name);
+    Check("PR8 no redundant provider request", !calls.Any(c => c.StartsWith("PUT") || c.StartsWith("POST")), string.Join(" | ", calls));
+});
+
+Test("PR9 playback without an attributable session touches nothing", () =>
+{
+    var data = Path.Combine(tmpRoot, "pr9-" + Guid.NewGuid().ToString("N"));
+    var p9 = BigFile(Path.Combine(data, "m.mkv"), 400000);
+    var item = MovieFile(p9);
+    var calls = new List<string>();
+    var handlers = new List<EventHandler<PlaybackStartEventArgs>>();
+    var env = MakeEnv(item: item, data: data, cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; c.RestoreOnPlayback = true; }, sessOverride: SessCapture(handlers));
+    env.Svc.Sender = req => { calls.Add(req.Method + " " + req.RequestUri.PathAndQuery); return ArrOk("[]"); };
+    var s = env.Svc.StubItemCore(item);
+    Check("PR9 stubbed", s.ok, s.message);
+    calls.Clear();
+    FireAll(handlers, PlayEv(item, env, null));                       // no session at all
+    FireAll(handlers, PlayEv(item, env, Guid.Empty));                 // empty user
+    System.Threading.Thread.Sleep(300);
+    Check("PR9 zero provider calls without a session user", calls.Count == 0, string.Join(" | ", calls));
+    Check("PR9 archive untouched", env.Reg.FindByItem(item.Id.ToString()).State == "stubbed" && File.Exists(p9));
+});
+
+Test("PR10 background Reconcile running concurrently with a play restore never clashes", () =>
+{
+    var data = Path.Combine(tmpRoot, "pr10-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T", "T.mkv"), 400000);
+    var item = MovieFile(pth);
+    var calls = new List<string>();
+    var handlers = new List<EventHandler<PlaybackStartEventArgs>>();
+    var gate = new System.Threading.ManualResetEventSlim(false);
+    var env = MakeEnv(item: item, data: data,
+        cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; c.RestoreOnPlayback = true; },
+        sessOverride: SessCapture(handlers));
+    env.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        calls.Add(m + " " + q);
+        if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[{\"id\":7,\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
+        if (m == "GET" && q.StartsWith("/api/v3/movie/7")) { gate.Wait(5000); return ArrOk("{\"id\":7,\"path\":\"" + Path.Combine(data, "T").Replace('\\', '/') + "\"}"); }
+        if (m == "PUT") return ArrOk("{\"id\":7}");
+        return ArrOk("[]");
+    };
+    var s = env.Svc.StubItemCore(item);
+    Check("PR10 stubbed", s.ok, s.message);
+    FireAll(handlers, PlayEv(item, env, env.User.Id));   // restore task blocks on the gate
+    System.Threading.Thread.Sleep(150);
+    bool reconcileThrew = false;
+    try { env.Svc.Reconcile(); } catch { reconcileThrew = true; }
+    Check("PR10 Reconcile during in-flight restore does not throw", !reconcileThrew);
+    Check("PR10 state still stubbed mid-restore", env.Reg.FindByItem(item.Id.ToString()).State == "stubbed", env.Reg.FindByItem(item.Id.ToString()).State);
+    gate.Set();
+    WaitUntil(() => env.Reg.FindByItem(item.Id.ToString()).State == "awaiting-restoration");
+    Check("PR10 restore completes after reconcile", env.Reg.FindByItem(item.Id.ToString()).State == "awaiting-restoration");
+});
+
+Test("PR11 play on a tombstoned (deleted) title re-requests instead of unstubbing", () =>
+{
+    var data = Path.Combine(tmpRoot, "pr11-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T", "T.mkv"), 400000);
+    var item = MovieFile(pth);
+    var calls = new List<string>();
+    var handlers = new List<EventHandler<PlaybackStartEventArgs>>();
+    var env = MakeEnv(item: item, data: data,
+        cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; c.RestoreOnPlayback = true; },
+        sessOverride: SessCapture(handlers));
+    env.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        calls.Add(m + " " + q);
+        if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[{\"id\":7,\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
+        if (m == "GET" && q.StartsWith("/api/v3/movie/7")) return ArrOk("{\"id\":7,\"monitored\":false}");
+        if (m == "PUT") return ArrOk("{\"id\":7}");
+        return ArrOk("[]");
+    };
+    var s = env.Svc.StubItemCore(item);
+    var pr = env.Svc.PurgeItem(item.Id.ToString());
+    Check("PR11 stubbed then purged", s.ok && pr.ok, s.message + " / " + pr.message);
+    Check("PR11 state deleted", env.Reg.FindByItem(item.Id.ToString()).State == "deleted", env.Reg.FindByItem(item.Id.ToString()).State);
+    calls.Clear();
+    FireAll(handlers, PlayEv(item, env, env.User.Id));
+    WaitUntil(() => env.Reg.FindByItem(item.Id.ToString()).State == "re-requested");
+    Check("PR11 state -> re-requested", env.Reg.FindByItem(item.Id.ToString()).State == "re-requested");
+    Check("PR11 provider re-marked", calls.Any(c => c.StartsWith("PUT")), string.Join(" | ", calls));
+    Check("PR11 no unstub happened (nothing to unstub)", !calls.Any(c => c.Contains("unstub")), string.Join(" | ", calls));
+});
+
+Test("PR12 config page + plugin surface expose the new setting", () =>
+{
+    var d = AppContext.BaseDirectory; string html = null;
+    for (var i = 0; i < 6 && d != null; i++) { var c = Path.Combine(d, "Configuration", "configPage.html"); if (File.Exists(c)) { html = File.ReadAllText(c); break; } d = Path.GetDirectoryName(d); }
+    Check("PR12 configPage located", html != null);
+    html ??= "";
+    Check("PR12 checkbox present", html.Contains("id=\"RestoreOnPlayback\"") && html.Contains("name=\"RestoreOnPlayback\""));
+    Check("PR12 wording explains play-to-restore", html.Contains("Request restoration when playing archived videos"));
+});
+
+Test("PR13 play never removes the placeholder when config prevents automatic reacquisition", () =>
+{
+    var data = Path.Combine(tmpRoot, "pr13-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var p13 = Path.Combine(data, "m.mkv"); WriteStub(p13, "oppr13");
+    var reg = new StubRegistry(data);
+    var id13 = Guid.NewGuid().ToString();
+    reg.Put(new StubEntry { ItemId = id13, Title = "M", Path = p13, State = "stubbed", OpId = "oppr13", Kind = "movie", RadarrMovieId = 7, StubbedAt = DateTime.UtcNow.ToString("o") });
+    reg.Save();
+    var item = new FakeMovie { Id = Guid.Parse(id13), Name = "M [Archived]", Path = p13 };
+    var calls = new List<string>();
+    var env = MakeEnv(item: item, data: data, reg: reg,
+        cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; c.RestoreOnPlayback = true; c.RemonitorOnUnstub = false; });
+    env.Svc.Sender = req => { calls.Add(req.Method + " " + req.RequestUri.PathAndQuery); return ArrOk("{\"id\":7}"); };
+    var (ok, msg) = env.Svc.RequestRestorationOnPlayback(item, env.User.Id);
+    Check("PR13 refused - config prevents reacquisition", !ok && msg.Contains("prevents automatic reacquisition"), msg);
+    Check("PR13 stub intact, state stubbed", File.Exists(p13) && reg.FindByItem(id13).State == "stubbed");
+    Check("PR13 zero provider calls", calls.Count == 0, string.Join(" | ", calls));
+});
+
+Test("PR14 provider media identity is verified, not just id existence (movie)", () =>
+{
+    var data = Path.Combine(tmpRoot, "pr14-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(Path.Combine(data, "T"));
+    var p14 = Path.Combine(data, "T", "T.mkv"); WriteStub(p14, "oppr14");
+    var reg = new StubRegistry(data);
+    var id14 = Guid.NewGuid().ToString();
+    reg.Put(new StubEntry { ItemId = id14, Title = "M", Path = p14, State = "stubbed", OpId = "oppr14", Kind = "movie", RadarrMovieId = 7, StubbedAt = DateTime.UtcNow.ToString("o") });
+    reg.Save();
+    var item = new FakeMovie { Id = Guid.Parse(id14), Name = "M [Archived]", Path = p14 };
+    var calls = new List<string>();
+    var moved = true;
+    var env = MakeEnv(item: item, data: data, reg: reg,
+        cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; c.RestoreOnPlayback = true; });
+    env.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        calls.Add(m + " " + q);
+        if (m == "GET" && q.StartsWith("/api/v3/movie/7"))
+            return ArrOk(moved
+                ? "{\"id\":7,\"monitored\":false,\"path\":\"C:/elsewhere\",\"movieFile\":{\"path\":\"C:/elsewhere/other.mkv\"}}"
+                : "{\"id\":7,\"monitored\":false,\"path\":\"" + Path.Combine(data, "T").Replace('\\', '/') + "\"}");
+        if (m == "PUT") return ArrOk("{\"id\":7}");
+        return ArrOk("[]");
+    };
+    var (ok1, msg1) = env.Svc.RequestRestorationOnPlayback(item, env.User.Id);
+    Check("PR14 moved movie -> identity refusal", !ok1 && msg1.Contains("no longer matches"), msg1);
+    Check("PR14 stub intact after refusal", File.Exists(p14) && reg.FindByItem(id14).State == "stubbed" && !calls.Any(c => c.StartsWith("PUT")));
+    moved = false; // same id, now verifiably the archived media
+    var (ok2, msg2) = env.Svc.RequestRestorationOnPlayback(item, env.User.Id);
+    WaitUntil(() => reg.FindByItem(id14).State == "awaiting-restoration");
+    Check("PR14 identity confirmed -> workflow runs", ok2 && reg.FindByItem(id14).State == "awaiting-restoration", msg2);
+    Check("PR14 re-mark pressed", calls.Any(c => c.StartsWith("PUT")), string.Join(" | ", calls));
+});
+
+Test("PR15 episode identity is verified against series/path, not just id (sonarr)", () =>
+{
+    var data = Path.Combine(tmpRoot, "pr15-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(Path.Combine(data, "Show"));
+    var sp15 = Path.Combine(data, "Show", "e1.mkv"); WriteStub(sp15, "oppr15");
+    var reg = new StubRegistry(data);
+    var id15 = Guid.NewGuid().ToString();
+    reg.Put(new StubEntry { ItemId = id15, Title = "E1", Path = sp15, State = "stubbed", OpId = "oppr15", Kind = "episode", SonarrSeriesId = 7, SonarrEpisodeIds = "11", SonarrSharedFile = false, StubbedAt = DateTime.UtcNow.ToString("o") });
+    reg.Save();
+    var ep = new FakeEpisode { Id = Guid.Parse(id15), Name = "E1 [Archived]", Path = sp15, ParentIndexNumber = 1, IndexNumber = 1 };
+    var calls = new List<string>();
+    var wrongSeries = true;
+    var env = MakeEnv(item: ep, data: data, reg: reg,
+        cfg: c => { c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; c.RestoreOnPlayback = true; });
+    env.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        calls.Add(m + " " + q);
+        if (m == "GET" && q.StartsWith("/api/v3/episode/11"))
+            return ArrOk(wrongSeries
+                ? "{\"id\":11,\"monitored\":false,\"series\":{\"id\":99,\"path\":\"C:/other\"}}"
+                : "{\"id\":11,\"monitored\":false,\"episodeNumber\":1,\"episodeFileId\":21,\"series\":{\"id\":7,\"path\":\"" + Path.Combine(data, "Show").Replace('\\', '/') + "\"}}");
+        if (m == "GET" && q.StartsWith("/api/v3/episodefile/21")) return ArrOk("{\"id\":21,\"path\":\"" + sp15.Replace('\\', '/') + "\"}");
+        if (m == "PUT") return ArrOk("{\"id\":11}");
+        return ArrOk("[]");
+    };
+    var (ok1, msg1) = env.Svc.RequestRestorationOnPlayback(ep, env.User.Id);
+    Check("PR15 wrong series -> identity refusal", !ok1 && msg1.Contains("no longer matches"), msg1);
+    Check("PR15 stub intact after refusal", File.Exists(sp15) && reg.FindByItem(id15).State == "stubbed" && !calls.Any(c => c.StartsWith("PUT")));
+    wrongSeries = false;
+    var (ok2, msg2) = env.Svc.RequestRestorationOnPlayback(ep, env.User.Id);
+    WaitUntil(() => reg.FindByItem(id15).State == "awaiting-restoration");
+    Check("PR15 series confirmed -> workflow runs", ok2 && reg.FindByItem(id15).State == "awaiting-restoration", msg2);
+    Check("PR15 episode re-mark pressed", calls.Any(c => c.StartsWith("PUT /api/v3/episode/11")), string.Join(" | ", calls));
+});
+
+Test("PR16 playback user without item access touches nothing (native user-scoped lookup)", () =>
+{
+    var data = Path.Combine(tmpRoot, "pr16-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var p16 = Path.Combine(data, "m.mkv"); WriteStub(p16, "oppr16");
+    var reg = new StubRegistry(data);
+    var id16 = Guid.NewGuid().ToString();
+    reg.Put(new StubEntry { ItemId = id16, Title = "M", Path = p16, State = "stubbed", OpId = "oppr16", Kind = "movie", RadarrMovieId = 7, StubbedAt = DateTime.UtcNow.ToString("o") });
+    reg.Save();
+    var item = new FakeMovie { Id = Guid.Parse(id16), Name = "M [Archived]", Path = p16 };
+    var calls = new List<string>();
+    // sees=false: the user-scoped GetItemById returns null - exactly what Jellyfin does
+    // for an item the user cannot see (LibraryController authorization pattern).
+    var env = MakeEnv(item: item, data: data, reg: reg, sees: _ => false,
+        cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; c.RestoreOnPlayback = true; });
+    env.Svc.Sender = req => { calls.Add(req.Method + " " + req.RequestUri.PathAndQuery); return ArrOk("{\"id\":7}"); };
+    var (ok, msg) = env.Svc.RequestRestorationOnPlayback(item, env.User.Id);
+    Check("PR16 no-access user refused", !ok && msg.Contains("no access"), msg);
+    Check("PR16 stub intact, zero calls", File.Exists(p16) && reg.FindByItem(id16).State == "stubbed" && calls.Count == 0, string.Join(" | ", calls));
+});
+
+Test("PR17 placeholder removed but provider failed is reported PARTIAL, never success", () =>
+{
+    var data = Path.Combine(tmpRoot, "pr17-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(Path.Combine(data, "T"));
+    var p17 = Path.Combine(data, "T", "T.mkv"); WriteStub(p17, "oppr17");
+    var reg = new StubRegistry(data);
+    var id17 = Guid.NewGuid().ToString();
+    reg.Put(new StubEntry { ItemId = id17, Title = "M", Path = p17, State = "stubbed", OpId = "oppr17", Kind = "movie", RadarrMovieId = 7, StubbedAt = DateTime.UtcNow.ToString("o") });
+    reg.Save();
+    var item = new FakeMovie { Id = Guid.Parse(id17), Name = "M [Archived]", Path = p17 };
+    var env = MakeEnv(item: item, data: data, reg: reg,
+        cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; c.RestoreOnPlayback = true; c.TriggerSearchOnUnstub = true; });
+    env.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        if (m == "GET" && q.StartsWith("/api/v3/movie/7")) return ArrOk("{\"id\":7,\"monitored\":false,\"path\":\"" + Path.Combine(data, "T").Replace('\\', '/') + "\"}");
+        if (m == "PUT") return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.InternalServerError);
+        return ArrOk("[]");
+    };
+    var (ok, msg) = env.Svc.RequestRestorationOnPlayback(item, env.User.Id);
+    Check("PR17 reported PARTIAL, not success", !ok && msg.StartsWith("PARTIAL") && msg.Contains("Unarchive"), msg);
+    Check("PR17 placeholder gone + awaiting (retry path live)", !File.Exists(p17) && reg.FindByItem(id17).State == "awaiting-restoration");
+    Check("PR17 markers stay for the retry", item.Name.EndsWith(" [Archived]"), item.Name);
+});
+
+Test("PR18 archive notice carries the fixed play sentence; it strips on restore even when the option is off by then", () =>
+{
+    var data = Path.Combine(tmpRoot, "pr18-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T", "T.mkv"), 400000);
+    var item = MovieFile(pth);
+    var env = MakeEnv(item: item, data: data, cfg: c => { c.RestoreOnPlayback = true; c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; });
+    env.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        if (m == "GET" && q.StartsWith("/api/v3/movie?"))
+            return ArrOk("[{\"id\":8,\"path\":\"" + Path.Combine(data, "T").Replace('\\', '/') + "\",\"movieFile\":{\"path\":\"" + Path.Combine(data, "T", "T.mkv").Replace('\\', '/') + "\"}}]");
+        return ArrOk("[]");
+    };
+    var s = env.Svc.StubItemCore(item);
+    Check("PR18 stubbed", s.ok, s.message);
+    Check("PR18 notice includes the fixed play sentence", item.Overview.StartsWith(StubService.OverviewNotice + StubService.PlayRestoreNotice), item.Overview.Substring(0, Math.Min(90, item.Overview.Length)));
+    File.WriteAllBytes(pth, new byte[200000]); // real file lands later...
+    var env2 = MakeEnv(item: item, data: data, cfg: c => { c.RestoreOnPlayback = false; }); // ... option off by restore time
+    Check("PR18 restored on reconcile", env2.Reg.FindByItem(item.Id.ToString()).State == "restored");
+    Check("PR18 sentence stripped even with the option off by restore time, user text intact", item.Name == "T" && item.Overview == "", item.Name + " | " + item.Overview);
+    var data2 = Path.Combine(tmpRoot, "pr18b-" + Guid.NewGuid().ToString("N"));
+    var item2 = MovieFile(BigFile(Path.Combine(data2, "T", "T.mkv"), 400000), "T2");
+    var env3 = MakeEnv(item: item2, data: data2, cfg: c => { c.RestoreOnPlayback = false; });
+    env3.Svc.StubItemCore(item2);
+    Check("PR18 plain notice when option off", item2.Overview == StubService.OverviewNotice, item2.Overview.Substring(0, Math.Min(90, item2.Overview.Length)));
+});
+
+Test("PR19 cold start: PlaybackStart subscribed at host startup - no dashboard/API touch first", () =>
+{
+    // Replicates host startup exactly: Plugin.Instance null (the registry folder comes from
+    // IApplicationPaths, as on a real host), real ServiceCollection, the registrator's wiring,
+    // then the warmup hosted service.
+    // Only AFTER that does anything resembling a request happen.
+    typeof(Plugin).GetField("<Instance>k__BackingField", BindingFlags.NonPublic | BindingFlags.Static).SetValue(null, null);
+    var data = Path.Combine(tmpRoot, "pr19-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(Path.Combine(data, "T"));
+    var pth = Path.Combine(data, "T", "T.mkv"); WriteStub(pth, "oppr19");
+    var id19 = Guid.NewGuid().ToString();
+    var item = new FakeMovie { Id = Guid.Parse(id19), Name = "M", Path = pth };
+    var handlers = new List<EventHandler<PlaybackStartEventArgs>>();
+    var calls = new List<string>();
+    var u19 = HU.NewUser();
+    var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection();
+    services.AddSingleton(typeof(ILibraryManager), MakeProxy(typeof(ILibraryManager), (m, a) =>
+    {
+        if (m.Name == "GetItemList") return new List<BaseItem> { item };
+        if (m.Name == "GetItemById") return a[0] is Guid g && g == item.Id ? item : null;
+        return null;
+    }));
+    services.AddSingleton(typeof(IUserDataManager), MakeProxy(typeof(IUserDataManager), (m, a) => m.Name == "GetUserData" ? NewUserData(true) : null));
+    services.AddSingleton(typeof(IUserManager), MakeProxy(typeof(IUserManager), (m, a) =>
+        m.Name == "GetUserById" ? (a[0].Equals(u19.Id) ? u19 : null)
+        : m.Name == "GetUsers" ? new List<User> { u19 } : null));
+    services.AddSingleton(typeof(ISessionManager), MakeProxy(typeof(ISessionManager), SessCapture(handlers)));
+    services.AddSingleton(LoggerFor<StubService>());
+    var host = (MediaBrowser.Controller.IServerApplicationHost)MakeProxy(typeof(MediaBrowser.Controller.IServerApplicationHost), (m, a) => null);
+    // The registry folder is resolved from IApplicationPaths at first use (never
+    // from the install dir) - give the harness a paths fake rooted at the disposable data dir.
+    services.AddSingleton(typeof(MediaBrowser.Common.Configuration.IApplicationPaths), MakeProxy(typeof(MediaBrowser.Common.Configuration.IApplicationPaths), (m, a) => m.Name == "get_PluginsPath" ? data : null));
+    new PluginServiceRegistrator().RegisterServices(services, host);
+    UseConfig(c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; c.RestoreOnPlayback = true; }); // as persisted in the config XML
+    var sp = services.BuildServiceProvider();
+    var reg19 = Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.GetRequiredService<StubRegistry>(sp);
+    reg19.Put(new StubEntry { ItemId = id19, Title = "M", Path = pth, State = "stubbed", OpId = "oppr19", Kind = "movie", RadarrMovieId = 7, StubbedAt = DateTime.UtcNow.ToString("o") });
+    reg19.Save();
+    var warms = sp.GetServices<Microsoft.Extensions.Hosting.IHostedService>().ToList();
+    Check("PR19 warmup hosted service registered", warms.Count == 1);
+    warms[0].StartAsync(System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+    Check("PR19 subscribed at startup with zero requests served", handlers.Count == 1);
+    var svc = Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.GetRequiredService<StubService>(sp);
+    svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        calls.Add(m + " " + q);
+        if (m == "GET" && q.StartsWith("/api/v3/movie/7")) return ArrOk("{\"id\":7,\"monitored\":false,\"path\":\"" + Path.Combine(data, "T").Replace('\\', '/') + "\"}");
+        if (m == "PUT") return ArrOk("{\"id\":7}");
+        return ArrOk("[]");
+    };
+    var ev = new PlaybackStartEventArgs { Item = item, MediaSourceId = "ms1" };
+    var sess = (SessionInfo)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(SessionInfo));
+    HU.PropSet(sess, "UserId", u19.Id);
+    HU.PropSet(sess, "UserName", u19.Username);
+    ev.Session = sess;
+    foreach (var h in handlers) h(null, ev);
+    WaitUntil(() => reg19.FindByItem(id19).State == "awaiting-restoration");
+    Check("PR19 cold playback drove restoration without any dashboard", reg19.FindByItem(id19).State == "awaiting-restoration", reg19.FindByItem(id19).State);
+    Check("PR19 provider chain ran from cold start", calls.Any(c => c.StartsWith("PUT")), string.Join(" | ", calls));
+    UseConfig(); // sane static state for the tests that follow
+});
+
+// ================= plug-and-play defaults (PR20-PR22) =================
+
+Test("PR20 fresh-install defaults: restoration automation on, scope and auto-archival deliberate", () =>
+{
+    var d = new PluginConfiguration();
+    Check("PR20 play-to-restore on", d.RestoreOnPlayback);
+    Check("PR20 targeted searches on", d.TriggerSearchOnUnstub && d.TriggerSearchOnReacquire);
+    Check("PR20 unmonitor/remonitor on", d.UnmonitorOnStub && d.RemonitorOnUnstub);
+    Check("PR20 archive-on-delete on", d.StubOnDelete);
+    Check("PR20 watched gate OFF by default (watched AND unwatched archive)", !d.RequireWatched);
+    Check("PR20 auto-archival stays disabled", d.AutoStubDaysOld == 0);
+    Check("PR20 every library covered by default", d.UseLibrarySelection && d.EnabledLibraryIds == "" && d.ExcludedLibraryIds == "");
+    Check("PR20 legacy per-kind toggles stay off (unused while library coverage is on)", !d.StubEpisodes && !d.StubOtherVideo);
+    Check("PR20 marker template non-empty", !string.IsNullOrWhiteSpace(d.MarkerTemplate));
+});
+
+Test("PR21 upgrade keeps saved administrator preferences; missing keys take the new defaults", () =>
+{
+    var ser = new System.Xml.Serialization.XmlSerializer(typeof(PluginConfiguration));
+    // An older dashboard save: TriggerSearchOnReacquire stored false (an explicit or
+    // then-default value - either way SAVED, so it must survive), keys that did not
+    // exist back then are absent and must pick up the defaults.
+    var old = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n" +
+        "<PluginConfiguration xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\">\n" +
+        "  <StubSizeBytes>3000</StubSizeBytes>\n  <RequireWatched>true</RequireWatched>\n" +
+        "  <AutoStubDaysOld>7</AutoStubDaysOld>\n  <StubOnDelete>true</StubOnDelete>\n" +
+        "  <RadarrUrl>http://radarr.local:7878</RadarrUrl>\n  <RadarrApiKey>k</RadarrApiKey>\n" +
+        "  <UnmonitorOnStub>true</UnmonitorOnStub>\n  <RemonitorOnUnstub>true</RemonitorOnUnstub>\n" +
+        "  <TriggerSearchOnReacquire>false</TriggerSearchOnReacquire>\n" +
+        "  <MarkerTemplate>T</MarkerTemplate>\n</PluginConfiguration>";
+    var c1 = (PluginConfiguration)ser.Deserialize(new System.IO.StringReader(old));
+    Check("PR21 saved false kept (no silent re-enable)", !c1.TriggerSearchOnReacquire);
+    Check("PR21 keys absent back then get new defaults", c1.RestoreOnPlayback && c1.TriggerSearchOnUnstub);
+    Check("PR21 saved values kept", c1.RadarrUrl == "http://radarr.local:7878" && c1.AutoStubDaysOld == 7 && c1.UnmonitorOnStub && c1.RemonitorOnUnstub && c1.StubSizeBytes == 3000);
+    Check("PR21 saved watched gate kept", c1.RequireWatched);
+    // an admin who deliberately turned play-to-restore off keeps it off
+    var off = old.Replace("<TriggerSearchOnReacquire>false</TriggerSearchOnReacquire>",
+        "<TriggerSearchOnReacquire>false</TriggerSearchOnReacquire>\n  <RestoreOnPlayback>false</RestoreOnPlayback>");
+    var c2 = (PluginConfiguration)ser.Deserialize(new System.IO.StringReader(off));
+    Check("PR21 explicit false kept", !c2.RestoreOnPlayback && !c2.TriggerSearchOnReacquire);
+});
+
+Test("PR22 config page: provider connection is a first-class, plainly explained section", () =>
+{
+    var d = AppContext.BaseDirectory; string html = null;
+    for (var i = 0; i < 6 && d != null; i++) { var c = Path.Combine(d, "Configuration", "configPage.html"); if (File.Exists(c)) { html = File.ReadAllText(c); break; } d = Path.GetDirectoryName(d); }
+    html ??= "";
+    Check("PR22 play-to-restore checkbox wording kept", html.Contains("Request restoration when playing archived videos"));
+    Check("PR22 provider section promoted (not buried)", html.Contains("Connect your provider") && !html.Contains("Restoration integration (optional)"));
+    Check("PR22 states the defaults", html.Contains("on by default"));
+    Check("PR22 API key guidance", html.Contains("Settings") && html.Contains("General") && html.Contains("API key"));
+    Check("PR22 unmanaged explained", html.Contains("unmanaged"));
+});
+
+// ================= all-library defaults, exclusions, honest wording (PR23-PR25) =================
+
+Test("PR23 all-library coverage: later libraries auto-join; exclusions opt out; saved allow-lists stay exact", () =>
+{
+    var data = Path.Combine(tmpRoot, "pr23-" + Guid.NewGuid().ToString("N"));
+    var libA = Path.Combine(data, "Movies"); var libB = Path.Combine(data, "Kids"); // library names are irrelevant
+    Directory.CreateDirectory(libA); Directory.CreateDirectory(libB);
+    var idA = Guid.NewGuid().ToString(); var idB = Guid.NewGuid().ToString();
+    Env Make2(BaseItem it, Action<PluginConfiguration> cfg = null) => MakeEnv(item: it, data: data, cfg: cfg, libOverride: (m, a) =>
+        m.Name == "GetVirtualFolders" ? (object)new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        {
+            new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = idA, Locations = new[] { libA } },
+            new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = idB, Locations = new[] { libB } } // "created later"
+        }
+        : m.Name == "GetItemList" ? new List<BaseItem> { it }
+        : m.Name == "GetItemById" && a.Length > 0 && a[0] is Guid g && g == it.Id ? it : null);
+    // 1. default coverage: a movie AND a generic video in the later library are archived (any media type)
+    var mvB = MovieFile(BigFile(Path.Combine(libB, "b.mkv"), 400000));
+    Check("PR23 default: later-library movie covered", Make2(mvB).Svc.StubItemCore(mvB).ok);
+    var vidB = new FakeVideo(); vidB.Id = Guid.NewGuid(); vidB.Name = "Home video";
+    vidB.Path = BigFile(Path.Combine(libB, "hv.mkv"), 400000);
+    Check("PR23 default: later-library generic video covered", Make2(vidB).Svc.StubItemCore(vidB).ok);
+    // 2. exclusion: individual libraries opt out; delete there stays a normal Jellyfin delete
+    var mvB2 = MovieFile(BigFile(Path.Combine(libB, "b2.mkv"), 400000));
+    var eEx = Make2(mvB2, c => c.ExcludedLibraryIds = idB);
+    var httpB = MakeHttpContext(eEx.Svc, "/Items/" + mvB2.Id, "DELETE", userId: eEx.User.Id);
+    Check("PR23 excluded: filter falls through (normal delete)", Evaluate(eEx.Svc, httpB, mvB2.Id.ToString()).Kind == "NotApplicable");
+    var rx = eEx.Svc.StubItemCore(mvB2);
+    Check("PR23 excluded: core refuses, file intact", !rx.ok && rx.message.Contains("scope policy") && File.Exists(mvB2.Path), rx.message);
+    var mvA2 = MovieFile(BigFile(Path.Combine(libA, "a2.mkv"), 400000));
+    var eEx2 = Make2(mvA2, c => c.ExcludedLibraryIds = idB);
+    Check("PR23 excluded: other libraries still covered", eEx2.Svc.StubItemCore(mvA2).ok);
+    // 3. an explicit saved allow-list stays exact: it does NOT auto-include the later library
+    var mvB3 = MovieFile(BigFile(Path.Combine(libB, "b3.mkv"), 400000));
+    var eAl = Make2(mvB3, c => c.EnabledLibraryIds = idA);
+    var httpB3 = MakeHttpContext(eAl.Svc, "/Items/" + mvB3.Id, "DELETE", userId: eAl.User.Id);
+    Check("PR23 allow-list: later library NOT included", Evaluate(eAl.Svc, httpB3, mvB3.Id.ToString()).Kind == "NotApplicable");
+    var mvA3 = MovieFile(BigFile(Path.Combine(libA, "a3.mkv"), 400000));
+    var eAl2 = Make2(mvA3, c => c.EnabledLibraryIds = idA);
+    var httpA3 = MakeHttpContext(eAl2.Svc, "/Items/" + mvA3.Id, "DELETE", userId: eAl2.User.Id);
+    Check("PR23 allow-list: listed library covered", Evaluate(eAl2.Svc, httpA3, mvA3.Id.ToString()).Kind == "Stub");
+});
+
+Test("PR24 upgrade: saved library preferences survive; older configs get the new all-library defaults", () =>
+{
+    var ser = new System.Xml.Serialization.XmlSerializer(typeof(PluginConfiguration));
+    var pre = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n" +
+        "<PluginConfiguration xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\">\n" +
+        "  <StubOnDelete>true</StubOnDelete>\n  <RequireWatched>true</RequireWatched>\n  <AutoStubDaysOld>0</AutoStubDaysOld>\n</PluginConfiguration>";
+    var c1 = (PluginConfiguration)ser.Deserialize(new System.IO.StringReader(pre));
+    Check("PR24 absent library keys take the new defaults", c1.UseLibrarySelection && c1.EnabledLibraryIds == "" && c1.ExcludedLibraryIds == "");
+    Check("PR24 watched-only + auto-archival unchanged", c1.RequireWatched && c1.AutoStubDaysOld == 0);
+    var legacy = pre.Replace("</PluginConfiguration>", "  <UseLibrarySelection>false</UseLibrarySelection>\n  <StubEpisodes>false</StubEpisodes>\n</PluginConfiguration>");
+    var c2 = (PluginConfiguration)ser.Deserialize(new System.IO.StringReader(legacy));
+    Check("PR24 saved legacy mode kept", !c2.UseLibrarySelection && !c2.StubEpisodes);
+    var picked = pre.Replace("</PluginConfiguration>", "  <UseLibrarySelection>true</UseLibrarySelection>\n  <EnabledLibraryIds>abc</EnabledLibraryIds>\n  <ExcludedLibraryIds>def</ExcludedLibraryIds>\n</PluginConfiguration>");
+    var c3 = (PluginConfiguration)ser.Deserialize(new System.IO.StringReader(picked));
+    Check("PR24 saved allow/deny lists kept", c3.UseLibrarySelection && c3.EnabledLibraryIds == "abc" && c3.ExcludedLibraryIds == "def");
+});
+
+Test("PR25 config page: all-library default + exclusion picker + honest delete/backup wording + conditional restore promise", () =>
+{
+    var d = AppContext.BaseDirectory; string html = null;
+    for (var i = 0; i < 6 && d != null; i++) { var c = Path.Combine(d, "Configuration", "configPage.html"); if (File.Exists(c)) { html = File.ReadAllText(c); break; } d = Path.GetDirectoryName(d); }
+    html ??= "";
+    Check("PR25 exclusion field present", html.Contains("name=\"ExcludedLibraryIds\""));
+    Check("PR25 auto-include stated", html.Contains("New libraries are included automatically"));
+    Check("PR25 excluded-library delete explained", html.Contains("normal Jellyfin delete") && html.Contains("excluded"));
+    Check("PR25 not-a-backup stated", html.Contains("not a backup"));
+    Check("PR25 restore promise conditional on provider", html.Contains("restorePromise") && html.Contains("does NOTHING"));
+    Check("PR25 checkbox phrase kept", html.Contains("Request restoration when playing archived videos"));
+});
+
+// ================= container batches (season/series), exclusion precedence, picker guards =================
+
+Test("S1 season delete batches eligible episodes; ambiguous/no-file children skipped with reasons; container untouched", () =>
+{
+    var data = Path.Combine(tmpRoot, "s1-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E2"; e2.ParentId = season.Id;
+    e2.Path = BigFile(Path.Combine(showDir, "S01E02.mkv"), 120); // stub-sized, no marker -> ambiguous
+    var e3 = new FakeEpisode(); e3.Id = Guid.NewGuid(); e3.Name = "E3"; e3.ParentId = season.Id;
+    e3.Path = Path.Combine(showDir, "S01E03.mkv"); // no file at all
+    var children = new List<BaseItem> { e1, e2, e3 };
+    var env = MakeEnv(item: season, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(c => c.Id == g) : null;
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString());
+    Check("S1 nothing pending", pp.Count == 0, string.Join(" | ", pp));
+    Check("S1 one archived", a == 1, "a=" + a);
+    Check("S1 none already", al == 0, "al=" + al);
+    Check("S1 two skipped", sk.Count == 2, string.Join(" | ", sk));
+    Check("S1 ambiguous reason", sk.Any(s => s.Contains("E2") && s.Contains("identified")), string.Join(" | ", sk));
+    Check("S1 no-file reason", sk.Any(s => s.Contains("E3") && s.Contains("no file")), string.Join(" | ", sk));
+    Check("S1 no failures", fl.Count == 0, string.Join(" | ", fl));
+    Check("S1 E1 stubbed on disk", StubFormat.Inspect(e1.Path).IsConfirmedStub);
+    Check("S1 E1 registry stubbed", EntryState(env.Reg, e1.Path) == "stubbed");
+    Check("S1 E2 file untouched", new FileInfo(e2.Path).Length == 120);
+    Check("S1 season dir preserved", Directory.Exists(showDir));
+});
+
+Test("S2 exclusions always win: same id in allow+exclude lists, and excluded library nested inside a covered root", () =>
+{
+    var dataA = Path.Combine(tmpRoot, "s2a-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(dataA);
+    var idA = Guid.NewGuid().ToString();
+    var mvA = MovieFile(BigFile(Path.Combine(dataA, "m.mkv"), 400000));
+    var envA = MakeEnv(item: mvA, data: dataA,
+        cfg: c => { c.UseLibrarySelection = true; c.EnabledLibraryIds = idA; c.ExcludedLibraryIds = idA; },
+        libOverride: (m, a) => m.Name == "GetVirtualFolders"
+            ? (object)new List<MediaBrowser.Model.Entities.VirtualFolderInfo> { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = idA, Name = "A", Locations = new[] { dataA } } }
+            : m.Name == "GetItemById" ? (a.Length > 0 && a[0] is Guid g && g == mvA.Id ? mvA : null) : null);
+    var httpA = MakeHttpContext(envA.Svc, "/Items/" + mvA.Id, "DELETE", userId: envA.User.Id);
+    Check("S2a allow+exclude conflict -> excluded wins (native delete)", Evaluate(envA.Svc, httpA, mvA.Id.ToString()).Kind == "NotApplicable");
+
+    var dataB = Path.Combine(tmpRoot, "s2b-" + Guid.NewGuid().ToString("N"));
+    var kids = Path.Combine(dataB, "Kids"); Directory.CreateDirectory(kids);
+    var idK = Guid.NewGuid().ToString();
+    var kidItem = MovieFile(BigFile(Path.Combine(kids, "k.mkv"), 400000));
+    var mainItem = MovieFile(BigFile(Path.Combine(dataB, "m.mkv"), 400000));
+    var envB = MakeEnv(data: dataB, cfg: c => { c.ExcludedLibraryIds = idK; }, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") return (object)new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        {
+            new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "main", Locations = new[] { dataB } },
+            new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = idK, Name = "kids", Locations = new[] { kids } }
+        };
+        if (m.Name == "GetItemById" && a.Length > 0 && a[0] is Guid g) return g == kidItem.Id ? kidItem : (g == mainItem.Id ? mainItem : null);
+        return null;
+    });
+    var httpK = MakeHttpContext(envB.Svc, "/Items/" + kidItem.Id, "DELETE", userId: envB.User.Id);
+    var httpM = MakeHttpContext(envB.Svc, "/Items/" + mainItem.Id, "DELETE", userId: envB.User.Id);
+    Check("S2b nested excluded -> native delete", Evaluate(envB.Svc, httpK, kidItem.Id.ToString()).Kind == "NotApplicable");
+    Check("S2b sibling under covered root still archives", Evaluate(envB.Svc, httpM, mainItem.Id.ToString()).Kind == "Stub");
+});
+
+Test("S3 series delete batches all seasons: archive + already-archived + shared-file refusal (safety kept) + permission skip; container preserved", () =>
+{
+    var data = Path.Combine(tmpRoot, "s3-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var series = new FakeSeries(); series.Id = Guid.NewGuid(); series.Name = "Show"; series.Path = showDir;
+    var s1 = Guid.NewGuid(); var s2 = Guid.NewGuid();
+    var eA = new FakeEpisode(); eA.Id = Guid.NewGuid(); eA.Name = "E1"; eA.ParentId = s1; eA.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var eB = new FakeEpisode(); eB.Id = Guid.NewGuid(); eB.Name = "E2"; eB.ParentId = s1; eB.Path = BigFile(Path.Combine(showDir, "S01E02.mkv"), 400000);
+    var eC = new FakeEpisode(); eC.Id = Guid.NewGuid(); eC.Name = "E3"; eC.ParentId = s2; eC.Path = BigFile(Path.Combine(showDir, "S02E01.mkv"), 120); WriteStub(eC.Path, "opPre");
+    var eD = new FakeEpisode(); eD.Id = Guid.NewGuid(); eD.Name = "E4"; eD.ParentId = s2; eD.Path = BigFile(Path.Combine(showDir, "S02E02.mkv"), 400000);
+    var eE = new FakeEpisode(); eE.Id = Guid.NewGuid(); eE.Name = "E5"; eE.ParentId = s2; eE.CanDeleteResult = false; eE.Path = BigFile(Path.Combine(showDir, "S02E03.mkv"), 400000);
+    var eF = new FakeEpisode(); eF.Id = Guid.NewGuid(); eF.Name = "E6"; eF.ParentId = s2; eF.Path = eA.Path; // shares E1's file
+    var children = new List<BaseItem> { eA, eB, eC, eD, eE, eF };
+    var env = MakeEnv(item: series, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(c => c.Id == g) : null;
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    var (arc, alr, pu3, sk3, fl3, pp3) = env.Svc.ArchiveContainer(series, env.User.Id.ToString());
+    Check("S3 nothing pending", pp3.Count == 0, string.Join(" | ", pp3));
+    Check("S3 two archived", arc == 2, "a=" + arc);
+    Check("S3 one already", alr == 1, "al=" + alr);
+    Check("S3 permission skip", sk3.Any(s => s.Contains("E5") && s.Contains("cannot delete")), string.Join(" | ", sk3));
+    Check("S3 shared twin deduplicated", sk3.Any(s => s.Contains("E6") && s.Contains("already handled")), string.Join(" | ", sk3));
+    Check("S3 shared file refused by core", fl3.Count == 1 && fl3[0].Contains("E1") && fl3[0].Contains("shared"), string.Join(" | ", fl3));
+    Check("S3 shared file untouched", new FileInfo(eA.Path).Length == 400000 && !StubFormat.Inspect(eA.Path).IsConfirmedStub);
+    Check("S3 series dir preserved", Directory.Exists(showDir));
+});
+
+Test("S4 default mode with no folder list -> scope unresolved (fail closed; bulk blocked too)", () =>
+{
+    var data = Path.Combine(tmpRoot, "s4-" + Guid.NewGuid().ToString("N"));
+    var mv = MovieFile(BigFile(Path.Combine(data, "m.mkv"), 400000));
+    var env = MakeEnv(item: mv, data: data, libOverride: (m, a) => m.Name == "GetVirtualFolders" ? null
+        : m.Name == "GetItemList" ? new List<BaseItem> { mv }
+        : m.Name == "GetItemById" ? (a.Length > 0 && a[0] is Guid g && g == mv.Id ? mv : null) : null);
+    var http = MakeHttpContext(env.Svc, "/Items/" + mv.Id, "DELETE", userId: env.User.Id);
+    Check("S4 unresolved aborts (Indeterminate)", Evaluate(env.Svc, http, mv.Id.ToString()).Kind == "Indeterminate");
+    Check("S4 file intact", File.Exists(mv.Path));
+    var hBulk = MakeHttpContext(env.Svc, "/Items", "DELETE", queryIds: mv.Id.ToString(), userId: env.User.Id);
+    Check("S4 bulk blocked too", BulkBlocked(env.Svc, hBulk).Count == 1);
+});
+
+Test("S5 every library excluded -> nothing covered (native delete stays normal)", () =>
+{
+    var data = Path.Combine(tmpRoot, "s5-" + Guid.NewGuid().ToString("N"));
+    var id = Guid.NewGuid().ToString();
+    var mv = MovieFile(BigFile(Path.Combine(data, "m.mkv"), 400000));
+    var env = MakeEnv(item: mv, data: data, cfg: c => { c.ExcludedLibraryIds = id; }, libOverride: (m, a) =>
+        m.Name == "GetVirtualFolders"
+            ? (object)new List<MediaBrowser.Model.Entities.VirtualFolderInfo> { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = id, Name = "only", Locations = new[] { data } } }
+            : m.Name == "GetItemById" ? (a.Length > 0 && a[0] is Guid g && g == mv.Id ? mv : null) : null);
+    var http = MakeHttpContext(env.Svc, "/Items/" + mv.Id, "DELETE", userId: env.User.Id);
+    Check("S5 all excluded -> native", Evaluate(env.Svc, http, mv.Id.ToString()).Kind == "NotApplicable");
+});
+
+Test("S6 dashboard picker guards: no-flip empty allow-list, GUID-case-normalized ids, honest legacy wording", () =>
+{
+    var d = AppContext.BaseDirectory; string html = null;
+    for (var i = 0; i < 6 && d != null; i++) { var c = Path.Combine(d, "Configuration", "configPage.html"); if (File.Exists(c)) { html = File.ReadAllText(c); break; } d = Path.GetDirectoryName(d); }
+    Check("S6 configPage located", html != null);
+    if (html == null) return;
+    Check("S6 empty allow-list cannot flip to all", html.Contains("aodLibAllowMode && ids.length === 0") && html.Contains("unchecking all keeps nothing covered"));
+    Check("S6 ids normalized both sides", html.Contains("function aodNormId") && html.Contains("aodNormId(lib.ItemId || lib.Id)"));
+    Check("S6 legacy toggle wording honest", html.Contains("only used when Library coverage is switched off"));
+});
+
+Test("S7 batch reuses the authenticated user: unresolvable named identity FAILS CLOSED (never unrestricted)", () =>
+{
+    var data = Path.Combine(tmpRoot, "s7-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id; e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E2"; e2.ParentId = season.Id; e2.Path = BigFile(Path.Combine(showDir, "S01E02.mkv"), 400000);
+    var children = new List<BaseItem> { e1, e2 };
+    var env = MakeEnv(item: season, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(c => c.Id == g) : null;
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    var (a0, al0, pu0, sk0, fl0, pp0) = env.Svc.ArchiveContainer(season, Guid.NewGuid().ToString());
+    Check("S7 unresolved user -> nothing archived", a0 == 0 && al0 == 0 && pp0.Count == 0 && sk0.Count == 0, "a=" + a0 + " sk=" + string.Join("|", sk0));
+    Check("S7 unresolved user -> honest refusal", fl0.Count == 1 && fl0[0].Contains("could not be resolved") && fl0[0].Contains("refused"), string.Join(" | ", fl0));
+    Check("S7 unresolved user -> files untouched", new FileInfo(e1.Path).Length == 400000 && new FileInfo(e2.Path).Length == 400000 && !StubFormat.Inspect(e1.Path).IsConfirmedStub);
+    Check("S7 unresolved user -> no registry writes", env.Reg.Snapshot().Count == 0);
+    var (a1, al1, pu1, sk1, fl1, pp1) = env.Svc.ArchiveContainer(season, env.User.Id.ToString());
+    Check("S7 resolvable user -> both archived", a1 == 2 && fl1.Count == 0 && pp1.Count == 0, "a=" + a1 + " fl=" + string.Join(" | ", fl1));
+    Check("S7 resolvable user -> stubs on disk", StubFormat.Inspect(e1.Path).IsConfirmedStub && StubFormat.Inspect(e2.Path).IsConfirmedStub);
+});
+
+Test("S8 per-child user-scoped access: every child goes through the user-scoped lookup + CanDelete; failures skip (never archive)", () =>
+{
+    var data = Path.Combine(tmpRoot, "s8-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id; e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E2"; e2.ParentId = season.Id; e2.Path = BigFile(Path.Combine(showDir, "S01E02.mkv"), 400000); // invisible to the user (scoped lookup -> null)
+    var e3 = new FakeEpisode(); e3.Id = Guid.NewGuid(); e3.Name = "E3"; e3.ParentId = season.Id; e3.CanDeleteResult = false; e3.Path = BigFile(Path.Combine(showDir, "S01E03.mkv"), 400000);
+    var e4 = new FakeEpisode(); e4.Id = Guid.NewGuid(); e4.Name = "E4"; e4.ParentId = season.Id; e4.CanDeleteThrows = true; e4.Path = BigFile(Path.Combine(showDir, "S01E04.mkv"), 400000);
+    var children = new List<BaseItem> { e1, e2, e3, e4 };
+    var env = MakeEnv(item: season, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") // user-scoped lookup: E2 is NOT accessible to the initiating user
+            return a.Length > 0 && a[0] is Guid g && g != e2.Id ? children.FirstOrDefault(c => c.Id == g) : null;
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString());
+    Check("S8 only the fully-permitted child archived", a == 1 && fl.Count == 0 && pp.Count == 0 && StubFormat.Inspect(e1.Path).IsConfirmedStub, "a=" + a + " fl=" + string.Join("|", fl));
+    Check("S8 user-invisible child skipped WITHOUT leaking its name", !sk.Any(s => s.Contains("E2")) && sk.Any(s => s.Contains("(inaccessible child)") && s.Contains("not accessible")), string.Join(" | ", sk));
+    Check("S8 CanDelete=false skipped with reason", sk.Any(s => s.Contains("E3") && s.Contains("cannot delete")), string.Join(" | ", sk));
+    Check("S8 CanDelete probe failure skipped, not archived", sk.Any(s => s.Contains("E4") && s.Contains("could not be verified")), string.Join(" | ", sk));
+    Check("S8 protected files untouched", new FileInfo(e2.Path).Length == 400000 && new FileInfo(e3.Path).Length == 400000 && new FileInfo(e4.Path).Length == 400000);
+});
+
+Test("S9 replaced-but-not-persisted stays honest: batch says persistence pending (file WAS replaced, never 'kept'); journal retained", () =>
+{
+    var data = Path.Combine(tmpRoot, "s9-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id; e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E2"; e2.ParentId = season.Id; e2.Path = BigFile(Path.Combine(showDir, "S01E02.mkv"), 400000);
+    var children = new List<BaseItem> { e1, e2 };
+    var reg = new FailAfterSave(data) { FailFrom = 2 }; // 1st Save = pre-swap intent (ok), 2nd = post-swap commit (fails)
+    var env = MakeEnv(item: season, data: data, reg: reg, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(c => c.Id == g) : null;
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString());
+    Check("S9 first child: archived + pending reported separately", a == 1 && pp.Count == 1 && pp[0].Contains("E1"), "a=" + a + " pp=" + string.Join("|", pp));
+    Check("S9 pending wording honest (replaced, NOT kept, recovery)", pp.Count == 1 && pp[0].Contains("replaced") && pp[0].Contains("NOT kept") && pp[0].Contains("recovery"), string.Join(" | ", pp));
+    Check("S9 pending file really is a stub on disk", StubFormat.Inspect(e1.Path).IsConfirmedStub && new FileInfo(e1.Path).Length < 400000);
+    Check("S9 second child pre-swap failure stays untouched + honest", fl.Count == 1 && fl[0].Contains("E2") && fl[0].Contains("untouched") && new FileInfo(e2.Path).Length == 400000 && !StubFormat.Inspect(e2.Path).IsConfirmedStub, string.Join(" | ", fl));
+    Check("S9 journal retained for recovery", Directory.GetFiles(data, "journal*").Length > 0);
+    var data2 = Path.Combine(tmpRoot, "s9b-" + Guid.NewGuid().ToString("N"));
+    var reg2 = new FailAfterSave(data2) { FailFrom = 2 };
+    var mv = MovieFile(BigFile(Path.Combine(data2, "T", "T.mkv"), 400000));
+    var env2 = MakeEnv(item: mv, data: data2, reg: reg2);
+    var (ok, msg) = env2.Svc.StubItemCoreForUser(mv, env2.User.Id.ToString());
+    Check("S9 single-item core: ok + persist-pending marker + stub on disk", ok && StubService.IsPersistPending(msg) && StubFormat.Inspect(mv.Path).IsConfirmedStub, msg);
+});
+
+// ================= final checks: unarchive search+retry, ambiguity-safe reconcile, journal refusals =================
+Test("U1 unarchive presses the TARGETED Radarr search when configured", () =>
+{
+    var data = Path.Combine(tmpRoot, "u1-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T", "T.mkv"), 400000);
+    var item = MovieFile(pth);
+    var calls = new List<string>();
+    var env = MakeEnv(item: item, data: data, cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; c.TriggerSearchOnUnstub = true; });
+    env.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        var b = req.Content == null ? "" : req.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+        calls.Add(m + " " + q + " " + b);
+        if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[{\"id\":7,\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
+        if (m == "GET" && q.StartsWith("/api/v3/movie/7")) return ArrOk("{\"id\":7,\"monitored\":false}");
+        if (m == "PUT") return ArrOk("{\"id\":7}");
+        if (m == "POST") return ArrOk("{\"id\":1}");
+        return ArrOk("[]");
+    };
+    env.Svc.StubItemCore(item);
+    calls.Clear();
+    var (ok, msg) = env.Svc.UnstubItem(item.Id.ToString(), true);
+    Check("U1 unstub ok", ok, msg);
+    var put = calls.FirstOrDefault(c => c.StartsWith("PUT"));
+    var cmd = calls.FirstOrDefault(c => c.StartsWith("POST"));
+    Check("U1 re-marked monitored", put != null && put.Contains("/api/v3/movie/7") && put.Contains("\"monitored\":true"), put);
+    Check("U1 targeted MoviesSearch with movieIds", cmd != null && cmd.Contains("MoviesSearch") && cmd.Contains("\"movieIds\":[7]"), cmd);
+});
+Test("U2 unarchive presses the TARGETED Sonarr search when configured", () =>
+{
+    var (env, calls, ep) = SonarrEnv(false, c => c.TriggerSearchOnUnstub = true);
+    env.Svc.StubItemCore(ep);
+    calls.Clear();
+    var (ok, msg) = env.Svc.UnstubItem(ep.Id.ToString(), true);
+    Check("U2 unstub ok", ok, msg);
+    var put = calls.FirstOrDefault(c => c.StartsWith("PUT"));
+    var cmd = calls.FirstOrDefault(c => c.StartsWith("POST"));
+    Check("U2 episode re-marked monitored", put != null && put.Contains("/api/v3/episode/11") && put.Contains("\"monitored\":true"), put);
+    Check("U2 targeted EpisodeSearch with episodeIds", cmd != null && cmd.Contains("EpisodeSearch") && cmd.Contains("\"episodeIds\":[11]"), cmd);
+});
+Test("U3 unarchive with failing provider side is retryable (placeholder removal stands, retry re-runs provider)", () =>
+{
+    var data = Path.Combine(tmpRoot, "u3-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T", "T.mkv"), 400000);
+    var item = MovieFile(pth);
+    var puts = 0;
+    var failNextPut = false;
+    var env = MakeEnv(item: item, data: data, cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; });
+    env.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[{\"id\":7,\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
+        if (m == "GET" && q.StartsWith("/api/v3/movie/7")) return ArrOk("{\"id\":7,\"monitored\":false}");
+        if (m == "PUT") { puts++; if (failNextPut) { failNextPut = false; return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.InternalServerError); } return ArrOk("{\"id\":7}"); }
+        return ArrOk("[]");
+    };
+    env.Svc.StubItemCore(item); // stub-time unmonitor PUT succeeds (UnmonitorOnStub default)
+    failNextPut = true;          // simulated outage: the NEXT put (the unarchive re-mark) fails
+    var (ok1, msg1) = env.Svc.UnstubItem(item.Id.ToString(), true);
+    Check("U3 removal succeeded despite provider failure", ok1 && msg1.Contains("retry"), msg1);
+    Check("U3 state awaits restoration", env.Reg.FindByItem(item.Id.ToString()).State == "awaiting-restoration");
+    var (ok2, msg2) = env.Svc.UnstubItem(item.Id.ToString(), true); // retry once the outage is over
+    Check("U3 retry accepted", ok2, msg2);
+    Check("U3 retry re-marked monitored", puts >= 2);
+});
+Test("U4 unarchive retry recognizes a real file that landed meanwhile (no restart)", () =>
+{
+    var data = Path.Combine(tmpRoot, "u4-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T", "T.mkv"), 400000);
+    var item = MovieFile(pth);
+    var env = MakeEnv(item: item, data: data);
+    env.Svc.StubItemCore(item);
+    env.Svc.UnstubItem(item.Id.ToString(), false);
+    File.WriteAllBytes(pth, new byte[400000]); // provider/manual restore lands
+    var (ok, msg) = env.Svc.UnstubItem(item.Id.ToString(), true); // retry call notices it
+    Check("U4 retry reports restoration", ok && msg.Contains("restored"), msg);
+    Check("U4 state restored + markers cleared", env.Reg.FindByItem(item.Id.ToString()).State == "restored" && item.Name == "T", item.Name);
+});
+Test("U5 unarchive default: re-mark only, never a search", () =>
+{
+    var (env, calls, ep) = SonarrEnv(false);
+    env.Svc.StubItemCore(ep);
+    calls.Clear();
+    env.Svc.UnstubItem(ep.Id.ToString(), true);
+    Check("U5 targeted search pressed by default", calls.Any(c => c.StartsWith("POST")), string.Join(" | ", calls));
+    var (env2, calls2, ep2) = SonarrEnv(false, c => c.TriggerSearchOnUnstub = false);
+    env2.Svc.StubItemCore(ep2);
+    calls2.Clear();
+    env2.Svc.UnstubItem(ep2.Id.ToString(), true);
+    Check("U5 explicit off = re-mark only, no search", !calls2.Any(c => c.StartsWith("POST")), string.Join(" | ", calls2));
+});
+Test("A1 ambiguous/unreadable file at the path is NEVER treated as restored", () =>
+{
+    var data = Path.Combine(tmpRoot, "a1-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T.mkv"), 400000);
+    var item = MovieFile(pth);
+    var env = MakeEnv(item: item, data: data);
+    env.Svc.StubItemCore(item);
+    env.Svc.UnstubItem(item.Id.ToString(), false);
+    // small unsigned file: StubFormat calls it Ambiguous (could be a legit short video,
+    // could be a partially written download) - not a verified restoration
+    File.WriteAllBytes(pth, new byte[1000]);
+    env.Svc.Reconcile();
+    Check("A1 awaiting state kept on ambiguous file", env.Reg.FindByItem(item.Id.ToString()).State == "awaiting-restoration");
+    Check("A1 markers kept on ambiguous file", item.Name.EndsWith(" [Archived]"), item.Name);
+    // and a stubbed entry with an ambiguous file stays stubbed, never "restored"/"missing"
+    var data2 = Path.Combine(tmpRoot, "a1b-" + Guid.NewGuid().ToString("N"));
+    var pth2 = BigFile(Path.Combine(data2, "T.mkv"), 400000);
+    var item2 = MovieFile(pth2);
+    var env2 = MakeEnv(item: item2, data: data2);
+    env2.Svc.StubItemCore(item2);
+    File.WriteAllBytes(pth2, new byte[1000]); // somehow replaced by an unsigned small file
+    env2.Svc.Reconcile();
+    Check("A1b stubbed + ambiguous stays stubbed", env2.Reg.FindByItem(item2.Id.ToString()).State == "stubbed");
+});
+Test("A2 restoration markers clear WITHOUT a restart (reconcile on demand)", () =>
+{
+    var data = Path.Combine(tmpRoot, "a2-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T", "T.mkv"), 400000);
+    var item = MovieFile(pth);
+    var env = MakeEnv(item: item, data: data);
+    env.Svc.StubItemCore(item);
+    env.Svc.PurgeItem(item.Id.ToString());
+    env.Svc.Reacquire(item.Id.ToString());
+    File.WriteAllBytes(pth, new byte[400000]); // provider delivers
+    env.Svc.Reconcile();                      // same instance - no restart anywhere
+    Check("A2 restored on demand", env.Reg.FindByItem(item.Id.ToString()).State == "restored");
+    Check("A2 markers cleared on demand", item.Name == "T" && !item.Overview.StartsWith(StubService.OverviewNotice), item.Name);
+});
+Test("A3 dashboard List reconciles first (fresh view, markers clear on refresh)", () =>
+{
+    var data = Path.Combine(tmpRoot, "a3-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T", "T.mkv"), 400000);
+    var item = MovieFile(pth);
+    var env = MakeEnv(item: item, data: data);
+    env.Svc.StubItemCore(item);
+    env.Svc.UnstubItem(item.Id.ToString(), false);
+    File.WriteAllBytes(pth, new byte[400000]);
+    var ctl = new StubController(env.Svc, env.Reg, LoggerFor<StubController>());
+    var res = ctl.List();
+    // ActionResult<T> is invariant: the controller's Ok(...) comes back WRAPPED in an
+    // ActionResult<object> (compiler-inserted op_Implicit) - unwrap to assert the payload
+    // ActionResult<T> is invariant: Ok(...) comes back wrapped (Result field carries the
+    // ObjectResult; Value is the T payload) - unwrap before asserting
+    var wrapped = res as Microsoft.AspNetCore.Mvc.ActionResult<object>;
+    object inner = res;
+    if (wrapped != null)
+        foreach (var f in wrapped.GetType().GetFields(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public))
+            if (f.GetValue(wrapped) is Microsoft.AspNetCore.Mvc.IActionResult ir) { inner = ir; break; }
+    Check("A3 list ok", inner is Microsoft.AspNetCore.Mvc.OkObjectResult, inner?.GetType().FullName ?? "null");
+    Check("A3 list reconciled: restored", env.Reg.FindByItem(item.Id.ToString()).State == "restored");
+    Check("A3 list reconciled: markers cleared", item.Name == "T", item.Name);
+});
+Test("J4 journal mutations refuse locked-out state (no fresh journal written)", () =>
+{
+    var data = Path.Combine(tmpRoot, "j4-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    File.WriteAllText(Path.Combine(data, "journal.json"), "{ broken");
+    StubJournal.Load(data, out _); // quarantines + locks
+    Check("J4 locked out", StubJournal.IsLockedOut(data));
+    Check("J4 Upsert refused", !StubJournal.Upsert(data, new JournalEntry { OpId = "opZ" }));
+    Check("J4 no fresh journal after refused Upsert", !File.Exists(Path.Combine(data, "journal.json")));
+    StubJournal.Remove(data, "opZ");
+    Check("J4 no fresh journal after refused Remove", !File.Exists(Path.Combine(data, "journal.json")));
+});
+Test("J5 journal Write quarantines a corrupt existing file instead of overwriting it", () =>
+{
+    var data = Path.Combine(tmpRoot, "j5-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var jf = Path.Combine(data, "journal.json");
+    File.WriteAllText(jf, "[{\"OpId\":\"opKeep\", broken");
+    Check("J5 Write refused on corrupt existing", !StubJournal.Write(data, new List<JournalEntry> { new JournalEntry { OpId = "opNew" } }));
+    Check("J5 corrupt bytes preserved", Directory.GetFiles(data, "journal.json.corrupt-*").Length == 1 && File.ReadAllText(Directory.GetFiles(data, "journal.json.corrupt-*")[0]).Contains("opKeep"));
+    Check("J5 lockout set by the mutation itself", StubJournal.IsLockedOut(data));
+    Check("J5 nothing overwritten", !File.Exists(jf));
+});
+Test("H17 dashboard exposes unarchive search toggle + retry button", () =>
+{
+    var d = AppContext.BaseDirectory; string html = null;
+    for (var i = 0; i < 6 && d != null; i++) { var c = Path.Combine(d, "Configuration", "configPage.html"); if (File.Exists(c)) { html = File.ReadAllText(c); break; } d = Path.GetDirectoryName(d); }
+    Check("H17 page found", html != null);
+    Check("H17 TriggerSearchOnUnstub checkbox", html != null && html.Contains("name=\"TriggerSearchOnUnstub\""));
+    Check("H17 retry button for awaiting-restoration", html != null && html.Contains("Retry unarchive") && html.Contains("awaiting-restoration"));
+});
+
+Directory.Delete(tmpRoot, true);
+Test("H18 13-style username NameIdentifier still resolves the caller (no fall-through delete)", () =>
+{
+    var item = MovieFile(BigFile(Path.Combine(MakeEnv().Data, "h18.mkv"), 400000));
+    var e2 = MakeEnv(item: item);
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id, nameIdOnly: true);
+    var v = Evaluate(e2.Svc, http, item.Id.ToString());
+    Check("H18 Stub verdict", v.Kind == "Stub", v.Kind + " " + v.Message);
+});
+Test("H19 unknown username in NameIdentifier falls through (core 401/404 as without Archive on Delete)", () =>
+{
+    var item = MovieFile(BigFile(Path.Combine(MakeEnv().Data, "h19.mkv"), 400000));
+    var e2 = MakeEnv(item: item);
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id, userName: "ghost", nameIdOnly: true);
+    var v = Evaluate(e2.Svc, http, item.Id.ToString());
+    Check("H19 NotApplicable", v.Kind == "NotApplicable", v.Kind);
+    Check("H19 file intact", File.Exists(item.Path));
+});
+// ---- ARCHIVED picture badge (StubBadge) ----
+{
+    var df = Path.Combine(Path.GetTempPath(), "aod-badge-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(df);
+    var id = Guid.NewGuid().ToString("N");
+    byte[] src;
+    using (var b = new SkiaSharp.SKBitmap(200, 120))
+    {
+        b.Erase(SkiaSharp.SKColors.Blue);
+        using var img = SkiaSharp.SKImage.FromBitmap(b);
+        using var d = img.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+        src = d.ToArray();
+    }
+    byte[] badged = StubBadge.Composite(src);
+    Check("badge: png composite encodes", badged.Length > 0 && badged[0] == 0x89 && badged[1] == 0x50);
+    using (var orig = SkiaSharp.SKBitmap.Decode(src))
+    using (var res = SkiaSharp.SKBitmap.Decode(badged))
+    {
+        Check("badge: dims preserved", res != null && res.Width == orig.Width && res.Height == orig.Height);
+        // the veil darkens the WHOLE picture: blue 255 -> ~165 everywhere outside the pill
+        var veiledBlue = (int)Math.Round(255 * (1 - StubBadge.VeilAlpha / 255.0));
+        var corner = res.GetPixel(orig.Width - 6, orig.Height - 6);
+        var topleft = res.GetPixel(6, 6);
+        Check("badge: veil darkens the surround (corners included)", corner.Red < 60 && corner.Blue > veiledBlue - 25 && corner.Blue < veiledBlue + 25 && topleft.Blue > veiledBlue - 25 && topleft.Blue < veiledBlue + 25, "corner B=" + corner.Blue + " topleft B=" + topleft.Blue + " veiled~" + veiledBlue);
+        // pill at the exact CENTER: dark fill over the veiled picture + white glyphs
+        var darkSeen = 0; var whiteSeen = 0;
+        for (var x = orig.Width / 2 - 70; x <= orig.Width / 2 + 70; x += 2)
+            for (var y = orig.Height / 2 - 14; y <= orig.Height / 2 + 14; y += 2)
+            {
+                var px = res.GetPixel(x, y);
+                if (px.Red < 80 && px.Green < 80 && px.Blue < 80) darkSeen++;
+                if (px.Red > 200 && px.Green > 200 && px.Blue > 200) whiteSeen++;
+            }
+        Check("badge: dark pill painted at the center", darkSeen > 20, "dark=" + darkSeen);
+        Check("badge: white ARCHIVED text painted", whiteSeen > 5, "white=" + whiteSeen);
+        // the old bottom-right spot is veiled background only - the badge moved to the center
+        var oldSpot = res.GetPixel(orig.Width - 12, orig.Height - 12);
+        Check("badge: no pill at the old bottom-right spot", oldSpot.Blue > veiledBlue - 25 && oldSpot.Blue < veiledBlue + 25, "spot B=" + oldSpot.Blue);
+    }
+    byte[] srcJpg;
+    using (var b = new SkiaSharp.SKBitmap(64, 48))
+    {
+        b.Erase(SkiaSharp.SKColors.Red);
+        using var img = SkiaSharp.SKImage.FromBitmap(b);
+        using var d = img.Encode(SkiaSharp.SKEncodedImageFormat.Jpeg, 90);
+        srcJpg = d.ToArray();
+    }
+    var badgedJpg = StubBadge.Composite(srcJpg);
+    Check("badge: jpeg stays jpeg", badgedJpg.Length > 3 && badgedJpg[0] == 0xFF && badgedJpg[1] == 0xD8);
+    var threw = false;
+    try { StubBadge.Composite(new byte[] { 1, 2, 3, 4, 5 }); } catch { threw = true; }
+    Check("badge: garbage input refused", threw);
+    Check("badge: IsBadgePath discriminates",
+        StubBadge.IsBadgePath(df, StubBadge.BadgePathFor(df, id, "Primary", false)) &&
+        !StubBadge.IsBadgePath(df, StubBadge.OrigPath(df, id, "Primary")) &&
+        !StubBadge.IsBadgePath(df, @"M:\Movies\x\y.mkv") &&
+        !StubBadge.IsBadgePath(null, StubBadge.BadgePathFor(df, id, "Primary", false)));
+    Check("badge: path helpers live under data folder",
+        StubBadge.ImagesFolder(df, id).StartsWith(Path.GetFullPath(Path.Combine(df, "images")), StringComparison.OrdinalIgnoreCase) &&
+        StubBadge.ManifestPath(df, id).EndsWith("manifest.json", StringComparison.Ordinal));
+    var entries = new List<StubBadgeManifestEntry> { new() { Type = "Primary", OrigPath = @"M:\a\b.jpg", BadgePath = StubBadge.BadgePathFor(df, id, "Primary", true) } };
+    var round = Newtonsoft.Json.JsonConvert.DeserializeObject<List<StubBadgeManifestEntry>>(Newtonsoft.Json.JsonConvert.SerializeObject(entries));
+    Check("badge: manifest round-trips", round.Count == 1 && round[0].Type == "Primary" && round[0].OrigPath == @"M:\a\b.jpg" && round[0].BadgePath == entries[0].BadgePath);
+    try { Directory.Delete(df, true); } catch { }
+}
+
+// ================= optional Seerr integration (pure decision helpers) =================
+
+Test("Seerr: status names + requestable rules (entity truth: only blocklisted refuses)", () =>
+{
+    Check("seerr: status names", SeerrClient.StatusName(1) == "unknown" && SeerrClient.StatusName(2) == "pending" && SeerrClient.StatusName(3) == "processing" && SeerrClient.StatusName(4) == "partially available" && SeerrClient.StatusName(5) == "available" && SeerrClient.StatusName(6) == "blocklisted" && SeerrClient.StatusName(7) == "deleted" && SeerrClient.StatusName(99) == "status 99");
+    // server/entity/MediaRequest.ts: BLOCKLISTED -> 403; UNKNOWN/DELETED are re-armed
+    // to PENDING by the request itself; AVAILABLE accepts re-requests (live-proven: 201).
+    Check("seerr: requestable = every status except blocklisted", SeerrClient.IsRequestable(SeerrClient.MediaUnknown) && SeerrClient.IsRequestable(SeerrClient.MediaPending) && SeerrClient.IsRequestable(SeerrClient.MediaProcessing) && SeerrClient.IsRequestable(SeerrClient.MediaPartiallyAvailable) && SeerrClient.IsRequestable(SeerrClient.MediaAvailable) && !SeerrClient.IsRequestable(SeerrClient.MediaBlocklisted) && SeerrClient.IsRequestable(SeerrClient.MediaDeleted));
+    Check("seerr: fail closed on missing/out-of-range status", !SeerrClient.IsRequestable(null) && !SeerrClient.IsRequestable(0) && !SeerrClient.IsRequestable(99));
+});
+
+Test("Seerr: live-request detection never duplicates", () =>
+{
+    List<Newtonsoft.Json.Linq.JObject> Ls(params string[] js) => js.Select(x => Newtonsoft.Json.Linq.JObject.Parse(x)).ToList();
+    Check("seerr: no requests = no live request", !SeerrClient.HasLiveRequest(null) && !SeerrClient.HasLiveRequest(Ls()));
+    Check("seerr: pending/approved count as live", SeerrClient.HasLiveRequest(Ls("{\"status\":1}")) && SeerrClient.HasLiveRequest(Ls("{\"status\":2}")));
+    Check("seerr: declined/finished/completed do not (a completed past request never blocks a new one)", !SeerrClient.HasLiveRequest(Ls("{\"status\":3}")) && !SeerrClient.HasLiveRequest(Ls("{\"status\":3}", "{\"status\":4}")) && !SeerrClient.HasLiveRequest(Ls("{\"status\":5}")));
+    Check("seerr: missing status counts as live (fail closed)", SeerrClient.HasLiveRequest(Ls("{}")));
+});
+
+Test("Seerr: id normalization + url resolution order", () =>
+{
+    Check("seerr: jellyfin id normalized (dashes, case)", SeerrClient.NormJellyfinId("A530D7F9-B804-6E22-AB13-A110BDD74B50") == "a530d7f9b8046e22ab13a110bdd74b50" && SeerrClient.NormJellyfinId(null) == "" && SeerrClient.NormJellyfinId("  ") == "");
+    Check("seerr: explicit config beats moonfin hint", SeerrClient.ResolveSeerrUrl("http://cfg:1", "http://hint:2", true) == "http://cfg:1");
+    Check("seerr: hint used only when moonfin seerr enabled", SeerrClient.ResolveSeerrUrl("", "http://hint:2", true) == "http://hint:2" && SeerrClient.ResolveSeerrUrl("  ", "http://hint:2", false) == null);
+    Check("seerr: nothing resolvable = null", SeerrClient.ResolveSeerrUrl("", null, true) == null && SeerrClient.ResolveSeerrUrl(null, "  ", true) == null);
+});
+
+Test("Seerr: moonfin hint read is best effort, never throws", () =>
+{
+    var hintDir = Path.Combine(Path.GetTempPath(), "aod-seerr-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(hintDir);
+    var hintFile = Path.Combine(hintDir, "Moonfin.Server.xml");
+    File.WriteAllText(hintFile, "<PluginConfiguration><SeerrUrl>http://127.0.0.1:5055</SeerrUrl><SeerrEnabled>true</SeerrEnabled></PluginConfiguration>");
+    var (hUrl, hOn) = SeerrClient.ReadMoonfinSeerrHint(new List<string> { Path.Combine(hintDir, "missing.xml"), hintFile });
+    Check("seerr: first existing candidate wins", hUrl == "http://127.0.0.1:5055" && hOn);
+    File.WriteAllText(hintFile, "<PluginConfiguration><SeerrUrl>http://x:9</SeerrUrl><SeerrEnabled>false</SeerrEnabled></PluginConfiguration>");
+    var (hUrl2, hOn2) = SeerrClient.ReadMoonfinSeerrHint(new List<string> { hintFile });
+    Check("seerr: disabled hint keeps url, blocks auto-use", hUrl2 == "http://x:9" && !hOn2 && SeerrClient.ResolveSeerrUrl("", hUrl2, hOn2) == null);
+    File.WriteAllText(hintFile, "not xml at all <<<");
+    var (hUrl3, hOn3) = SeerrClient.ReadMoonfinSeerrHint(new List<string> { hintFile });
+    Check("seerr: garbage hint yields (null,false)", hUrl3 == null && !hOn3);
+    var (hUrl4, hOn4) = SeerrClient.ReadMoonfinSeerrHint(new List<string>());
+    Check("seerr: no candidates yields (null,false)", hUrl4 == null && !hOn4);
+    try { Directory.Delete(hintDir, true); } catch { }
+});
+
+Test("Seerr: config defaults + settings page surface", () =>
+{
+    var sc = new PluginConfiguration();
+    Check("seerr: fully off by default", !sc.SeerrEnabled && sc.SeerrUrl == "" && sc.SeerrApiKey == "");
+    var d = AppContext.BaseDirectory; string html = null;
+    for (var i = 0; i < 6 && d != null; i++) { var c = Path.Combine(d, "Configuration", "configPage.html"); if (File.Exists(c)) { html = File.ReadAllText(c); break; } d = Path.GetDirectoryName(d); }
+    html ??= "";
+    Check("seerr: config page has enable/url/key fields", html.Contains("name=\"SeerrEnabled\"") && html.Contains("name=\"SeerrUrl\"") && html.Contains("name=\"SeerrApiKey\""));
+    Check("seerr: page labels the fallback + no credential scraping", html.Contains("Optional media restoration fallback") && html.Contains("Never reads credentials"));
+    Check("seerr: page covers TV/anime seasons + the whole-season caveat", html.Contains("by <b>SEASON</b>") && html.Contains("re-acquires the <b>ENTIRE season</b>"));
+});
+
+Test("Seerr: unified request payload (Seerr 3.x POST /api/v1/request)", () =>
+{
+    var jo = Newtonsoft.Json.Linq.JObject.Parse(SeerrClient.BuildRequestPayload("293863"));
+    Check("seerr req: mediaType=movie, numeric mediaId, is4k=false",
+        (string)jo["mediaType"] == "movie" && (int)jo["mediaId"] == 293863 && (bool)jo["is4k"] == false);
+    var jo2 = Newtonsoft.Json.Linq.JObject.Parse(SeerrClient.BuildRequestPayload("abc-123"));
+    Check("seerr req: non-numeric id stays a string", (string)jo2["mediaId"] == "abc-123");
+});
+
+// ================= maintenance (service level) =================
+
+Test("badge restore rebuilds missing provider pictures, keeps stash until persisted", () =>
+{
+    foreach (var persistOk in new[] { false, true })
+    {
+        var tag = persistOk ? "persist-ok" : "persist-deferred";
+        var data = Path.Combine(tmpRoot, "b162-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(data);
+        var art = Path.Combine(data, "art.png");
+        using (var b = new SkiaSharp.SKBitmap(200, 120))
+        {
+            b.Erase(SkiaSharp.SKColors.Blue);
+            using var img = SkiaSharp.SKImage.FromBitmap(b);
+            using var d = img.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+            File.WriteAllBytes(art, d.ToArray());
+        }
+        var origBytes = File.ReadAllBytes(art);
+        var movie = MovieFile(BigFile(Path.Combine(data, "f.mkv"), 400000), "Badged");
+        movie.ImageInfos = new[] { new MediaBrowser.Controller.Entities.ItemImageInfo { Path = art, Type = MediaBrowser.Model.Entities.ImageType.Primary, DateModified = DateTime.UtcNow } };
+        var env = MakeEnv(item: movie, data: data, persistResult: persistOk);
+        Check("badge162[" + tag + "] archive ok", env.Svc.StubItemCore(movie).ok);
+        var folder = StubBadge.ImagesFolder(data, movie.Id.ToString());
+        var badge = StubBadge.BadgePathFor(data, movie.Id.ToString(), "Primary", false);
+        var stash = StubBadge.OrigPath(data, movie.Id.ToString(), "Primary");
+        Check("badge162[" + tag + "] badge applied + stash written", File.Exists(badge) && File.Exists(stash) && string.Equals(movie.ImageInfos[0].Path, badge, StringComparison.Ordinal));
+        var (ok1, m1) = env.Svc.UnstubItem(movie.Id.ToString());
+        Check("badge162[" + tag + "] placeholder removed first", ok1 && EntryState(env.Reg, movie.Path) == "awaiting-restoration", m1);
+        File.Delete(art); // provider image gone (cache wiped) - the stash is the only copy
+        BigFile(movie.Path); // the provider brings the real file back
+        var (ok, msg) = env.Svc.UnstubItem(movie.Id.ToString());
+        Check("badge162[" + tag + "] retry restored", ok && (msg ?? "").Contains("restored"), msg);
+        Check("badge162[" + tag + "] provider image rebuilt from stash", File.Exists(art) && File.ReadAllBytes(art).SequenceEqual(origBytes));
+        Check("badge162[" + tag + "] image repointed to provider path", string.Equals(movie.ImageInfos[0].Path, art, StringComparison.Ordinal));
+        if (persistOk) Check("badge162[" + tag + "] stash deleted only after persist", !Directory.Exists(folder));
+        else Check("badge162[" + tag + "] stash KEPT while persist deferred (never delete referenced artwork)", Directory.Exists(folder) && File.Exists(badge) && File.Exists(stash));
+    }
+});
+
+Test("Unstub retry re-runs the Seerr side and never claims false success", () =>
+{
+    var data = Path.Combine(tmpRoot, "s162-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = Path.Combine(data, "await.mkv"); // no file: placeholder already gone
+    var id = Guid.NewGuid().ToString();
+    var reg = new StubRegistry(data);
+    PutEntry(reg, id, pth, "awaiting-restoration", "opS");
+    var env = MakeEnv(item: null, data: data, reg: reg); // Seerr off by default -> no network, deterministic
+    var (ok, msg) = env.Svc.UnstubItem(id);
+    Check("seerr162 no false success when the Seerr side cannot run", !ok && (msg ?? "").Contains("Seerr re-request FAILED") && (msg ?? "").Contains("retry"), msg);
+    Check("seerr162 state untouched by a failed retry", EntryState(reg, pth) == "awaiting-restoration");
+    BigFile(pth); // the provider file lands
+    var (ok2, msg2) = env.Svc.UnstubItem(id);
+    Check("seerr162 real file at the path still wins the retry", ok2 && (msg2 ?? "").Contains("restored"), msg2);
+});
+
+Test("crash recovery shares the per-file lock (never fights an active op)", () =>
+{
+    var data = Path.Combine(tmpRoot, "l162-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = BigFile(Path.Combine(data, "live.mkv"), 200000); // original still in place (crash before the swap)
+    var id = Guid.NewGuid().ToString();
+    var reg = new StubRegistry(data);
+    PutEntry(reg, id, pth, "stubbing", "opL");
+    StubJournal.Upsert(data, new JournalEntry { OpId = "opL", Phase = JournalPhase.Preparing, Action = "stub", ItemId = id, Path = pth, TempPath = pth + ".aod-opL.tmp", CreatedAt = DateTime.UtcNow.ToString("o") });
+    var lk = StubRegistry.PathLock(pth);
+    System.Threading.Monitor.Enter(lk);
+    try
+    {
+        var t = new System.Threading.Thread(() => { _ = MakeEnv(item: null, data: data, reg: reg).Svc; }); // constructor Reconcile must DEFER
+        t.Start();
+        Check("reconcile162 recovery thread finished while the lock was held", t.Join(15000));
+        Check("reconcile162 entry untouched while the file is busy", EntryState(reg, pth) == "stubbing", EntryState(reg, pth) ?? "null");
+        Check("reconcile162 journal kept while the file is busy", StubJournal.Load(data).Count == 1);
+    }
+    finally { System.Threading.Monitor.Exit(lk); }
+    _ = MakeEnv(item: null, data: data, reg: reg).Svc; // lock free: recovery proceeds
+    Check("reconcile162 interrupted archive recovered once free", EntryState(reg, pth) == null, EntryState(reg, pth) ?? "null");
+    Check("reconcile162 journal cleared once free", StubJournal.Load(data).Count == 0);
+});
+
+// ================= consolidated fixes (six regressions) =================
+
+(StubService Svc, bool NextCalled, int Status, object Result) RunFilterDelete(StubService svc, HttpContext http, string method = "DELETE")
+{
+    Helpers.PropSet(http.Request, "Method", method);
+    var f = new StubOnDeleteFilter();
+    var actionCtx = new Microsoft.AspNetCore.Mvc.ActionContext(http, new Microsoft.AspNetCore.Routing.RouteData(), new TestActionDescriptor());
+    var filters = new List<Microsoft.AspNetCore.Mvc.Filters.IFilterMetadata>();
+    var exec = new Microsoft.AspNetCore.Mvc.Filters.ActionExecutingContext(actionCtx, filters, new Dictionary<string, object>(), new TestActionDescriptor());
+    var nextCalled = false;
+    f.OnActionExecutionAsync(exec, () =>
+    {
+        nextCalled = true;
+        return System.Threading.Tasks.Task.FromResult<Microsoft.AspNetCore.Mvc.Filters.ActionExecutedContext>(
+            new Microsoft.AspNetCore.Mvc.Filters.ActionExecutedContext(exec, filters, null));
+    }).GetAwaiter().GetResult();
+    var st = exec.Result is Microsoft.AspNetCore.Mvc.StatusCodeResult sc ? (int)sc.StatusCode
+        : exec.Result is Microsoft.AspNetCore.Mvc.ObjectResult orc ? (orc.StatusCode ?? 200)
+        : exec.Result == null ? 0 : -1;
+    return (svc, nextCalled, st, exec.Result);
+}
+
+Test("filter163 every native delete route variation is intercepted (trailing slash, case, bulk) - disposable media", () =>
+{
+    var data = Path.Combine(tmpRoot, "f163-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    (int status, bool nextCalled, bool stubbed, string pth) Case(string urlPath, string queryIds = null, string fileName = "x.mkv", string method = "DELETE", Action<PluginConfiguration> extra = null)
+    {
+        var d = Path.Combine(data, Guid.NewGuid().ToString("N")); Directory.CreateDirectory(d);
+        var pth = BigFile(Path.Combine(d, fileName), 400000);
+        var mv = MovieFile(pth, "Case");
+        var e2 = MakeEnv(item: mv, data: d, cfg: c => { c.StubOnDelete = true; extra?.Invoke(c); }, persistResult: true);
+        var http = MakeHttpContext(e2.Svc, urlPath.Replace("{id}", mv.Id.ToString()), method, queryIds, userId: e2.User.Id);
+        var r = RunFilterDelete(e2.Svc, http, method);
+        return (r.Status, r.NextCalled, StubFormat.Inspect(pth).IsConfirmedStub, pth);
+    }
+    var c1 = Case("/Items/{id}");
+    Check("filter163 plain route intercepted (204, stubbed, no fall-through)", c1.status == 204 && c1.stubbed && !c1.nextCalled, "st=" + c1.status);
+    var c2 = Case("/Items/{id}/");
+    Check("filter163 TRAILING SLASH intercepted (live-verified native route variation)", c2.status == 204 && c2.stubbed && !c2.nextCalled, "st=" + c2.status);
+    var c3 = Case("/items/{id}/");
+    Check("filter163 lowercase + slash intercepted", c3.status == 204 && c3.stubbed && !c3.nextCalled, "st=" + c3.status);
+    var id4 = Guid.NewGuid().ToString();
+    var d4 = Path.Combine(data, "bulk"); Directory.CreateDirectory(d4);
+    var p4 = BigFile(Path.Combine(d4, "b.mkv"), 400000);
+    var m4 = MovieFile(p4, "Bulk");
+    var e4 = MakeEnv(item: m4, data: d4, cfg: c => c.StubOnDelete = true, persistResult: true);
+    var h4 = MakeHttpContext(e4.Svc, "/Items/", "DELETE", m4.Id.ToString(), userId: e4.User.Id);
+    var r4 = RunFilterDelete(e4.Svc, h4);
+    Check("filter163 bulk DELETE /Items/?ids= intercepted", r4.Status == 204 && !r4.NextCalled && StubFormat.Inspect(p4).IsConfirmedStub, "st=" + r4.Status);
+    var c5 = Case("/Items/{id}", fileName: "get.mkv", method: "GET");
+    Check("filter163 non-DELETE passes through untouched", c5.nextCalled && c5.status == 0 && !c5.stubbed);
+});
+
+Test("fs163 File.Exists==false never greenlights native deletion; uncertainty fails closed", () =>
+{
+    var data = Path.Combine(tmpRoot, "fs163-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = BigFile(Path.Combine(data, "real.mkv"), 400000);
+    Check("fs163 real probe: file -> Exists", ArchiveFileProbe.ProbeReal(pth) == ArchiveFileState.Exists);
+    Check("fs163 real probe: absent file -> VerifiedMissing", ArchiveFileProbe.ProbeReal(Path.Combine(data, "nope.mkv")) == ArchiveFileState.VerifiedMissing);
+    Check("fs163 real probe: directory -> VerifiedMissing", ArchiveFileProbe.ProbeReal(data) == ArchiveFileState.VerifiedMissing);
+    var unc = Path.Combine(data, "unc.mkv");
+    var mv = MovieFile(BigFile(unc, 400000), "Unc");
+    var env = MakeEnv(item: mv, data: data);
+    ArchiveFileProbe.TestSeam = p => p.Contains("unc.mkv") ? ArchiveFileState.Uncertain : ArchiveFileProbe.ProbeReal(p);
+    try
+    {
+        var http = MakeHttpContext(env.Svc, "/Items/", "DELETE", mv.Id.ToString(), userId: env.User.Id);
+        var v = Evaluate(env.Svc, http, mv.Id.ToString());
+        Check("fs163 uncertain storage -> delete REFUSED (Indeterminate)", v.Kind == "Indeterminate" && (v.Message ?? "").Contains("uncertain"), v.Kind + " " + v.Message);
+        Check("fs163 uncertain blocks the whole bulk", BulkBlocked(env.Svc, http).Contains(mv.Id.ToString()));
+    }
+    finally { ArchiveFileProbe.TestSeam = null; }
+    Check("fs163 uncertain never touched the file", File.Exists(unc) && !StubFormat.Inspect(unc).IsConfirmedStub);
+    var mv2 = MovieFile(Path.Combine(data, "gone-dir", "x.mkv"), "Gone"); // parent absent: confirmed absence
+    var env2 = MakeEnv(item: mv2, data: data);
+    var http2 = MakeHttpContext(env2.Svc, "/Items/" + mv2.Id, "DELETE", userId: env2.User.Id);
+    var v2 = Evaluate(env2.Svc, http2, mv2.Id.ToString());
+    Check("fs163 confirmed absence still falls through (record-only delete)", v2.Kind == "NotApplicable", v2.Kind);
+    Check("fs163 absence does not block the bulk", !BulkBlocked(env2.Svc, http2).Contains(mv2.Id.ToString()));
+});
+
+Test("reconcile163 recovery acts on FRESH state, never a stale snapshot (reload under the lock)", () =>
+{
+    var data = Path.Combine(tmpRoot, "rc163-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = Path.Combine(data, "live.mkv"); // original in place (crash before the swap)
+    var id = Guid.NewGuid().ToString();
+    var reg = new StubRegistry(data);
+    PutEntry(reg, id, pth, "stubbing", "opR");
+    StubJournal.Upsert(data, new JournalEntry { OpId = "opR", Phase = JournalPhase.Preparing, Action = "stub", ItemId = id, Path = pth, TempPath = pth + ".aod-opR.tmp", CreatedAt = DateTime.UtcNow.ToString("o") });
+    var lk = StubRegistry.PathLock(pth);
+    System.Threading.Monitor.Enter(lk);
+    try
+    {
+        var t = new System.Threading.Thread(() => { _ = MakeEnv(item: null, data: data, reg: reg).Svc; }); // must DEFER (busy)
+        t.Start();
+        // while recovery waits, the concurrent op COMPLETES: swap done, state stubbed, journal resolved
+        WriteStub(pth, "opR");
+        reg.Mutate(id, x => x.State = "stubbed");
+        reg.Save();
+        StubJournal.Remove(data, "opR");
+        Check("reconcile163 recovery thread finished while the lock was held", t.Join(15000));
+    }
+    finally { System.Threading.Monitor.Exit(lk); }
+    _ = MakeEnv(item: null, data: data, reg: reg).Svc; // lock free: recovery runs on the reloaded state
+    Check("reconcile163 healthy stubbed entry SURVIVES the stale 'stubbing' window", EntryState(reg, pth) == "stubbed", EntryState(reg, pth) ?? "null");
+    Check("reconcile163 stub file intact", StubFormat.Inspect(pth).IsConfirmedStub);
+    Check("reconcile163 journal stays clean", StubJournal.Load(data).Count == 0);
+});
+
+Test("playback163 restoration commits defer under the per-file lock (no unlocked mutate race)", () =>
+{
+    var data = Path.Combine(tmpRoot, "pb163-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = Path.Combine(data, "m.mkv");
+    WriteStub(pth, "opP"); // stub at construction: the ctor Reconcile keeps the entry stubbed
+    var id = Guid.NewGuid().ToString();
+    var item = new FakeMovie { Id = Guid.Parse(id), Name = "M [Archived]", Path = pth, Overview = StubService.OverviewNotice + " history" };
+    var reg = new StubRegistry(data);
+    PutEntry(reg, id, pth, "stubbed", "opP");
+    var env = MakeEnv(item: item, data: data, reg: reg, cfg: c => c.RestoreOnPlayback = true);
+    BigFile(pth); // a real file lands back at the path AFTER reconciliation ran
+    var lk = StubRegistry.PathLock(pth);
+    System.Threading.Monitor.Enter(lk);
+    try
+    {
+        // the busy attempt must come from ANOTHER thread - Monitor locks are reentrant
+        (bool ok, string msg) res = (true, null);
+        var t = new System.Threading.Thread(() => res = env.Svc.RequestRestorationOnPlayback(item, env.User.Id));
+        t.Start();
+        Check("playback163 busy attempt finished while the lock was held", t.Join(15000));
+        Check("playback163 busy path DEFERS instead of mutating unlocked", !res.ok && (res.msg ?? "").Contains("deferred"), res.msg);
+        Check("playback163 state untouched while busy", EntryState(reg, pth) == "stubbed", EntryState(reg, pth) ?? "null");
+        Check("playback163 markers untouched while busy", item.Name.EndsWith(" [Archived]", StringComparison.Ordinal));
+    }
+    finally { System.Threading.Monitor.Exit(lk); }
+    var (ok2, msg2) = env.Svc.RequestRestorationOnPlayback(item, env.User.Id);
+    Check("playback163 proceeds once the path is free", ok2 && (msg2 ?? "").Contains("already at the path"), msg2);
+    Check("playback163 restored + markers cleared", EntryState(reg, pth) == "restored" && item.Name == "M" && !item.Overview.StartsWith(StubService.OverviewNotice, StringComparison.Ordinal));
+    // Unstub retry branch: same defer-while-busy contract (no new MakeEnv - no Reconcile between)
+    var pth2 = Path.Combine(data, "m2.mkv");
+    var id2 = Guid.NewGuid().ToString();
+    PutEntry(reg, id2, pth2, "awaiting-restoration", "opP2");
+    BigFile(pth2);
+    var lk2 = StubRegistry.PathLock(pth2);
+    System.Threading.Monitor.Enter(lk2);
+    try
+    {
+        (bool ok, string msg) res = (true, null);
+        var t = new System.Threading.Thread(() => res = env.Svc.UnstubItem(id2));
+        t.Start();
+        Check("playback163 busy unstub attempt finished while the lock was held", t.Join(15000));
+        Check("playback163 unstub retry DEFERS while the path is busy", !res.ok && (res.msg ?? "").Contains("being worked on"), res.msg);
+        Check("playback163 retry state untouched while busy", EntryState(reg, pth2) == "awaiting-restoration");
+    }
+    finally { System.Threading.Monitor.Exit(lk2); }
+    var (ok4, msg4) = env.Svc.UnstubItem(id2);
+    Check("playback163 retry restored once free", ok4 && (msg4 ?? "").Contains("restored"), msg4);
+});
+
+Test("identity163a stale Radarr id is never trusted - the Seerr retry picks the VERIFIED provider", () =>
+{
+    var data = Path.Combine(tmpRoot, "id163-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = Path.Combine(data, "await.mkv"); // no file: placeholder already gone (retry pass)
+    var id = Guid.NewGuid().ToString();
+    var reg = new StubRegistry(data);
+    reg.Put(new StubEntry { ItemId = id, Title = "M", Path = pth, State = "awaiting-restoration", OpId = "opI", Kind = "movie", RadarrMovieId = 99, StubbedAt = DateTime.UtcNow.ToString("o") });
+    reg.Save();
+    var movie = new FakeMovie { Id = Guid.Parse(id), Name = "M", Path = pth };
+    movie.ProviderIds = new Dictionary<string, string> { ["Tmdb"] = "293863" };
+    var env = MakeEnv(item: movie, data: data, reg: reg, cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; c.SeerrEnabled = true; c.SeerrUrl = "http://seerr.test"; c.SeerrApiKey = "sk"; });
+    var calls = new List<string>();
+    env.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        calls.Add(m + " " + q);
+        if (m == "GET" && q.StartsWith("/api/v3/movie/99")) return ArrOk("{\"id\":99,\"path\":\"C:/elsewhere\",\"movieFile\":{\"path\":\"C:/elsewhere/other.mkv\"}}");
+        if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[]");
+        if (m == "PUT") return ArrOk("{\"id\":99}");
+        return ArrOk("[]");
+    };
+    var seerrCalls = new List<string>();
+    env.Svc.SeerrClientFactory = (u, k) =>
+    {
+        var c = new SeerrClient(u, k);
+        c.Sender = req =>
+        {
+            seerrCalls.Add(req.Method + " " + req.RequestUri.PathAndQuery);
+            if (req.Method == System.Net.Http.HttpMethod.Get) return ArrOk("{\"title\":\"M\",\"mediaInfo\":{\"status\":4,\"requests\":[]}}");
+            return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.Created);
+        };
+        return c;
+    };
+    var (ok, msg) = env.Svc.UnstubItem(id);
+    Check("identity163a stale Radarr movie never re-marked (no PUT)", !calls.Any(c => c.StartsWith("PUT")), string.Join(" | ", calls));
+    Check("identity163a Seerr re-request ran instead of the stale match", seerrCalls.Any(c => c.StartsWith("POST /api/v1/request")), string.Join(" | ", seerrCalls));
+    Check("identity163a honest success via Seerr", ok && (msg ?? "").Contains("Seerr"), msg);
+    // same stale match, Seerr DISABLED/unreachable: honest failure, never the stale-id success
+    env.Svc.SeerrClientFactory = null;
+    var (ok3, msg3) = env.Svc.UnstubItem(id);
+    Check("identity163a no-provider retry stays honest (Seerr off)", !ok3 && (msg3 ?? "").Contains("FAILED"), msg3);
+    Check("identity163a state untouched by failed retries", EntryState(reg, pth) == "awaiting-restoration");
+});
+
+Test("identity163b Sonarr verifies the EXACT episode; stale matches refuse everywhere (unstub/reacquire/play)", () =>
+{
+    var data = Path.Combine(tmpRoot, "id163b-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var spath = Path.Combine(showDir, "S01E02.mkv");
+    var folder = showDir.Replace('\\', '/');
+    // episode 11 verifies as the right SERIES + numbers, but its FILE moved under the id
+    var epJson = "{\"id\":11,\"monitored\":false,\"seasonNumber\":1,\"episodeNumber\":2,\"series\":{\"id\":7,\"path\":\"" + folder + "\"},\"episodeFileId\":21}";
+    var calls = new List<string>();
+    Func<System.Net.Http.HttpRequestMessage, System.Net.Http.HttpResponseMessage> handler = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        calls.Add(m + " " + q);
+        if (m == "GET" && q.StartsWith("/api/v3/episode/11")) return ArrOk(epJson);
+        if (m == "GET" && q.StartsWith("/api/v3/episodefile/21")) return ArrOk("{\"id\":21,\"path\":\"C:/other/S01E02.mkv\"}"); // NOT the recorded file
+        if (m == "GET" && q.StartsWith("/api/v3/series?")) return ArrOk("[{\"id\":7,\"path\":\"" + folder + "\"}]");
+        if (m == "GET" && q.StartsWith("/api/v3/episode?")) return ArrOk("[{\"id\":11,\"seasonNumber\":1,\"episodeNumber\":2,\"episodeFileId\":21}]");
+        if (m == "PUT") return ArrOk("{\"id\":11}");
+        return ArrOk("[]");
+    };
+    // (c) unstub retry: episode file moved -> no re-mark, honest failure
+    var idc = Guid.NewGuid().ToString();
+    var reg = new StubRegistry(data);
+    reg.Put(new StubEntry { ItemId = idc, Title = "E", Path = spath, State = "awaiting-restoration", OpId = "opC", Kind = "episode", SonarrSeriesId = 7, SonarrEpisodeIds = "11", StubbedAt = DateTime.UtcNow.ToString("o") });
+    reg.Save();
+    var epItem = new FakeEpisode { Id = Guid.Parse(idc), Name = "E [Archived]", Path = spath, ParentIndexNumber = 1, IndexNumber = 2 };
+    var env = MakeEnv(item: epItem, data: data, reg: reg, cfg: c => { c.StubEpisodes = true; c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; });
+    env.Svc.Sender = handler;
+    var (okc, msgc) = env.Svc.UnstubItem(idc);
+    Check("identity163c moved episode file -> never re-marked", !okc && !calls.Any(c => c.StartsWith("PUT")), msgc);
+    Check("identity163c honest failure, state untouched (episode retries report the unavailable Seerr side, like movies)", (msgc ?? "").Contains("Seerr re-request FAILED") && EntryState(reg, spath) == "awaiting-restoration", msgc);
+    // (d) Reacquire with a stale MOVIE match: NOT accepted, state preserved, no writes
+    calls.Clear();
+    var idd = Guid.NewGuid().ToString();
+    reg.Put(new StubEntry { ItemId = idd, Title = "M", Path = Path.Combine(data, "m.mkv"), State = "deleted", OpId = "opD", Kind = "movie", RadarrMovieId = 99, StubbedAt = DateTime.UtcNow.AddHours(-2).ToString("o"), DeletedAt = DateTime.UtcNow.AddHours(-1).ToString("o") });
+    reg.Save();
+    var envR = MakeEnv(item: null, data: data, reg: reg, cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; });
+    envR.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        calls.Add(m + " " + q);
+        if (m == "GET" && q.StartsWith("/api/v3/movie/99")) return ArrOk("{\"id\":99,\"path\":\"C:/elsewhere\",\"movieFile\":{\"path\":\"C:/elsewhere/other.mkv\"}}");
+        if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[]");
+        if (m == "PUT") return ArrOk("{\"id\":99}");
+        return ArrOk("[]");
+    };
+    var (okd, msgd) = envR.Svc.Reacquire(idd);
+    Check("identity163d reacquire stale movie -> NOT accepted", !okd && (msgd ?? "").Contains("NOT accepted"), msgd);
+    Check("identity163d state preserved, no writes", reg.FindByItem(idd).State == "deleted" && !calls.Any(c => c.StartsWith("PUT") || c.StartsWith("POST")));
+    // (e) play-to-restore on the stale episode: stub stays, nothing pressed
+    calls.Clear();
+    var ide = Guid.NewGuid().ToString();
+    reg.Put(new StubEntry { ItemId = ide, Title = "E2", Path = spath, State = "stubbed", OpId = "opE", Kind = "episode", SonarrSeriesId = 7, SonarrEpisodeIds = "11", StubbedAt = DateTime.UtcNow.ToString("o") });
+    reg.Save();
+    WriteStub(spath, "opE");
+    var env2 = MakeEnv(item: epItem, data: data, reg: reg, cfg: c => { c.StubEpisodes = true; c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; c.RestoreOnPlayback = true; });
+    env2.Svc.Sender = handler;
+    var (oke, msge) = env2.Svc.RequestRestorationOnPlayback(epItem, env2.User.Id);
+    Check("identity163e play on stale episode -> refused, stub intact", !oke && File.Exists(spath) && EntryState(reg, spath) == "stubbed" && !calls.Any(c => c.StartsWith("PUT")), msge);
+});
+
+Test("badge163 partial artwork is never deleted; deferred cleanup retries until it sticks", () =>
+{
+    var data = Path.Combine(tmpRoot, "bg163-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var art = Path.Combine(data, "art.png");
+    using (var b = new SkiaSharp.SKBitmap(200, 120))
+    {
+        b.Erase(SkiaSharp.SKColors.Blue);
+        using var img = SkiaSharp.SKImage.FromBitmap(b);
+        using var d = img.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+        File.WriteAllBytes(art, d.ToArray());
+    }
+    var origBytes = File.ReadAllBytes(art);
+    // TWO ImageInfos on the SAME provider file: a partial restore (one repointed, one left)
+    // is exactly how still-referenced artwork used to die with the folder.
+    var movie = MovieFile(BigFile(Path.Combine(data, "f.mkv"), 400000), "Dup");
+    movie.ImageInfos = new[]
+    {
+        new MediaBrowser.Controller.Entities.ItemImageInfo { Path = art, Type = MediaBrowser.Model.Entities.ImageType.Primary, DateModified = DateTime.UtcNow },
+        new MediaBrowser.Controller.Entities.ItemImageInfo { Path = art, Type = MediaBrowser.Model.Entities.ImageType.Primary, DateModified = DateTime.UtcNow }
+    };
+    var env = MakeEnv(item: movie, data: data, persistResult: true);
+    Check("badge163 archive ok", env.Svc.StubItemCore(movie).ok);
+    var folder = StubBadge.ImagesFolder(data, movie.Id.ToString());
+    var badge = StubBadge.BadgePathFor(data, movie.Id.ToString(), "Primary", false);
+    Check("badge163 BOTH infos badged", movie.ImageInfos.All(x => string.Equals(x.Path, badge, StringComparison.Ordinal)));
+    var (ok1, m1) = env.Svc.UnstubItem(movie.Id.ToString());
+    Check("badge163 placeholder removed", ok1 && EntryState(env.Reg, movie.Path) == "awaiting-restoration", m1);
+    BigFile(movie.Path);
+    var (ok, msg) = env.Svc.UnstubItem(movie.Id.ToString());
+    Check("badge163 retry restored", ok && (msg ?? "").Contains("restored"), msg);
+    Check("badge163 EVERY referencing ImageInfo repointed (partial-restore bug)", movie.ImageInfos.All(x => string.Equals(x.Path, art, StringComparison.Ordinal) && File.Exists(art)));
+    Check("badge163 stash bytes preserved", File.ReadAllBytes(art).SequenceEqual(origBytes));
+    Check("badge163 folder deleted only after full repoint + persist", !Directory.Exists(folder));
+    // deferred persist: flag set, stash kept, and the NEXT pass (reconcile) retries until it sticks
+    var data2 = Path.Combine(tmpRoot, "bg163b-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data2);
+    var art2 = Path.Combine(data2, "art.png");
+    File.WriteAllBytes(art2, origBytes);
+    var movie2 = MovieFile(BigFile(Path.Combine(data2, "f.mkv"), 400000), "Dup2");
+    movie2.ImageInfos = new[] { new MediaBrowser.Controller.Entities.ItemImageInfo { Path = art2, Type = MediaBrowser.Model.Entities.ImageType.Primary, DateModified = DateTime.UtcNow } };
+    var reg2 = new StubRegistry(data2);
+    var env2 = MakeEnv(item: movie2, data: data2, reg: reg2, persistResult: false);
+    Check("badge163b archive ok (persist deferred)", env2.Svc.StubItemCore(movie2).ok);
+    env2.Svc.UnstubItem(movie2.Id.ToString());
+    BigFile(movie2.Path);
+    var (okr, msgr) = env2.Svc.UnstubItem(movie2.Id.ToString());
+    Check("badge163b retry restored", okr && (msgr ?? "").Contains("restored"), msgr);
+    Check("badge163b cleanup flagged PENDING (deferred persist)", reg2.FindByItem(movie2.Id.ToString()).MarkersPending);
+    Check("badge163b stash KEPT while pending", Directory.Exists(StubBadge.ImagesFolder(data2, movie2.Id.ToString())));
+    var env3 = MakeEnv(item: movie2, data: data2, reg: reg2, persistResult: true); // ctor Reconcile = the retry pass
+    Check("badge163b retry pass cleared the pending flag", !reg2.FindByItem(movie2.Id.ToString()).MarkersPending);
+    Check("badge163b retry pass deleted the folder once persisted", !Directory.Exists(StubBadge.ImagesFolder(data2, movie2.Id.ToString())));
+});
+
+Test("badge163c deferred-cleanup retry is re-entrancy guarded (ItemUpdated fires INLINE from the persist)", () =>
+{
+    var data = Path.Combine(tmpRoot, "bg163c-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var art = Path.Combine(data, "art.png");
+    using (var b = new SkiaSharp.SKBitmap(200, 120))
+    {
+        b.Erase(SkiaSharp.SKColors.Blue);
+        using var img = SkiaSharp.SKImage.FromBitmap(b);
+        using var d = img.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+        File.WriteAllBytes(art, d.ToArray());
+    }
+    var movie = MovieFile(BigFile(Path.Combine(data, "f.mkv"), 400000), "Re");
+    movie.ImageInfos = new[] { new MediaBrowser.Controller.Entities.ItemImageInfo { Path = art, Type = MediaBrowser.Model.Entities.ImageType.Primary, DateModified = DateTime.UtcNow } };
+    var reg = new StubRegistry(data);
+    EventHandler<ItemChangeEventArgs> captured = null;
+    Func<MethodInfo, object[], object> libCap = (m, a) =>
+    {
+        if (m.Name == "add_ItemUpdated") { captured = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetItemList") return new List<BaseItem> { movie };
+        if (m.Name == "GetItemById") return a[0] is Guid g && g == movie.Id ? movie : null;
+        return null;
+    };
+    var env = MakeEnv(item: movie, data: data, reg: reg, libOverride: libCap,
+        svcFactory: (l, u2, us, rg, se, lg) => new EventFiringStubService(l, u2, us, rg, se, lg));
+    Check("badge163c archive ok", env.Svc.StubItemCore(movie).ok);
+    env.Svc.UnstubItem(movie.Id.ToString()); // placeholder removed -> awaiting
+    BigFile(movie.Path); // real file back
+    var (okr, msgr) = env.Svc.UnstubItem(movie.Id.ToString()); // retry strip: persist deferred -> flag set
+    Check("badge163c retry restored (persist deferred)", okr && (msgr ?? "").Contains("restored"), msgr);
+    Check("badge163c pending flag set", reg.FindByItem(movie.Id.ToString()).MarkersPending);
+    // Jellyfin raises ItemUpdated INLINE from the persist: wire exactly that chain -
+    // every persist re-raises the captured handler, so an unguarded retry recurses
+    // without bound (stack overflow). Guarded, all of it stays shallow.
+    var svc0 = (EventFiringStubService)env.Svc;
+    svc0.OnPersist = it => captured?.Invoke(null, new ItemChangeEventArgs { Item = it }); // from now on every persist re-raises the handler, exactly like Jellyfin
+    captured?.Invoke(null, new ItemChangeEventArgs { Item = movie }); // handler -> StripMarkers -> persist -> INLINE event -> handler -> guard must hold
+    captured?.Invoke(null, new ItemChangeEventArgs { Item = movie });
+    var svc = (EventFiringStubService)env.Svc;
+    Check("badge163c guard held: persist count bounded (no recursion)", svc.PersistCount <= 8, "persists=" + svc.PersistCount);
+    Check("badge163c still pending + stash kept (persist keeps deferring)", reg.FindByItem(movie.Id.ToString()).MarkersPending && Directory.Exists(StubBadge.ImagesFolder(data, movie.Id.ToString())));
+});
+
+Test("badge163d pending cleanup resolves when the item leaves the library (no forever-bookkeeping)", () =>
+{
+    var data = Path.Combine(tmpRoot, "bg163d-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var art = Path.Combine(data, "art.png");
+    using (var b = new SkiaSharp.SKBitmap(200, 120))
+    {
+        b.Erase(SkiaSharp.SKColors.Blue);
+        using var img = SkiaSharp.SKImage.FromBitmap(b);
+        using var d = img.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+        File.WriteAllBytes(art, d.ToArray());
+    }
+    var movie = MovieFile(BigFile(Path.Combine(data, "f.mkv"), 400000), "V");
+    movie.ImageInfos = new[] { new MediaBrowser.Controller.Entities.ItemImageInfo { Path = art, Type = MediaBrowser.Model.Entities.ImageType.Primary, DateModified = DateTime.UtcNow } };
+    var reg = new StubRegistry(data);
+    var env = MakeEnv(item: movie, data: data, reg: reg, persistResult: false);
+    Check("badge163d archive ok", env.Svc.StubItemCore(movie).ok);
+    env.Svc.UnstubItem(movie.Id.ToString());
+    BigFile(movie.Path);
+    var (okr, msgr) = env.Svc.UnstubItem(movie.Id.ToString());
+    Check("badge163d restored, cleanup pending, stash kept", okr && reg.FindByItem(movie.Id.ToString()).MarkersPending && Directory.Exists(StubBadge.ImagesFolder(data, movie.Id.ToString())), msgr);
+    // item gone from the library: the reconcile sweep must clear the flag and drop the
+    // stash instead of bookkeeping forever
+    var env2 = MakeEnv(item: null, data: data, reg: reg, persistResult: true);
+    _ = env2.Svc;
+    Check("badge163d vanished item: flag cleared", !reg.FindByItem(movie.Id.ToString()).MarkersPending);
+    Check("badge163d vanished item: stash dropped", !Directory.Exists(StubBadge.ImagesFolder(data, movie.Id.ToString())));
+});
+
+// ================= corrections (three regressions) =================
+
+Test("fs164 disconnected storage is never a confirmed absence (probe + native-delete protection)", () =>
+{
+    var data = Path.Combine(tmpRoot, "fs164-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    // (a) real probe: DirectoryNotFoundException alone proves NOTHING - an unmapped
+    // drive / offline share answers it for every path beneath. Windows: an unreachable
+    // UNC root. POSIX: a directory WITHOUT execute permission answers EACCES for every
+    // path beneath - the same fail-closed shape.
+    var deadDir = Path.Combine(data, "dead-164");
+    Directory.CreateDirectory(deadDir);
+    if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(deadDir, UnixFileMode.UserRead);
+    var unres = OperatingSystem.IsWindows() ? "\\\\aod-no-such-share-164\\folder\\f.mkv" : Path.Combine(deadDir, "f.mkv");
+    var st = ArchiveFileProbe.ProbeReal(unres);
+    Check("fs164 unresolvable root -> NOT VerifiedMissing", st != ArchiveFileState.VerifiedMissing, st.ToString());
+    // controls: a reachable tree still answers confirmed absence (no over-refusal)
+    Check("fs164 reachable tree, absent dir leaf -> VerifiedMissing", ArchiveFileProbe.ProbeReal(Path.Combine(data, "no-such-dir-164", "f.mkv")) == ArchiveFileState.VerifiedMissing);
+    Check("fs164 reachable, absent file -> VerifiedMissing", ArchiveFileProbe.ProbeReal(Path.Combine(data, "nope-164.mkv")) == ArchiveFileState.VerifiedMissing);
+    // (b) native-delete protection: a covered delete on the disconnected path is REFUSED
+    // (never falls through to a native delete) and blocks the whole bulk
+    var uncRoot = OperatingSystem.IsWindows() ? "\\\\aod-no-such-share-164\\share" : deadDir; // server + SHARE: a bare server root is not a directory
+    var uncItem = MovieFile(Path.Combine(uncRoot, "f.mkv"), "Unc164");
+    var env = MakeEnv(item: uncItem, data: data, libOverride: (m, a) =>
+    {
+        // the disconnected root must count as a covered library for the scope gate -
+        // everything else behaves like the default fake
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data, uncRoot } } };
+        if (m.Name == "GetItemList") return new List<BaseItem> { uncItem };
+        if (m.Name == "GetItemById") return a[0] is Guid g && g == uncItem.Id ? uncItem : null;
+        return null;
+    });
+    var http = MakeHttpContext(env.Svc, "/Items/", "DELETE", uncItem.Id.ToString(), userId: env.User.Id);
+    var v = Evaluate(env.Svc, http, uncItem.Id.ToString());
+    Check("fs164 disconnected path -> delete REFUSED (Indeterminate)", v.Kind == "Indeterminate" && (v.Message ?? "").Contains("uncertain"), v.Kind + " " + v.Message);
+    Check("fs164 disconnected path blocks the whole bulk", BulkBlocked(env.Svc, http).Contains(uncItem.Id.ToString()));
+    if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(deadDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+});
+
+Test("identity164 Sonarr without a file record stays restorable (stable identity); Radarr fallback never bypasses strict identity", () =>
+{
+    var data = Path.Combine(tmpRoot, "id164-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var spath = Path.Combine(showDir, "S01E02.mkv");
+    var folder = showDir.Replace('\\', '/');
+    var calls = new List<string>();
+    // (a) Sonarr DROPPED the episode-file record: series + numbers still verify ->
+    // restoration stays possible (stable identity, never the numeric id alone)
+    var epJson = "{\"id\":11,\"monitored\":false,\"seasonNumber\":1,\"episodeNumber\":2,\"series\":{\"id\":7,\"path\":\"" + folder + "\"}}";
+    var listJson = "[{\"id\":11,\"seasonNumber\":1,\"episodeNumber\":2}]";
+    // (b) same shape but the provider's numbers disagree -> NOT this episode anywhere
+    var epWrong = "{\"id\":11,\"monitored\":false,\"seasonNumber\":2,\"episodeNumber\":5,\"series\":{\"id\":7,\"path\":\"" + folder + "\"}}";
+    var listWrong = "[{\"id\":12,\"seasonNumber\":1,\"episodeNumber\":3}]";
+    bool wrong = false;
+    Func<System.Net.Http.HttpRequestMessage, System.Net.Http.HttpResponseMessage> handler = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        calls.Add(m + " " + q);
+        if (m == "GET" && q.StartsWith("/api/v3/episode/11")) return ArrOk(wrong ? epWrong : epJson);
+        if (m == "GET" && q.StartsWith("/api/v3/series?")) return ArrOk("[{\"id\":7,\"path\":\"" + folder + "\"}]");
+        if (m == "GET" && q.StartsWith("/api/v3/episode?")) return ArrOk(wrong ? listWrong : listJson);
+        if (m == "PUT") return ArrOk("{\"id\":11}");
+        return ArrOk("[]");
+    };
+    var reg = new StubRegistry(data);
+    var ida = Guid.NewGuid().ToString();
+    reg.Put(new StubEntry { ItemId = ida, Title = "E", Path = spath, State = "awaiting-restoration", OpId = "opA", Kind = "episode", SonarrSeriesId = 7, SonarrEpisodeIds = "11", StubbedAt = DateTime.UtcNow.ToString("o") });
+    reg.Save();
+    var epItem = new FakeEpisode { Id = Guid.Parse(ida), Name = "E [Archived]", Path = spath, ParentIndexNumber = 1, IndexNumber = 2 };
+    var env = MakeEnv(item: epItem, data: data, reg: reg, cfg: c => { c.StubEpisodes = true; c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; });
+    env.Svc.Sender = handler;
+    var (oka, msgr) = env.Svc.UnstubItem(ida);
+    Check("identity164a Sonarr dropped the file record -> re-request STILL RUNS (series+episode identity)", oka && calls.Any(c => c.StartsWith("PUT")), msgr);
+    Check("identity164a state stays awaiting (file not back yet)", reg.FindByItem(ida).State == "awaiting-restoration", reg.FindByItem(ida).State);
+    // (b) numbers disagree under the stored id AND no matching episode anywhere -> refuse
+    calls.Clear(); wrong = true;
+    var idb = Guid.NewGuid().ToString();
+    reg.Put(new StubEntry { ItemId = idb, Title = "E2", Path = spath, State = "awaiting-restoration", OpId = "opB", Kind = "episode", SonarrSeriesId = 7, SonarrEpisodeIds = "11", StubbedAt = DateTime.UtcNow.ToString("o") });
+    reg.Save();
+    var epItem2 = new FakeEpisode { Id = Guid.Parse(idb), Name = "E2 [Archived]", Path = spath, ParentIndexNumber = 1, IndexNumber = 2 };
+    var env2 = MakeEnv(item: epItem2, data: data, reg: reg, cfg: c => { c.StubEpisodes = true; c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; });
+    env2.Svc.Sender = handler;
+    var (okb, msgb) = env2.Svc.UnstubItem(idb);
+    Check("identity164b numbers disagree -> refused, no writes, state untouched", !okb && !calls.Any(c => c.StartsWith("PUT")) && reg.FindByItem(idb).State == "awaiting-restoration", msgb);
+    // (c) Radarr fallback must NEVER bypass a failed strict identity: stored id stale
+    // AND the folder fallback finds a movie whose OWN file sits elsewhere in that
+    // folder (competing) -> ambiguity -> refuse, no action on the wrong movie
+    calls.Clear(); wrong = false;
+    var movDir = Path.Combine(data, "Movies"); Directory.CreateDirectory(movDir);
+    var mp = Path.Combine(movDir, "m.mkv");
+    var mfolder = movDir.Replace('\\', '/');
+    var idc2 = Guid.NewGuid().ToString();
+    reg.Put(new StubEntry { ItemId = idc2, Title = "M", Path = mp, State = "awaiting-restoration", OpId = "opC", Kind = "movie", RadarrMovieId = 39, StubbedAt = DateTime.UtcNow.AddHours(-2).ToString("o") });
+    reg.Save();
+    var envR = MakeEnv(item: null, data: data, reg: reg, cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; });
+    envR.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        calls.Add(m + " " + q);
+        if (m == "GET" && q.StartsWith("/api/v3/movie/39")) return ArrOk("{\"id\":39,\"path\":\"C:/elsewhere\",\"movieFile\":{\"path\":\"C:/elsewhere/other.mkv\"}}");
+        if (m == "GET" && q.StartsWith("/api/v3/movie/40")) return ArrOk("{\"id\":40,\"path\":\"" + mfolder + "\",\"movieFile\":{\"path\":\"" + mfolder + "/other.mkv\"}}");
+        if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[{\"id\":40,\"path\":\"" + mfolder + "\",\"movieFile\":{\"path\":\"" + mfolder + "/other.mkv\"}}]");
+        if (m == "PUT") return ArrOk("{\"id\":40}");
+        return ArrOk("[]");
+    };
+    var (okc, msgc) = envR.Svc.UnstubItem(idc2);
+    Check("identity164c competing folder file -> fallback refuses (no bypass)", !okc && !calls.Any(c => c.StartsWith("PUT") || c.StartsWith("POST")), msgc);
+    Check("identity164c state + stored id untouched", reg.FindByItem(idc2).State == "awaiting-restoration" && reg.FindByItem(idc2).RadarrMovieId == 39);
+    // (d) control: the folder movie WITHOUT its own file is the legit fallback match
+    calls.Clear();
+    var idd2 = Guid.NewGuid().ToString();
+    reg.Put(new StubEntry { ItemId = idd2, Title = "M2", Path = mp, State = "awaiting-restoration", OpId = "opD", Kind = "movie", RadarrMovieId = 39, StubbedAt = DateTime.UtcNow.AddHours(-2).ToString("o") });
+    reg.Save();
+    envR.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        calls.Add(m + " " + q);
+        if (m == "GET" && q.StartsWith("/api/v3/movie/39")) return ArrOk("{\"id\":39,\"path\":\"C:/elsewhere\",\"movieFile\":{\"path\":\"C:/elsewhere/other.mkv\"}}");
+        if (m == "GET" && q.StartsWith("/api/v3/movie/41")) return ArrOk("{\"id\":41,\"path\":\"" + mfolder + "\"}");
+        if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[{\"id\":41,\"path\":\"" + mfolder + "\"}]");
+        if (m == "PUT") return ArrOk("{\"id\":41}");
+        return ArrOk("[]");
+    };
+    var (okd, msgd) = envR.Svc.UnstubItem(idd2);
+    Check("identity164d file-less folder movie -> fallback resolves + re-marks", okd && calls.Any(c => c.StartsWith("PUT /api/v3/movie/41")), msgd);
+});
+
+Test("badge164 pending survives a FAILED folder cleanup until it actually completes", () =>
+{
+    var data = Path.Combine(tmpRoot, "bg164-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var art = Path.Combine(data, "art.png");
+    using (var b = new SkiaSharp.SKBitmap(200, 120))
+    {
+        b.Erase(SkiaSharp.SKColors.Blue);
+        using var img = SkiaSharp.SKImage.FromBitmap(b);
+        using var d = img.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+        File.WriteAllBytes(art, d.ToArray());
+    }
+    var movie = MovieFile(BigFile(Path.Combine(data, "f.mkv"), 400000), "Lock");
+    movie.ImageInfos = new[] { new MediaBrowser.Controller.Entities.ItemImageInfo { Path = art, Type = MediaBrowser.Model.Entities.ImageType.Primary, DateModified = DateTime.UtcNow } };
+    var reg = new StubRegistry(data);
+    var env = MakeEnv(item: movie, data: data, reg: reg, persistResult: true);
+    Check("badge164 archive ok", env.Svc.StubItemCore(movie).ok);
+    var folder = StubBadge.ImagesFolder(data, movie.Id.ToString());
+    env.Svc.UnstubItem(movie.Id.ToString()); // placeholder removed
+    BigFile(movie.Path);
+    // lock one stash file: the persist SUCCEEDS but the folder delete cannot complete
+    var locked = Directory.GetFiles(folder).First();
+    var win164 = OperatingSystem.IsWindows();
+    // Windows: the read-only attribute blocks the delete. POSIX: strip WRITE from the
+    // stash folder (unlink inside a non-writable dir fails) - same incomplete cleanup.
+    if (win164) File.SetAttributes(locked, FileAttributes.ReadOnly);
+    else File.SetUnixFileMode(folder, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+    var (okr, msgr) = env.Svc.UnstubItem(movie.Id.ToString());
+    Check("badge164 persist ok but cleanup FAILED -> flag KEPT", okr && reg.FindByItem(movie.Id.ToString()).MarkersPending, msgr);
+    Check("badge164 stash kept while cleanup incomplete", Directory.Exists(folder));
+    if (win164) File.SetAttributes(locked, FileAttributes.Normal);
+    else File.SetUnixFileMode(folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    var env2 = MakeEnv(item: movie, data: data, reg: reg, persistResult: true); // ctor Reconcile = retry pass
+    var after = reg.FindByItem(movie.Id.ToString());
+    Check("badge164 cleanup completed -> flag cleared", after != null && !after.MarkersPending);
+    Check("badge164 stash gone once cleanup completed", !Directory.Exists(folder));
+});
+
+// ================= delete semantics (second-delete purge) + watched default =================
+// Disposable-media smoke coverage: every block below writes REAL files under tmpRoot
+// (BigFile/WriteStub), swaps them through the real archive/purge code and checks the disk.
+
+Test("PD165a one batch request never archives AND purges the same file (duplicate ids deduped)", () =>
+{
+    var data = Path.Combine(tmpRoot, "pd165a-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = BigFile(Path.Combine(data, "x.mkv"), 400000);
+    var item = MovieFile(pth);
+    var e2 = MakeEnv(item: item, data: data);
+    var id = item.Id.ToString();
+    var h = MakeHttpContext(e2.Svc, "/Items", "DELETE", queryIds: id + "," + id, userId: e2.User.Id);
+    Check("PD165a both occurrences blocked into the batch", BulkBlocked(e2.Svc, h).Count == 2);
+    var v1 = Evaluate(e2.Svc, h, id);
+    Check("PD165a first occurrence -> Stub", v1.Kind == "Stub", v1.Kind);
+    var (ok1, m1) = e2.Svc.StubItemCoreForUser(item, e2.User.Id.ToString());
+    Check("PD165a archived", ok1, m1);
+    var v2 = Evaluate(e2.Svc, h, id);
+    Check("PD165a second occurrence sees the fresh stub", v2.Kind == "Purge", v2.Kind);
+    Check("PD165a same path -> regular-selection batch KEEPS it (never archive+purge one file in one request)", v2.Path == v1.Path);
+    Check("PD165a file still the stub, entry still stubbed", StubFormat.Inspect(pth).IsConfirmedStub && EntryState(e2.Reg, pth) == "stubbed");
+});
+
+Test("PD165b bulk selection with a verified stub purges it (tombstoned, honest)", () =>
+{
+    var data = Path.Combine(tmpRoot, "pd165b-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = Path.Combine(data, "y.mkv");
+    WriteStub(pth, "opB");
+    var item = MovieFile(pth);
+    var e2 = MakeEnv(item: item, data: data);
+    var id = item.Id.ToString();
+    PutEntry(e2.Reg, id, pth, "stubbed", "opB", DateTime.UtcNow.AddHours(-3));
+    var h = MakeHttpContext(e2.Svc, "/Items", "DELETE", queryIds: id, userId: e2.User.Id);
+    Check("PD165b verified stub blocks the bulk (never native)", BulkBlocked(e2.Svc, h).Count == 1);
+    var v = Evaluate(e2.Svc, h, id);
+    Check("PD165b -> Purge verdict", v.Kind == "Purge", v.Kind);
+    var (ok, msg) = e2.Svc.PurgeItemForUser(id, e2.User.Id.ToString());
+    Check("PD165b purged + tombstoned", ok && !File.Exists(pth) && EntryState(e2.Reg, pth) == "deleted", msg);
+});
+
+Test("PD165c restored REAL media is never purged (archive path + service refusal)", () =>
+{
+    var data = Path.Combine(tmpRoot, "pd165c-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = Path.Combine(data, "z.mkv");
+    WriteStub(pth, "opC");
+    var item = MovieFile(pth);
+    var e2 = MakeEnv(item: item, data: data);
+    PutEntry(e2.Reg, item.Id.ToString(), pth, "stubbed", "opC");
+    File.WriteAllBytes(pth, new byte[400000]); // restored: real media at the recorded path
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
+    var v = Evaluate(e2.Svc, http, item.Id.ToString());
+    Check("PD165c real media -> archive path, NEVER purge", v.Kind == "Stub", v.Kind);
+    Check("PD165c real file intact", new FileInfo(pth).Length == 400000);
+    var (ok, msg) = e2.Svc.PurgeItem(item.Id.ToString());
+    Check("PD165c service purge also refuses (not a confirmed stub)", !ok && msg.Contains("not a confirmed placeholder"), msg);
+});
+
+Test("PD165d op-id mismatch (placeholder swapped/foreign) refuses, file kept", () =>
+{
+    var data = Path.Combine(tmpRoot, "pd165d-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = Path.Combine(data, "w.mkv");
+    WriteStub(pth, "opD-file");
+    var item = MovieFile(pth);
+    var e2 = MakeEnv(item: item, data: data);
+    PutEntry(e2.Reg, item.Id.ToString(), pth, "stubbed", "opD-registry");
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
+    var v = Evaluate(e2.Svc, http, item.Id.ToString());
+    Check("PD165d mismatch -> Refused, never purged", v.Kind == "Refused", v.Kind);
+    Check("PD165d file kept", File.Exists(pth));
+});
+
+Test("PD165e orphan placeholder (no registry record) refuses - nothing to tombstone", () =>
+{
+    var data = Path.Combine(tmpRoot, "pd165e-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = Path.Combine(data, "v.mkv");
+    WriteStub(pth, "opE"); // no PutEntry: the registry does not vouch for it
+    var item = MovieFile(pth);
+    var e2 = MakeEnv(item: item, data: data);
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
+    var v = Evaluate(e2.Svc, http, item.Id.ToString());
+    Check("PD165e orphan -> Refused", v.Kind == "Refused", v.Kind);
+    var (ok, _) = e2.Svc.PurgeItem(item.Id.ToString());
+    Check("PD165e purge without a record refuses", !ok);
+});
+
+Test("PD165f legacy placeholder (no op-id in header) stays purgable", () =>
+{
+    var data = Path.Combine(tmpRoot, "pd165f-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = Path.Combine(data, "u.mkv");
+    File.WriteAllBytes(pth, System.Text.Encoding.UTF8.GetBytes(StubFormat.LegacyMagic + "\nlegacy body"));
+    var item = MovieFile(pth);
+    var e2 = MakeEnv(item: item, data: data);
+    PutEntry(e2.Reg, item.Id.ToString(), pth, "stubbed", "opF"); // registry op-id, legacy header has none
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
+    var v = Evaluate(e2.Svc, http, item.Id.ToString());
+    Check("PD165f legacy -> Purge (nothing to mismatch)", v.Kind == "Purge", v.Kind);
+    var (ok, _) = e2.Svc.PurgeItem(item.Id.ToString());
+    Check("PD165f legacy purge ok", ok && !File.Exists(pth));
+});
+
+Test("WD165a default gate OFF: unwatched single delete archives (watched or not)", () =>
+{
+    var data = Path.Combine(tmpRoot, "wd165a-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = BigFile(Path.Combine(data, "m.mkv"), 400000);
+    var item = MovieFile(pth);
+    var e2 = MakeEnv(watched: false, item: item, data: data); // default cfg: RequireWatched off
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
+    var v = Evaluate(e2.Svc, http, item.Id.ToString());
+    Check("WD165a unwatched -> Stub verdict", v.Kind == "Stub", v.Kind);
+    var (ok, _) = e2.Svc.StubItemCoreForUser(item, e2.User.Id.ToString());
+    Check("WD165a unwatched archived", ok && StubFormat.Inspect(pth).IsConfirmedStub);
+});
+
+Test("WD165b season batch archives UNWATCHED episodes by default", () =>
+{
+    var data = Path.Combine(tmpRoot, "wd165b-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E2"; e2.ParentId = season.Id;
+    e2.Path = BigFile(Path.Combine(showDir, "S01E02.mkv"), 400000);
+    var children = new List<BaseItem> { e1, e2 };
+    var env = MakeEnv(watched: false, item: season, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(c => c.Id == g) : null;
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString());
+    Check("WD165b season: 2 unwatched archived, none skipped", a == 2 && al == 0 && sk.Count == 0 && fl.Count == 0 && pp.Count == 0,
+        "a=" + a + " al=" + al + " sk=" + string.Join("|", sk) + " fl=" + string.Join("|", fl));
+});
+
+Test("WD165c series batch archives UNWATCHED episodes by default", () =>
+{
+    var data = Path.Combine(tmpRoot, "wd165c-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show2"); Directory.CreateDirectory(showDir);
+    var series = new FakeSeries(); series.Id = Guid.NewGuid(); series.Name = "Show"; series.Path = showDir;
+    var ep = new FakeEpisode(); ep.Id = Guid.NewGuid(); ep.Name = "S01E01";
+    ep.Path = BigFile(Path.Combine(showDir, "Show", "S01E01.mkv"), 400000);
+    var children = new List<BaseItem> { ep };
+    var env = MakeEnv(watched: false, item: series, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(c => c.Id == g) : null;
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(series, env.User.Id.ToString());
+    Check("WD165c series: 1 unwatched archived, none skipped", a == 1 && al == 0 && sk.Count == 0 && fl.Count == 0 && pp.Count == 0,
+        "a=" + a + " al=" + al + " sk=" + string.Join("|", sk) + " fl=" + string.Join("|", fl));
+});
+
+Test("WD165d default gate OFF: unwatched in a bulk selection is archived", () =>
+{
+    var data = Path.Combine(tmpRoot, "wd165d-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = BigFile(Path.Combine(data, "b.mkv"), 400000);
+    var item = MovieFile(pth);
+    var e2 = MakeEnv(watched: false, item: item, data: data);
+    var h = MakeHttpContext(e2.Svc, "/Items", "DELETE", queryIds: item.Id.ToString(), userId: e2.User.Id);
+    Check("WD165d bulk unwatched -> blocked + Stub", BulkBlocked(e2.Svc, h).Count == 1 && Evaluate(e2.Svc, h, item.Id.ToString()).Kind == "Stub");
+});
+
+Test("WD165e explicit RequireWatched=true still gates season batches (preference preserved)", () =>
+{
+    var data = Path.Combine(tmpRoot, "wd165e-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show3"); Directory.CreateDirectory(showDir);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 3"; season.Path = showDir;
+    var ep = new FakeEpisode(); ep.Id = Guid.NewGuid(); ep.Name = "E1"; ep.ParentId = season.Id;
+    ep.Path = BigFile(Path.Combine(showDir, "S03E01.mkv"), 400000);
+    var children = new List<BaseItem> { ep };
+    var env = MakeEnv(watched: false, item: season, data: data, cfg: c => c.RequireWatched = true, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(c => c.Id == g) : null;
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString());
+    Check("WD165e unwatched episode skipped, nothing archived", a == 0 && al == 0 && fl.Count == 0 && sk.Count == 1 && sk[0].Contains("not watched"),
+        "a=" + a + " sk=" + string.Join("|", sk));
+    Check("WD165e file kept", File.Exists(ep.Path));
+});
+
+// ================= batch mode decided BEFORE any mutation =================
+// Rule: all regular -> archive; mixed -> archive regular, PRESERVE stubs; all archived ->
+// purge eligible stubs. Disposable media throughout (real files under tmpRoot).
+
+Test("BM166a season all-regular -> archive all", () =>
+{
+    var data = Path.Combine(tmpRoot, "bm166a-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E2"; e2.ParentId = season.Id;
+    e2.Path = BigFile(Path.Combine(showDir, "S01E02.mkv"), 400000);
+    var children = new List<BaseItem> { e1, e2 };
+    var env = MakeEnv(item: season, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(c => c.Id == g) : null;
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString());
+    Check("BM166a archived 2, kept 0, purged 0", a == 2 && al == 0 && pu == 0 && sk.Count == 0 && fl.Count == 0 && pp.Count == 0,
+        "a=" + a + " al=" + al + " pu=" + pu + " sk=" + string.Join("|", sk) + " fl=" + string.Join("|", fl));
+    Check("BM166a both stubbed", StubFormat.Inspect(e1.Path).IsConfirmedStub && StubFormat.Inspect(e2.Path).IsConfirmedStub);
+});
+
+Test("BM166b season mixed (regular + archived) -> archive regular, PRESERVE the stub", () =>
+{
+    var data = Path.Combine(tmpRoot, "bm166b-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 2"; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S02E01.mkv"), 400000);
+    var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E2"; e2.ParentId = season.Id;
+    e2.Path = Path.Combine(showDir, "S02E02.mkv");
+    WriteStub(e2.Path, "opB166");
+    var children = new List<BaseItem> { e1, e2 };
+    var env = MakeEnv(item: season, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(c => c.Id == g) : null;
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    PutEntry(env.Reg, e2.Id.ToString(), e2.Path, "stubbed", "opB166");
+    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString());
+    Check("BM166b 1 archived, 1 kept, 0 purged", a == 1 && al == 1 && pu == 0 && fl.Count == 0,
+        "a=" + a + " al=" + al + " pu=" + pu + " fl=" + string.Join("|", fl));
+    Check("BM166b stub preserved on disk + state", StubFormat.Inspect(e2.Path).IsConfirmedStub && EntryState(env.Reg, e2.Path) == "stubbed");
+    Check("BM166b regular now stubbed", StubFormat.Inspect(e1.Path).IsConfirmedStub);
+});
+
+Test("BM166c season all-archived -> purge all eligible stubs (single-container selection)", () =>
+{
+    var data = Path.Combine(tmpRoot, "bm166c-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 3"; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id;
+    e1.Path = Path.Combine(showDir, "S03E01.mkv"); WriteStub(e1.Path, "opC1");
+    var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E2"; e2.ParentId = season.Id;
+    e2.Path = Path.Combine(showDir, "S03E02.mkv"); WriteStub(e2.Path, "opC2");
+    var children = new List<BaseItem> { e1, e2 };
+    var env = MakeEnv(item: season, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(c => c.Id == g) : null;
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    PutEntry(env.Reg, e1.Id.ToString(), e1.Path, "stubbed", "opC1");
+    PutEntry(env.Reg, e2.Id.ToString(), e2.Path, "stubbed", "opC2");
+    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString(), allowPurge: true);
+    Check("BM166c purged 2, archived 0, kept 0", pu == 2 && a == 0 && al == 0 && fl.Count == 0 && sk.Count == 0,
+        "pu=" + pu + " a=" + a + " al=" + al + " fl=" + string.Join("|", fl));
+    Check("BM166c stub files gone", !File.Exists(e1.Path) && !File.Exists(e2.Path));
+    Check("BM166c tombstoned (re-requestable)", EntryState(env.Reg, e1.Path) == "deleted" && EntryState(env.Reg, e2.Path) == "deleted");
+    Check("BM166c season dir preserved", Directory.Exists(showDir));
+});
+
+Test("BM166d bulk mixed -> regular archived, stub KEPT (never purged mid-mixed-batch)", () =>
+{
+    var data = Path.Combine(tmpRoot, "bm166d-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var mv1 = MovieFile(BigFile(Path.Combine(data, "m1.mkv"), 400000), "M1");
+    var mv2 = MovieFile(Path.Combine(data, "m2.mkv"), "M2");
+    WriteStub(mv2.Path, "opD166");
+    var e2 = MakeEnv(item: mv1, data: data, libOverride: (m, a) =>
+        m.Name == "GetItemList" ? (object)new List<BaseItem> { mv1, mv2 }
+        : m.Name == "GetVirtualFolders" ? (object)new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } }
+        : m.Name == "GetItemById" ? (a.Length > 0 && a[0] is Guid g ? (g == mv1.Id ? mv1 : g == mv2.Id ? mv2 : null) : null) : null);
+    PutEntry(e2.Reg, mv2.Id.ToString(), mv2.Path, "stubbed", "opD166");
+    var h = MakeHttpContext(e2.Svc, "/Items", "DELETE", queryIds: mv1.Id + "," + mv2.Id, userId: e2.User.Id);
+    var res = RunBulk(e2.Svc, h, new[] { mv1.Id.ToString(), mv2.Id.ToString() });
+    Check("BM166d honest 200 with KEPT line", BulkStatus(res) == 200 && BulkText(res).Contains("KEPT"), BulkText(res));
+    Check("BM166d regular archived", StubFormat.Inspect(mv1.Path).IsConfirmedStub);
+    Check("BM166d stub preserved (file + state)", StubFormat.Inspect(mv2.Path).IsConfirmedStub && EntryState(e2.Reg, mv2.Path) == "stubbed");
+});
+
+Test("BM166e bulk all-archived -> purge all eligible (clean 204)", () =>
+{
+    var data = Path.Combine(tmpRoot, "bm166e-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var mv1 = MovieFile(Path.Combine(data, "m1.mkv"), "M1"); WriteStub(mv1.Path, "opE1");
+    var mv2 = MovieFile(Path.Combine(data, "m2.mkv"), "M2"); WriteStub(mv2.Path, "opE2");
+    var e2 = MakeEnv(item: mv1, data: data, libOverride: (m, a) =>
+        m.Name == "GetItemList" ? (object)new List<BaseItem> { mv1, mv2 }
+        : m.Name == "GetVirtualFolders" ? (object)new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } }
+        : m.Name == "GetItemById" ? (a.Length > 0 && a[0] is Guid g ? (g == mv1.Id ? mv1 : g == mv2.Id ? mv2 : null) : null) : null);
+    PutEntry(e2.Reg, mv1.Id.ToString(), mv1.Path, "stubbed", "opE1");
+    PutEntry(e2.Reg, mv2.Id.ToString(), mv2.Path, "stubbed", "opE2");
+    var h = MakeHttpContext(e2.Svc, "/Items", "DELETE", queryIds: mv1.Id + "," + mv2.Id, userId: e2.User.Id);
+    var res = RunBulk(e2.Svc, h, new[] { mv1.Id.ToString(), mv2.Id.ToString() });
+    Check("BM166e clean 204", BulkStatus(res) == 204, BulkText(res) + " kind=" + res.GetType().Name);
+    Check("BM166e both purged + tombstoned", !File.Exists(mv1.Path) && !File.Exists(mv2.Path)
+        && EntryState(e2.Reg, mv1.Path) == "deleted" && EntryState(e2.Reg, mv2.Path) == "deleted");
+});
+
+Test("BM166f bulk all-regular -> archive all (clean 204)", () =>
+{
+    var data = Path.Combine(tmpRoot, "bm166f-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var mv1 = MovieFile(BigFile(Path.Combine(data, "m1.mkv"), 400000), "M1");
+    var mv2 = MovieFile(BigFile(Path.Combine(data, "m2.mkv"), 400000), "M2");
+    var e2 = MakeEnv(item: mv1, data: data, libOverride: (m, a) =>
+        m.Name == "GetItemList" ? (object)new List<BaseItem> { mv1, mv2 }
+        : m.Name == "GetVirtualFolders" ? (object)new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } }
+        : m.Name == "GetItemById" ? (a.Length > 0 && a[0] is Guid g ? (g == mv1.Id ? mv1 : g == mv2.Id ? mv2 : null) : null) : null);
+    var h = MakeHttpContext(e2.Svc, "/Items", "DELETE", queryIds: mv1.Id + "," + mv2.Id, userId: e2.User.Id);
+    var res = RunBulk(e2.Svc, h, new[] { mv1.Id.ToString(), mv2.Id.ToString() });
+    Check("BM166f clean 204", BulkStatus(res) == 204, BulkText(res) + " kind=" + res.GetType().Name);
+    Check("BM166f both archived", StubFormat.Inspect(mv1.Path).IsConfirmedStub && StubFormat.Inspect(mv2.Path).IsConfirmedStub
+        && EntryState(e2.Reg, mv1.Path) == "stubbed" && EntryState(e2.Reg, mv2.Path) == "stubbed");
+});
+
+Test("BM166g all-archived selection + unauthorized item -> eligible purged, unauthorized untouched", () =>
+{
+    var data = Path.Combine(tmpRoot, "bm166g-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var mv1 = MovieFile(Path.Combine(data, "m1.mkv"), "M1"); WriteStub(mv1.Path, "opG1");
+    var mv2 = MovieFile(Path.Combine(data, "m2.mkv"), "M2"); WriteStub(mv2.Path, "opG2");
+    mv2.CanDeleteResult = false; // the caller could NOT natively delete mv2
+    var e2 = MakeEnv(item: mv1, data: data, libOverride: (m, a) =>
+        m.Name == "GetItemList" ? (object)new List<BaseItem> { mv1, mv2 }
+        : m.Name == "GetVirtualFolders" ? (object)new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } }
+        : m.Name == "GetItemById" ? (a.Length > 0 && a[0] is Guid g ? (g == mv1.Id ? mv1 : g == mv2.Id ? mv2 : null) : null) : null);
+    PutEntry(e2.Reg, mv1.Id.ToString(), mv1.Path, "stubbed", "opG1");
+    PutEntry(e2.Reg, mv2.Id.ToString(), mv2.Path, "stubbed", "opG2");
+    var h = MakeHttpContext(e2.Svc, "/Items", "DELETE", queryIds: mv1.Id + "," + mv2.Id, userId: e2.User.Id);
+    var res = RunBulk(e2.Svc, h, new[] { mv1.Id.ToString(), mv2.Id.ToString() });
+    Check("BM166g eligible stub purged + tombstoned", !File.Exists(mv1.Path) && EntryState(e2.Reg, mv1.Path) == "deleted");
+    Check("BM166g unauthorized stub untouched", File.Exists(mv2.Path) && EntryState(e2.Reg, mv2.Path) == "stubbed");
+    Check("BM166g honest report of the untouched item", BulkStatus(res) == 200 && BulkText(res).Contains("outside archive scope"), BulkText(res));
+});
+
+Test("BM166h selection with a RESTORED file -> it counts as regular (archive), stub kept", () =>
+{
+    var data = Path.Combine(tmpRoot, "bm166h-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var mv1 = MovieFile(BigFile(Path.Combine(data, "m1.mkv"), 400000), "M1"); // real media back at the path
+    var mv2 = MovieFile(Path.Combine(data, "m2.mkv"), "M2"); WriteStub(mv2.Path, "opH2");
+    var e2 = MakeEnv(item: mv1, data: data, libOverride: (m, a) =>
+        m.Name == "GetItemList" ? (object)new List<BaseItem> { mv1, mv2 }
+        : m.Name == "GetVirtualFolders" ? (object)new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } }
+        : m.Name == "GetItemById" ? (a.Length > 0 && a[0] is Guid g ? (g == mv1.Id ? mv1 : g == mv2.Id ? mv2 : null) : null) : null);
+    PutEntry(e2.Reg, mv1.Id.ToString(), mv1.Path, "awaiting-restoration", "opH1");
+    PutEntry(e2.Reg, mv2.Id.ToString(), mv2.Path, "stubbed", "opH2");
+    var h = MakeHttpContext(e2.Svc, "/Items", "DELETE", queryIds: mv1.Id + "," + mv2.Id, userId: e2.User.Id);
+    var res = RunBulk(e2.Svc, h, new[] { mv1.Id.ToString(), mv2.Id.ToString() });
+    Check("BM166h honest 200 with KEPT line", BulkStatus(res) == 200 && BulkText(res).Contains("KEPT"), BulkText(res));
+    Check("BM166h restored file re-archived (never purged)", StubFormat.Inspect(mv1.Path).IsConfirmedStub && EntryState(e2.Reg, mv1.Path) == "stubbed");
+    Check("BM166h stub preserved", StubFormat.Inspect(mv2.Path).IsConfirmedStub && EntryState(e2.Reg, mv2.Path) == "stubbed");
+});
+
+Test("BM166i all-archived duplicate ids -> purged ONCE, second occurrence deduped", () =>
+{
+    var data = Path.Combine(tmpRoot, "bm166i-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var mv = MovieFile(Path.Combine(data, "m.mkv"), "M"); WriteStub(mv.Path, "opI166");
+    var e2 = MakeEnv(item: mv, data: data);
+    PutEntry(e2.Reg, mv.Id.ToString(), mv.Path, "stubbed", "opI166");
+    var h = MakeHttpContext(e2.Svc, "/Items", "DELETE", queryIds: mv.Id + "," + mv.Id, userId: e2.User.Id);
+    var res = RunBulk(e2.Svc, h, new[] { mv.Id.ToString(), mv.Id.ToString() });
+    Check("BM166i purged once + dedupe reported", !File.Exists(mv.Path) && EntryState(e2.Reg, mv.Path) == "deleted"
+        && BulkStatus(res) == 200 && BulkText(res).Contains("same file already handled"), BulkText(res));
+});
+
+// ================= Seerr fallback extended to TV + anime =================
+// Movies keep the title-level behaviour; episodes (TV/anime) request the SPECIFIC
+// season, deduped season-level, whole-season re-acquisition always stated, placeholder
+// never removed when the season is unverifiable. Disposable media throughout.
+
+Test("SR167p pure: season payload + season-level dedupe", () =>
+{
+    var jo = Newtonsoft.Json.Linq.JObject.Parse(SeerrClient.BuildRequestPayloadTv("1001", 2));
+    Check("SR167p payload: mediaType=tv, numeric mediaId, seasons [2], is4k=false",
+        (string)jo["mediaType"] == "tv" && (int)jo["mediaId"] == 1001 && (int)jo["seasons"][0] == 2 && (bool)jo["is4k"] == false);
+    var jo2 = Newtonsoft.Json.Linq.JObject.Parse(SeerrClient.BuildRequestPayloadTv("abc", 1));
+    Check("SR167p payload: non-numeric id stays a string", (string)jo2["mediaId"] == "abc");
+    List<Newtonsoft.Json.Linq.JObject> Ls(params string[] js) => js.Select(x => Newtonsoft.Json.Linq.JObject.Parse(x)).ToList();
+    Check("SR167p dedupe: no requests / other-season request do not cover season 1",
+        !SeerrClient.HasLiveRequestForSeason(null, 1) && !SeerrClient.HasLiveRequestForSeason(Ls(), 1) && !SeerrClient.HasLiveRequestForSeason(Ls("{\"status\":1,\"seasons\":[2]}"), 1));
+    Check("SR167p dedupe: same-season live request covers; whole-series live request covers; declined never blocks",
+        SeerrClient.HasLiveRequestForSeason(Ls("{\"status\":1,\"seasons\":[1]}"), 1)
+        && SeerrClient.HasLiveRequestForSeason(Ls("{\"seasons\":[1,2]}"), 2)
+        && SeerrClient.HasLiveRequestForSeason(Ls("{}"), 3)
+        && !SeerrClient.HasLiveRequestForSeason(Ls("{\"status\":3,\"seasons\":[1]}"), 1));
+    var seasons = SeerrClient.ParseSeasons(Newtonsoft.Json.Linq.JArray.Parse("[{\"seasonNumber\":1,\"status\":5},{\"seasonNumber\":2},{\"seasonNumber\":6,\"status\":6}]"));
+    Check("SR167p seasons parsed (number + optional status)", seasons.Count == 3 && seasons[0].Number == 1 && seasons[0].Status == 5 && seasons[1].Status == null && seasons[2].Number == 6 && seasons[2].Status == 6);
+    Check("SR167p seasons: garbage/null never throws", SeerrClient.ParseSeasons(null).Count == 0 && SeerrClient.ParseSeasons(Newtonsoft.Json.Linq.JArray.Parse("[\"x\",7]")).Count == 1);
+});
+
+// shared setup for the service-level season tests: stubbed episode + Seerr fake
+void SeerrEpFactory(StubService svc, string tvJson, Func<System.Net.Http.HttpRequestMessage, System.Net.Http.HttpResponseMessage> postHandler, List<string> posts, List<string> bodies)
+{
+    svc.SeerrClientFactory = (u, k) =>
+    {
+        var c = new SeerrClient(u, k);
+        c.Sender = req =>
+        {
+            if (req.Method == System.Net.Http.HttpMethod.Get) return ArrOk(tvJson);
+            posts.Add(req.RequestUri.PathAndQuery);
+            bodies.Add(req.Content.ReadAsStringAsync().GetAwaiter().GetResult());
+            return postHandler(req);
+        };
+        return c;
+    };
+}
+
+(Env Env, FakeEpisode Ep, StubRegistry Reg, string Path) SeerrEpEnv(string data, string seriesName, string tmdb, int? season, string opId, string state = "stubbed", bool writeStub = true, Action<PluginConfiguration> extra = null)
+{
+    Directory.CreateDirectory(data);
+    var showDir = Path.Combine(data, seriesName); Directory.CreateDirectory(showDir);
+    var pth = Path.Combine(showDir, (season == null ? "S00" : "S0" + season) + "E01.mkv");
+    if (writeStub) WriteStub(pth, opId);
+    var series = new FakeSeries { Id = Guid.NewGuid(), Name = seriesName };
+    series.ProviderIds = new Dictionary<string, string> { ["Tmdb"] = tmdb };
+    var seasonItem = new FakeSeason { Id = Guid.NewGuid(), ParentId = series.Id };
+    var ep = new FakeEpisode { Id = Guid.NewGuid(), Name = "E1", ParentId = seasonItem.Id, IndexNumber = 1, ParentIndexNumber = season, Path = pth };
+    var reg = new StubRegistry(data);
+    reg.Put(new StubEntry { ItemId = ep.Id.ToString(), Title = seriesName + " - S01E01", Path = pth, State = state, OpId = opId, Kind = "episode", SeriesName = seriesName, EpisodeText = "S01E01", StubbedAt = DateTime.UtcNow.ToString("o") });
+    reg.Save();
+    var env = MakeEnv(item: ep, data: data, reg: reg, cfg: c => { c.RestoreOnPlayback = true; c.SeerrEnabled = true; c.SeerrUrl = "http://seerr.test"; c.SeerrApiKey = "sk"; extra?.Invoke(c); },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "GetItemList") return new List<BaseItem> { ep }; // the item-type-filtered wrapper (UnstubItem resolves opItem through it)
+            if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == ep.Id ? (BaseItem)ep : g == seasonItem.Id ? seasonItem : g == series.Id ? series : null) : null;
+            if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+            { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+            return null;
+        });
+    return (env, ep, reg, pth);
+}
+System.Net.Http.HttpResponseMessage SeerrCreated(System.Net.Http.HttpRequestMessage req) =>
+    new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.Created);
+
+Test("SR167a episode play + no Sonarr -> Seerr requests the SPECIFIC season (whole season stated)", () =>
+{
+    var (env, ep, reg, pth) = SeerrEpEnv(Path.Combine(tmpRoot, "sr167a-" + Guid.NewGuid().ToString("N")), "Show A", "1001", 1, "opSA");
+    var bodies = new List<string>(); var posts = new List<string>();
+    SeerrEpFactory(env.Svc, "{\"title\":\"Show A\",\"mediaStatus\":5,\"requests\":[],\"seasons\":[{\"seasonNumber\":1,\"status\":5}]}", SeerrCreated, posts, bodies);
+    var (ok, msg) = env.Svc.RequestRestorationOnPlayback(ep, env.User.Id);
+    Check("SR167a accepted via Seerr", ok, msg);
+    var jo = bodies.Count == 1 ? Newtonsoft.Json.Linq.JObject.Parse(bodies[0]) : null;
+    Check("SR167a POST /api/v1/request, mediaType=tv, seasons [1]", posts.Count == 1 && posts[0].Contains("/api/v1/request")
+        && jo != null && (string)jo["mediaType"] == "tv" && (int)jo["mediaId"] == 1001 && (int)jo["seasons"][0] == 1, string.Join("|", posts) + " " + string.Join("|", bodies));
+    Check("SR167a placeholder removed + whole-season caveat stated", !File.Exists(pth) && (msg ?? "").Contains("whole season"), msg);
+    Check("SR167a state awaiting-restoration", EntryState(reg, pth) == "awaiting-restoration", EntryState(reg, pth));
+});
+
+Test("SR167b direct Sonarr configured AND matched -> Seerr NEVER consulted (preference kept)", () =>
+{
+    var (env, ep, reg, pth) = SeerrEpEnv(Path.Combine(tmpRoot, "sr167b-" + Guid.NewGuid().ToString("N")), "Show B", "1002", 1, "opSB", extra: c => { c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; });
+    // give the entry a live Sonarr match
+    reg.Mutate(ep.Id.ToString(), x => { x.SonarrSeriesId = 7; x.SonarrEpisodeIds = "11"; });
+    reg.Save();
+    var folder = Path.GetDirectoryName(pth).Replace('\\', '/');
+    env.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        if (m == "GET" && q.StartsWith("/api/v3/episode/11")) return ArrOk("{\"id\":11,\"monitored\":true,\"seasonNumber\":1,\"episodeNumber\":1,\"series\":{\"id\":7,\"path\":\"" + folder + "\"},\"episodeFileId\":21}");
+        if (m == "GET" && q.StartsWith("/api/v3/episodefile/21")) return ArrOk("{\"id\":21,\"path\":\"" + folder + "/S01E01.mkv\"}");
+        if (m == "PUT") return ArrOk("{\"id\":11}");
+        return ArrOk("[]");
+    };
+    var seerrCalls = new List<string>();
+    env.Svc.SeerrClientFactory = (u, k) => { var c = new SeerrClient(u, k); c.Sender = req => { seerrCalls.Add(req.Method + " " + req.RequestUri.PathAndQuery); return ArrOk("{\"mediaStatus\":5}"); }; return c; };
+    var (ok, msg) = env.Svc.RequestRestorationOnPlayback(ep, env.User.Id);
+    Check("SR167b direct Sonarr path restored the episode", ok && !File.Exists(pth), msg);
+    Check("SR167b Seerr never touched (preference for direct provider)", seerrCalls.Count == 0, string.Join("|", seerrCalls));
+});
+
+Test("SR167c/d/e season-level dedupe: same season, other season, whole-series live request", () =>
+{
+    // same season already live -> NO duplicate, still ok, placeholder removed
+    var (env, ep, reg, pth) = SeerrEpEnv(Path.Combine(tmpRoot, "sr167c-" + Guid.NewGuid().ToString("N")), "Show C", "1003", 1, "opSC");
+    var bodies = new List<string>(); var posts = new List<string>();
+    SeerrEpFactory(env.Svc, "{\"title\":\"Show C\",\"mediaStatus\":5,\"requests\":[{\"status\":1,\"seasons\":[1]}]}", SeerrCreated, posts, bodies);
+    var (ok, msg) = env.Svc.RequestRestorationOnPlayback(ep, env.User.Id);
+    Check("SR167c live same-season request: no POST, accepted, stub removed", ok && posts.Count == 0 && !File.Exists(pth) && (msg ?? "").Contains("no duplicate"), msg);
+    // different season live -> a NEW request for season 2 goes out
+    var (env2, ep2, reg2, pth2) = SeerrEpEnv(Path.Combine(tmpRoot, "sr167d-" + Guid.NewGuid().ToString("N")), "Show D", "1004", 2, "opSD");
+    var bodies2 = new List<string>(); var posts2 = new List<string>();
+    SeerrEpFactory(env2.Svc, "{\"title\":\"Show D\",\"mediaStatus\":5,\"requests\":[{\"status\":1,\"seasons\":[1]}]}", SeerrCreated, posts2, bodies2);
+    var (ok2, msg2) = env2.Svc.RequestRestorationOnPlayback(ep2, env2.User.Id);
+    var jo2 = bodies2.Count == 1 ? Newtonsoft.Json.Linq.JObject.Parse(bodies2[0]) : null;
+    Check("SR167d other-season live request does NOT dedupe season 2", ok2 && posts2.Count == 1 && jo2 != null && (int)jo2["seasons"][0] == 2, msg2);
+    // whole-series live request (no seasons) covers every season -> no duplicate
+    var (env3, ep3, reg3, pth3) = SeerrEpEnv(Path.Combine(tmpRoot, "sr167e-" + Guid.NewGuid().ToString("N")), "Show E", "1005", 1, "opSE");
+    var bodies3 = new List<string>(); var posts3 = new List<string>();
+    SeerrEpFactory(env3.Svc, "{\"title\":\"Show E\",\"mediaStatus\":5,\"requests\":[{\"status\":2}]}", SeerrCreated, posts3, bodies3);
+    var (ok3, msg3) = env3.Svc.RequestRestorationOnPlayback(ep3, env3.User.Id);
+    Check("SR167e whole-series live request covers the season (never re-requested)", ok3 && posts3.Count == 0 && (msg3 ?? "").Contains("no duplicate"), msg3);
+});
+
+Test("SR167f blocklisted series -> stub STAYS, no request", () =>
+{
+    var (env, ep, reg, pth) = SeerrEpEnv(Path.Combine(tmpRoot, "sr167f-" + Guid.NewGuid().ToString("N")), "Show F", "1006", 1, "opSF");
+    var bodies = new List<string>(); var posts = new List<string>();
+    SeerrEpFactory(env.Svc, "{\"title\":\"Show F\",\"mediaStatus\":6,\"requests\":[],\"seasons\":[{\"seasonNumber\":1}]}", SeerrCreated, posts, bodies);
+    var (ok, msg) = env.Svc.RequestRestorationOnPlayback(ep, env.User.Id);
+    Check("SR167f refused + placeholder untouched", !ok && posts.Count == 0 && File.Exists(pth) && StubFormat.Inspect(pth).IsConfirmedStub && (msg ?? "").Contains("stub stays"), msg);
+});
+
+Test("SR167g season-level requestability: previously-available season proceeds; unlisted season fails closed", () =>
+{
+    // season 1 previously AVAILABLE -> still requestable (Seerr accepts AVAILABLE)
+    var (env, ep, reg, pth) = SeerrEpEnv(Path.Combine(tmpRoot, "sr167g1-" + Guid.NewGuid().ToString("N")), "Show G1", "1007", 1, "opSG1");
+    var bodies = new List<string>(); var posts = new List<string>();
+    SeerrEpFactory(env.Svc, "{\"title\":\"Show G1\",\"mediaStatus\":5,\"requests\":[],\"seasons\":[{\"seasonNumber\":1,\"status\":5},{\"seasonNumber\":2,\"status\":5}]}", SeerrCreated, posts, bodies);
+    var (ok, msg) = env.Svc.RequestRestorationOnPlayback(ep, env.User.Id);
+    Check("SR167g previously-available season is re-requestable", ok && posts.Count == 1 && !File.Exists(pth), msg);
+    // Seerr lists the seasons but NOT season 1 -> fail closed, stub stays
+    var (env2, ep2, reg2, pth2) = SeerrEpEnv(Path.Combine(tmpRoot, "sr167g2-" + Guid.NewGuid().ToString("N")), "Show G2", "1008", 1, "opSG2");
+    var bodies2 = new List<string>(); var posts2 = new List<string>();
+    SeerrEpFactory(env2.Svc, "{\"title\":\"Show G2\",\"mediaStatus\":5,\"requests\":[],\"seasons\":[{\"seasonNumber\":2}]}", SeerrCreated, posts2, bodies2);
+    var (ok2, msg2) = env2.Svc.RequestRestorationOnPlayback(ep2, env2.User.Id);
+    Check("SR167g unlisted season refuses + placeholder untouched", !ok2 && posts2.Count == 0 && File.Exists(pth2) && StubFormat.Inspect(pth2).IsConfirmedStub && (msg2 ?? "").Contains("not requestable"), msg2);
+    // season-level BLOCKLISTED while the series is fine -> refuse
+    var (env3, ep3, reg3, pth3) = SeerrEpEnv(Path.Combine(tmpRoot, "sr167g3-" + Guid.NewGuid().ToString("N")), "Show G3", "1009", 2, "opSG3");
+    var bodies3 = new List<string>(); var posts3 = new List<string>();
+    SeerrEpFactory(env3.Svc, "{\"title\":\"Show G3\",\"mediaStatus\":5,\"requests\":[],\"seasons\":[{\"seasonNumber\":1,\"status\":5},{\"seasonNumber\":2,\"status\":6}]}", SeerrCreated, posts3, bodies3);
+    var (ok3, msg3) = env3.Svc.RequestRestorationOnPlayback(ep3, env3.User.Id);
+    Check("SR167g blocklisted SEASON refuses + placeholder untouched", !ok3 && posts3.Count == 0 && File.Exists(pth3) && (msg3 ?? "").Contains("stub stays"), msg3);
+});
+
+Test("SR167h/i identity + season number fail closed (stub stays)", () =>
+{
+    // no season number on the episode -> Seerr cannot target a season
+    var (env, ep, reg, pth) = SeerrEpEnv(Path.Combine(tmpRoot, "sr167h-" + Guid.NewGuid().ToString("N")), "Show H", "1010", null, "opSH");
+    var bodies = new List<string>(); var posts = new List<string>();
+    SeerrEpFactory(env.Svc, "{\"title\":\"Show H\",\"mediaStatus\":5,\"requests\":[]}", SeerrCreated, posts, bodies);
+    var (ok, msg) = env.Svc.RequestRestorationOnPlayback(ep, env.User.Id);
+    Check("SR167h unknown season refuses + placeholder untouched", !ok && posts.Count == 0 && File.Exists(pth) && (msg ?? "").Contains("season"), msg);
+    // Seerr's jellyfinMediaId points at a DIFFERENT series -> identity unverifiable
+    var (env2, ep2, reg2, pth2) = SeerrEpEnv(Path.Combine(tmpRoot, "sr167i-" + Guid.NewGuid().ToString("N")), "Show I", "1011", 1, "opSI");
+    var bodies2 = new List<string>(); var posts2 = new List<string>();
+    SeerrEpFactory(env2.Svc, "{\"title\":\"Show I\",\"mediaStatus\":5,\"jellyfinMediaId\":\"" + Guid.NewGuid() + "\",\"requests\":[]}", SeerrCreated, posts2, bodies2);
+    var (ok2, msg2) = env2.Svc.RequestRestorationOnPlayback(ep2, env2.User.Id);
+    Check("SR167i mismatched series identity refuses + placeholder untouched", !ok2 && posts2.Count == 0 && File.Exists(pth2) && (msg2 ?? "").Contains("different series"), msg2);
+});
+
+Test("SR167j Unarchive retry re-runs the SEASON request (episodes), honest on failure", () =>
+{
+    var (env, ep, reg, pth) = SeerrEpEnv(Path.Combine(tmpRoot, "sr167j-" + Guid.NewGuid().ToString("N")), "Show J", "1012", 1, "opSJ", state: "awaiting-restoration", writeStub: false);
+    var bodies = new List<string>(); var posts = new List<string>();
+    SeerrEpFactory(env.Svc, "{\"title\":\"Show J\",\"mediaStatus\":5,\"requests\":[]}", SeerrCreated, posts, bodies);
+    var (ok, msg) = env.Svc.UnstubItem(ep.Id.ToString());
+    var jo = bodies.Count == 1 ? Newtonsoft.Json.Linq.JObject.Parse(bodies[0]) : null;
+    Check("SR167j retry POSTed the season request + honest success", ok && posts.Count == 1 && jo != null && (int)jo["seasons"][0] == 1 && (msg ?? "").Contains("Seerr"), msg);
+    // same retry, Seerr refuses -> honest failure, state untouched
+    var (env2, ep2, reg2, pth2) = SeerrEpEnv(Path.Combine(tmpRoot, "sr167j2-" + Guid.NewGuid().ToString("N")), "Show J2", "1013", 1, "opSJ2", state: "awaiting-restoration", writeStub: false);
+    var bodies2 = new List<string>(); var posts2 = new List<string>();
+    SeerrEpFactory(env2.Svc, "{\"title\":\"Show J2\",\"mediaStatus\":5,\"requests\":[]}", req => new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.Forbidden), posts2, bodies2);
+    var (ok2, msg2) = env2.Svc.UnstubItem(ep2.Id.ToString());
+    Check("SR167j refused retry stays honest (state untouched)", !ok2 && (msg2 ?? "").Contains("Seerr re-request FAILED") && EntryState(reg2, pth2) == "awaiting-restoration", msg2);
+    // shared multi-episode file stays manual even with Seerr on
+    var (env3, ep3, reg3, pth3) = SeerrEpEnv(Path.Combine(tmpRoot, "sr167j3-" + Guid.NewGuid().ToString("N")), "Show J3", "1014", 1, "opSJ3", state: "awaiting-restoration", writeStub: false);
+    reg3.Mutate(ep3.Id.ToString(), x => x.SonarrSharedFile = true);
+    reg3.Save();
+    var bodies3 = new List<string>(); var posts3 = new List<string>();
+    SeerrEpFactory(env3.Svc, "{\"title\":\"Show J3\",\"mediaStatus\":5,\"requests\":[]}", SeerrCreated, posts3, bodies3);
+    var (ok3, msg3) = env3.Svc.UnstubItem(ep3.Id.ToString());
+    Check("SR167j shared file never rides the Seerr season fallback", !ok3 && posts3.Count == 0, msg3);
+});
+
+Test("SR167k anime episode (Seerr/Sonarr treat anime as TV) -> season request works", () =>
+{
+    var (env, ep, reg, pth) = SeerrEpEnv(Path.Combine(tmpRoot, "sr167k-" + Guid.NewGuid().ToString("N")), "Some Anime 2nd Season", "2001", 2, "opSK");
+    var bodies = new List<string>(); var posts = new List<string>();
+    SeerrEpFactory(env.Svc, "{\"name\":\"Some Anime 2nd Season\",\"mediaStatus\":4,\"requests\":[],\"seasons\":[{\"seasonNumber\":1,\"status\":5},{\"seasonNumber\":2,\"status\":4}]}", SeerrCreated, posts, bodies);
+    var (ok, msg) = env.Svc.RequestRestorationOnPlayback(ep, env.User.Id);
+    var jo = bodies.Count == 1 ? Newtonsoft.Json.Linq.JObject.Parse(bodies[0]) : null;
+    Check("SR167k anime season 2 requested (mediaId=2001, seasons [2])", ok && posts.Count == 1 && jo != null && (int)jo["mediaId"] == 2001 && (int)jo["seasons"][0] == 2, msg + " " + string.Join("|", bodies));
+    Check("SR167k whole-season caveat stated", (msg ?? "").Contains("whole season"), msg);
+});
+
+// ============ pre-release cleanup ============
+// Full-tree review findings, pinned: (a) season dedupe ignored object-form request
+// seasons; (b) the episode Seerr retry could not resolve its own identity when
+// re-monitor is off; (c) the bulk dedupe key is now the NORMALIZED path.
+
+Test("SR168a sweep: season dedupe matches object-form seasons too (ParseSeasons shapes)", () =>
+{
+    List<Newtonsoft.Json.Linq.JObject> Ls(params string[] js) => js.Select(x => Newtonsoft.Json.Linq.JObject.Parse(x)).ToList();
+    Check("SR168a object-form live season request covers (was the gap)",
+        SeerrClient.HasLiveRequestForSeason(Ls("{\"status\":1,\"seasons\":[{\"seasonNumber\":1}]}"), 1));
+    Check("SR168a object-form other season does not cover; declined never blocks",
+        !SeerrClient.HasLiveRequestForSeason(Ls("{\"seasons\":[{\"seasonNumber\":2}]}"), 1)
+        && !SeerrClient.HasLiveRequestForSeason(Ls("{\"status\":3,\"seasons\":[{\"seasonNumber\":1}]}"), 1));
+    Check("SR168a unreadable season list fails closed (covers)",
+        SeerrClient.HasLiveRequestForSeason(Ls("{\"seasons\":[\"x\"]}"), 1));
+});
+
+Test("SR168b sweep: episode Seerr retry resolves its own identity with re-monitor off", () =>
+{
+    var (env, ep, reg, pth) = SeerrEpEnv(Path.Combine(tmpRoot, "sr168b-" + Guid.NewGuid().ToString("N")), "Show Sweep", "3001", 1, "opSS", state: "awaiting-restoration", writeStub: false, extra: c => c.RemonitorOnUnstub = false);
+    var bodies = new List<string>(); var posts = new List<string>();
+    SeerrEpFactory(env.Svc, "{\"title\":\"Show Sweep\",\"mediaStatus\":5,\"requests\":[]}", SeerrCreated, posts, bodies);
+    var (ok, msg) = env.Svc.UnstubItem(ep.Id.ToString());
+    var jo = bodies.Count == 1 ? Newtonsoft.Json.Linq.JObject.Parse(bodies[0]) : null;
+    Check("SR168b retry POSTs the season request (opItem self-resolved)", ok && posts.Count == 1 && jo != null && (int)jo["mediaId"] == 3001 && (int)jo["seasons"][0] == 1, msg + " " + string.Join("|", bodies));
+});
+
+Test("SR168d sweep: shared multi-episode file never rides the Seerr PLAYBACK fallback either", () =>
+{
+    var (env, ep, reg, pth) = SeerrEpEnv(Path.Combine(tmpRoot, "sr168d-" + Guid.NewGuid().ToString("N")), "Show Shared", "4001", 1, "opSHD");
+    reg.Mutate(ep.Id.ToString(), x => x.SonarrSharedFile = true);
+    reg.Save();
+    var bodies = new List<string>(); var posts = new List<string>();
+    SeerrEpFactory(env.Svc, "{\"title\":\"Show Shared\",\"mediaStatus\":5,\"requests\":[]}", SeerrCreated, posts, bodies);
+    var (ok, msg) = env.Svc.RequestRestorationOnPlayback(ep, env.User.Id);
+    Check("SR168d shared file refused at play + placeholder untouched", !ok && posts.Count == 0 && File.Exists(pth) && StubFormat.Inspect(pth).IsConfirmedStub && (msg ?? "").Contains("stub stays"), msg);
+});
+
+Test("SR168c sweep: bulk dedupe key is the normalized path (spelling-safe)", () =>
+{
+    var f = Path.Combine(tmpRoot, "sr168c-" + Guid.NewGuid().ToString("N") + ".mkv");
+    File.WriteAllBytes(f, new byte[16]);
+    var mi = typeof(StubService).GetMethod("NormalizePath", BindingFlags.NonPublic | BindingFlags.Static);
+    var n1 = (string)mi.Invoke(null, new object[] { f });
+    var n2 = (string)mi.Invoke(null, new object[] { f.ToUpperInvariant() });
+    if (OperatingSystem.IsWindows())
+        Check("SR168c same file, different spelling -> one dedupe key", n1 == n2, n1 + " | " + n2);
+    else
+        // case-sensitive filesystem: a differently-spelled path is a DIFFERENT file -
+        // the dedupe key must never collapse two files into one action.
+        Check("SR168c case-sensitive FS: different spelling -> distinct dedupe keys", n1 != n2, n1 + " | " + n2);
+});
+
+// ============ corrections ============
+// Five findings verified against 6d9e898 and pinned: (1) batch authorization reaches the
+// archived children AND PurgeItemForUser re-checks itself; (2) purge-only mode must be
+// positively established (protected/skipped/unverifiable children veto it); (3) episodes
+// never ride their own TMDB id; (4) the Seerr identity is persisted before the placeholder
+// is removed (retry survives a dropped item; tombstone Reacquire gets the Seerr fallback);
+// (5) the shared-file verdict is FRESH at every Seerr restore gate.
+
+Test("SR169a sweep2: an episode NEVER rides its own TMDB id - the parent series decides", () =>
+{
+    var (env, ep, reg, pth) = SeerrEpEnv(Path.Combine(tmpRoot, "sr169a-" + Guid.NewGuid().ToString("N")), "Show Epgtmdb", "5001", 1, "opSA9");
+    ep.ProviderIds = new Dictionary<string, string> { ["Tmdb"] = "9999" }; // the episode's OWN tmdb id - must be ignored
+    var bodies = new List<string>(); var posts = new List<string>();
+    SeerrEpFactory(env.Svc, "{\"title\":\"Show Epgtmdb\",\"mediaStatus\":5,\"requests\":[]}", SeerrCreated, posts, bodies);
+    var (ok, msg) = env.Svc.RequestRestorationOnPlayback(ep, env.User.Id);
+    var jo = bodies.Count == 1 ? Newtonsoft.Json.Linq.JObject.Parse(bodies[0]) : null;
+    Check("SR169a Seerr request targets the SERIES tmdb (5001), never the episode's own (9999)",
+        ok && posts.Count == 1 && jo != null && (int)jo["mediaId"] == 5001 && (int)jo["seasons"][0] == 1, msg + " " + string.Join("|", bodies));
+});
+
+Test("SR169b sweep2: Seerr identity persisted before removal - the season retry works after Jellyfin drops the item", () =>
+{
+    var data = Path.Combine(tmpRoot, "sr169b-" + Guid.NewGuid().ToString("N"));
+    var gone = false;
+    Directory.CreateDirectory(data);
+    var showDir = Path.Combine(data, "Show Persist"); Directory.CreateDirectory(showDir);
+    var pth = Path.Combine(showDir, "S01E01.mkv");
+    WriteStub(pth, "opSP");
+    var series = new FakeSeries { Id = Guid.NewGuid(), Name = "Show Persist" };
+    series.ProviderIds = new Dictionary<string, string> { ["Tmdb"] = "5002" };
+    var seasonItem = new FakeSeason { Id = Guid.NewGuid(), ParentId = series.Id };
+    var ep = new FakeEpisode { Id = Guid.NewGuid(), Name = "E1", ParentId = seasonItem.Id, IndexNumber = 1, ParentIndexNumber = 1, Path = pth };
+    var reg = new StubRegistry(data);
+    reg.Put(new StubEntry { ItemId = ep.Id.ToString(), Title = "Show Persist - S01E01", Path = pth, State = "stubbed", OpId = "opSP", Kind = "episode", SeriesName = "Show Persist", EpisodeText = "S01E01", StubbedAt = DateTime.UtcNow.ToString("o") });
+    reg.Save();
+    var env = MakeEnv(item: ep, data: data, reg: reg, cfg: c => { c.RestoreOnPlayback = true; c.SeerrEnabled = true; c.SeerrUrl = "http://seerr.test"; c.SeerrApiKey = "sk"; },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "GetItemList") return gone ? new List<BaseItem>() : new List<BaseItem> { ep };
+            if (m.Name == "GetItemById") return (!gone && a.Length > 0 && a[0] is Guid g) ? (g == ep.Id ? (BaseItem)ep : g == seasonItem.Id ? seasonItem : g == series.Id ? series : null) : null;
+            if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+            { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+            return null;
+        });
+    var bodies = new List<string>(); var posts = new List<string>();
+    SeerrEpFactory(env.Svc, "{\"title\":\"Show Persist\",\"mediaStatus\":5,\"requests\":[]}", SeerrCreated, posts, bodies);
+    var (ok1, m1) = env.Svc.UnstubItem(ep.Id.ToString(), false);
+    var ent = reg.FindByItem(ep.Id.ToString());
+    Check("SR169b first Unarchive removes + persists tmdb/season BEFORE removal", ok1 && ent != null && ent.SeerrTmdbId == "5002" && ent.SeerrSeason == 1, m1 + " tmdb=" + ent?.SeerrTmdbId + " season=" + ent?.SeerrSeason);
+    gone = true; // Jellyfin drops the item (library scan / user delete)
+    var (ok2, m2) = env.Svc.UnstubItem(ep.Id.ToString(), false);
+    var jo = bodies.Count == 1 ? Newtonsoft.Json.Linq.JObject.Parse(bodies[0]) : null;
+    Check("SR169b retry WITHOUT the item still re-requests the season (persisted identity)", ok2 && posts.Count == 1 && jo != null && (int)jo["mediaId"] == 5002 && (int)jo["seasons"][0] == 1, m2 + " " + string.Join("|", bodies));
+});
+
+Test("SR169c sweep2: movie identity persisted before removal - the retry re-requests the title after the item drops", () =>
+{
+    var data = Path.Combine(tmpRoot, "sr169c-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = BigFile(Path.Combine(data, "movie.mkv"), 400000);
+    var mv = MovieFile(pth, "Movie Persist");
+    mv.ProviderIds = new Dictionary<string, string> { ["Tmdb"] = "7777" };
+    var gone = false;
+    var e2 = MakeEnv(item: mv, data: data, cfg: c => { c.SeerrEnabled = true; c.SeerrUrl = "http://seerr.test"; c.SeerrApiKey = "sk"; },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "GetItemList") return gone ? new List<BaseItem>() : new List<BaseItem> { mv };
+            if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+            { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+            if (m.Name == "GetItemById") return (!gone && a.Length > 0 && a[0] is Guid g && g == mv.Id) ? (BaseItem)mv : null;
+            return null;
+        });
+    var bodies = new List<string>(); var posts = new List<string>();
+    SeerrEpFactory(e2.Svc, "{\"title\":\"Movie Persist\",\"mediaStatus\":5,\"requests\":[]}", SeerrCreated, posts, bodies);
+    var (okA, mA) = e2.Svc.StubItemCore(mv);
+    var (okU, mU) = e2.Svc.UnstubItem(mv.Id.ToString(), false);
+    var ent = e2.Reg.FindByItem(mv.Id.ToString());
+    Check("SR169c Unarchive persists the movie tmdb before removal", okA && okU && ent != null && ent.SeerrTmdbId == "7777", mA + " / " + mU + " tmdb=" + ent?.SeerrTmdbId);
+    gone = true;
+    var (okR, mR) = e2.Svc.UnstubItem(mv.Id.ToString(), false);
+    var jo = bodies.Count == 1 ? Newtonsoft.Json.Linq.JObject.Parse(bodies[0]) : null;
+    Check("SR169c retry without the item re-requests the MOVIE title via Seerr (persisted tmdb)", okR && posts.Count == 1 && jo != null && (string)jo["mediaType"] == "movie" && (int)jo["mediaId"] == 7777, mR + " " + string.Join("|", bodies));
+});
+
+Test("SR169d sweep2: tombstone Reacquire uses the agreed Seerr fallback (episode season + purged movie after the item drops)", () =>
+{
+    // episode tombstone, item still in the library: Seerr season request, state -> re-requested
+    var (env, ep, reg, pth) = SeerrEpEnv(Path.Combine(tmpRoot, "sr169d1-" + Guid.NewGuid().ToString("N")), "Show Tomb", "6001", 1, "opST", state: "deleted", writeStub: false);
+    var bodies = new List<string>(); var posts = new List<string>();
+    SeerrEpFactory(env.Svc, "{\"title\":\"Show Tomb\",\"mediaStatus\":5,\"requests\":[]}", SeerrCreated, posts, bodies);
+    var (ok, msg) = env.Svc.Reacquire(ep.Id.ToString());
+    var jo = bodies.Count == 1 ? Newtonsoft.Json.Linq.JObject.Parse(bodies[0]) : null;
+    Check("SR169d episode tombstone re-requested via Seerr (season 1, whole season stated)",
+        ok && posts.Count == 1 && jo != null && (int)jo["mediaId"] == 6001 && (int)jo["seasons"][0] == 1 && (msg ?? "").Contains("whole season"), msg + " " + string.Join("|", bodies));
+    Check("SR169d state committed re-requested", EntryState(reg, pth) == "re-requested", EntryState(reg, pth) ?? "null");
+    // movie: purge persists the identity; after the item drops, Reacquire falls back to Seerr
+    var data = Path.Combine(tmpRoot, "sr169d2-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth2 = Path.Combine(data, "tomb.mkv");
+    WriteStub(pth2, "opST2");
+    var mv = MovieFile(pth2, "Movie Tomb");
+    mv.ProviderIds = new Dictionary<string, string> { ["Tmdb"] = "8888" };
+    var gone2 = false;
+    var e2 = MakeEnv(item: mv, data: data, cfg: c => { c.SeerrEnabled = true; c.SeerrUrl = "http://seerr.test"; c.SeerrApiKey = "sk"; },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "GetItemList") return gone2 ? new List<BaseItem>() : new List<BaseItem> { mv };
+            if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+            { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+            if (m.Name == "GetItemById") return (!gone2 && a.Length > 0 && a[0] is Guid g && g == mv.Id) ? (BaseItem)mv : null;
+            return null;
+        });
+    PutEntry(e2.Reg, mv.Id.ToString(), pth2, "stubbed", "opST2");
+    var (okP, mP) = e2.Svc.PurgeItemForUser(mv.Id.ToString(), e2.User.Id.ToString());
+    var ent2 = e2.Reg.FindByItem(mv.Id.ToString());
+    Check("SR169d purge persists the identity before the tombstone", okP && ent2 != null && ent2.State == "deleted" && ent2.SeerrTmdbId == "8888", mP + " tmdb=" + ent2?.SeerrTmdbId);
+    gone2 = true;
+    var bodies2 = new List<string>(); var posts2 = new List<string>();
+    SeerrEpFactory(e2.Svc, "{\"title\":\"Movie Tomb\",\"mediaStatus\":5,\"requests\":[]}", SeerrCreated, posts2, bodies2);
+    var (okR2, mR2) = e2.Svc.Reacquire(mv.Id.ToString());
+    var jo2 = bodies2.Count == 1 ? Newtonsoft.Json.Linq.JObject.Parse(bodies2[0]) : null;
+    Check("SR169d movie tombstone after the item drops re-requests via Seerr (persisted tmdb)",
+        okR2 && posts2.Count == 1 && jo2 != null && (string)jo2["mediaType"] == "movie" && (int)jo2["mediaId"] == 8888, mR2 + " " + string.Join("|", posts2));
+    Check("SR169d state re-requested", EntryState(e2.Reg, pth2) == "re-requested", EntryState(e2.Reg, pth2) ?? "null");
+});
+
+Test("SR169e sweep2: the shared-file verdict is FRESH - a stale 'not shared' copy never greenlights Seerr", () =>
+{
+    var data = Path.Combine(tmpRoot, "sr169e-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var showDir = Path.Combine(data, "Shared Fresh"); Directory.CreateDirectory(showDir);
+    var pth = Path.Combine(showDir, "S01E01.mkv");
+    WriteStub(pth, "opSF");
+    var series = new FakeSeries { Id = Guid.NewGuid(), Name = "Shared Fresh" };
+    series.ProviderIds = new Dictionary<string, string> { ["Tmdb"] = "5003" };
+    var seasonItem = new FakeSeason { Id = Guid.NewGuid(), ParentId = series.Id };
+    var ep = new FakeEpisode { Id = Guid.NewGuid(), Name = "E1", ParentId = seasonItem.Id, IndexNumber = 1, ParentIndexNumber = 1, Path = pth };
+    var ep2 = new FakeEpisode { Id = Guid.NewGuid(), Name = "E2", ParentId = seasonItem.Id, IndexNumber = 2, ParentIndexNumber = 1, Path = pth }; // SAME file
+    var reg = new StubRegistry(data);
+    reg.Put(new StubEntry { ItemId = ep.Id.ToString(), Title = "Shared Fresh - S01E01", Path = pth, State = "stubbed", OpId = "opSF", Kind = "episode", SeriesName = "Shared Fresh", EpisodeText = "S01E01", StubbedAt = DateTime.UtcNow.ToString("o") });
+    reg.Save();
+    var env = MakeEnv(item: ep, data: data, reg: reg, cfg: c => { c.RestoreOnPlayback = true; c.SeerrEnabled = true; c.SeerrUrl = "http://seerr.test"; c.SeerrApiKey = "sk"; },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "GetItemList") return new List<BaseItem> { ep, ep2 }; // the library sees TWO items on the file - the registry copy says nothing
+            if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == ep.Id ? (BaseItem)ep : g == seasonItem.Id ? seasonItem : g == series.Id ? series : null) : null;
+            if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+            { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+            return null;
+        });
+    var bodies = new List<string>(); var posts = new List<string>();
+    SeerrEpFactory(env.Svc, "{\"title\":\"Shared Fresh\",\"mediaStatus\":5,\"requests\":[]}", SeerrCreated, posts, bodies);
+    var (ok, msg) = env.Svc.RequestRestorationOnPlayback(ep, env.User.Id);
+    Check("SR169e playback Seerr refuses on the FRESH shared verdict (stub stays, no request)",
+        !ok && posts.Count == 0 && File.Exists(pth) && StubFormat.Inspect(pth).IsConfirmedStub && (msg ?? "").Contains("stub stays"), msg);
+    Check("SR169e state still stubbed", EntryState(reg, pth) == "stubbed", EntryState(reg, pth) ?? "null");
+});
+
+Test("SR169f sweep2: a vouched stub the user cannot delete is never purged by a container batch - and vetoes purge-only mode", () =>
+{
+    var data = Path.Combine(tmpRoot, "sr169f-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show Auth"); Directory.CreateDirectory(showDir);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id;
+    e1.Path = Path.Combine(showDir, "S01E01.mkv"); WriteStub(e1.Path, "opAF1");
+    var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E2"; e2.ParentId = season.Id;
+    e2.Path = Path.Combine(showDir, "S01E02.mkv"); WriteStub(e2.Path, "opAF2");
+    e2.CanDeleteResult = false; // the initiating user could NOT natively delete E2's file
+    var children = new List<BaseItem> { e1, e2 };
+    var env = MakeEnv(item: season, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(c => c.Id == g) : null;
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    PutEntry(env.Reg, e1.Id.ToString(), e1.Path, "stubbed", "opAF1");
+    PutEntry(env.Reg, e2.Id.ToString(), e2.Path, "stubbed", "opAF2");
+    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString(), allowPurge: true);
+    Check("SR169f nothing purged: the undelete-able stub vetoes purge-only mode", pu == 0 && a == 0, "pu=" + pu + " a=" + a);
+    Check("SR169f the undelete-able child skipped with the honest reason", sk.Any(s => s.Contains("E2") && s.Contains("cannot delete")), string.Join(" | ", sk));
+    Check("SR169f the deletable sibling PRESERVED (mixed selection)", al == 1 && File.Exists(e1.Path) && StubFormat.Inspect(e1.Path).IsConfirmedStub && EntryState(env.Reg, e1.Path) == "stubbed", "al=" + al);
+    Check("SR169f E2 untouched", File.Exists(e2.Path) && EntryState(env.Reg, e2.Path) == "stubbed");
+});
+
+Test("SR169g sweep2: PurgeItemForUser never relies solely on the caller - access + CanDelete re-checked, fail closed", () =>
+{
+    var data = Path.Combine(tmpRoot, "sr169g-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = Path.Combine(data, "g.mkv"); WriteStub(pth, "opPG");
+    var mv = MovieFile(pth, "G");
+    var id = mv.Id.ToString();
+    var envA = MakeEnv(item: mv, data: data);
+    PutEntry(envA.Reg, id, pth, "stubbed", "opPG");
+    mv.CanDeleteResult = false;
+    var (okA, mA) = envA.Svc.PurgeItemForUser(id, envA.User.Id.ToString());
+    Check("SR169g CanDelete=false user refused, file + state intact", !okA && (mA ?? "").Contains("purge refused") && File.Exists(pth) && EntryState(envA.Reg, pth) == "stubbed", mA);
+    var (okB, mB) = envA.Svc.PurgeItemForUser(id, "no-such-user");
+    Check("SR169g unresolvable identity refused (fail closed)", !okB && (mB ?? "").Contains("purge refused"), mB);
+    var envC = MakeEnv(item: mv, data: envA.Data, sees: _ => false);
+    var (okC, mC) = envC.Svc.PurgeItemForUser(id, envC.User.Id.ToString());
+    Check("SR169g user without scoped access refused", !okC && (mC ?? "").Contains("purge refused"), mC);
+    mv.CanDeleteResult = true;
+    var (okD, mD) = envA.Svc.PurgeItemForUser(id, envA.User.Id.ToString());
+    Check("SR169g the authorized user still purges (tombstoned)", okD && !File.Exists(pth) && EntryState(envA.Reg, pth) == "deleted", mD);
+});
+
+Test("SR169h sweep2: protected regular videos veto purge-only mode - container + bulk keep the stubs", () =>
+{
+    // container: vouched stub + unwatched regular (RequireWatched on) -> stub KEPT
+    var data = Path.Combine(tmpRoot, "sr169h-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show Mix"); Directory.CreateDirectory(showDir);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id;
+    e1.Path = Path.Combine(showDir, "S01E01.mkv"); WriteStub(e1.Path, "opMX1");
+    var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E2"; e2.ParentId = season.Id;
+    e2.Path = BigFile(Path.Combine(showDir, "S01E02.mkv"), 400000); // regular, NOT watched
+    var children = new List<BaseItem> { e1, e2 };
+    var env = MakeEnv(watched: false, item: season, data: data, cfg: c => c.RequireWatched = true, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(c => c.Id == g) : null;
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    PutEntry(env.Reg, e1.Id.ToString(), e1.Path, "stubbed", "opMX1");
+    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString(), allowPurge: true);
+    Check("SR169h container: stub KEPT, protected regular skipped, nothing purged", pu == 0 && al == 1 && a == 0 && sk.Any(s => s.Contains("E2") && s.Contains("not watched")), "pu=" + pu + " al=" + al + " a=" + a + " sk=" + string.Join("|", sk));
+    Check("SR169h container: stub file + state intact", File.Exists(e1.Path) && StubFormat.Inspect(e1.Path).IsConfirmedStub && EntryState(env.Reg, e1.Path) == "stubbed");
+    // bulk: [stub, unwatched regular] -> Refused vetoes purge-only -> KEPT line
+    var data2 = Path.Combine(tmpRoot, "sr169h2-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data2);
+    var mvStub = MovieFile(Path.Combine(data2, "s.mkv"), "S"); WriteStub(mvStub.Path, "opMX2");
+    var mvReg = MovieFile(BigFile(Path.Combine(data2, "r.mkv"), 400000), "R");
+    var e2b = MakeEnv(watched: false, item: mvStub, data: data2, cfg: c => c.RequireWatched = true, libOverride: (m, a) =>
+        m.Name == "GetItemList" ? (object)new List<BaseItem> { mvStub, mvReg }
+        : m.Name == "GetVirtualFolders" ? (object)new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data2 } } }
+        : m.Name == "GetItemById" ? (a.Length > 0 && a[0] is Guid g ? (g == mvStub.Id ? mvStub : g == mvReg.Id ? mvReg : null) : null) : null);
+    PutEntry(e2b.Reg, mvStub.Id.ToString(), mvStub.Path, "stubbed", "opMX2");
+    var h = MakeHttpContext(e2b.Svc, "/Items", "DELETE", queryIds: mvStub.Id + "," + mvReg.Id, userId: e2b.User.Id);
+    var res = RunBulk(e2b.Svc, h, new[] { mvStub.Id.ToString(), mvReg.Id.ToString() });
+    Check("SR169h bulk: protected regular vetoes purge-only -> stub KEPT", BulkStatus(res) == 200 && BulkText(res).Contains("KEPT") && File.Exists(mvStub.Path) && EntryState(e2b.Reg, mvStub.Path) == "stubbed", BulkText(res));
+});
+
+Test("SR169i sweep2: same-file dedupe inside an all-archived container is NOT a mixed selection - purges exactly once", () =>
+{
+    var data = Path.Combine(tmpRoot, "sr169i-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show Dup"); Directory.CreateDirectory(showDir);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir;
+    var pth = Path.Combine(showDir, "Shared.mkv"); WriteStub(pth, "opDP");
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id; e1.Path = pth;
+    // 8.3 spelling of the SAME file: a different string, one file - the registry is path-
+    // keyed on the RAW string, so only different spellings yield two vouched entries.
+    if (!OperatingSystem.IsWindows()) { Check("SR169i skipped (8.3 short names are a Windows filesystem feature)", true); return; }
+    var sb2 = new System.Text.StringBuilder(260);
+    var shortRc = WinPaths.GetShortPathName(pth, sb2, (uint)sb2.Capacity);
+    var shortPth = shortRc > 0 && shortRc < sb2.Capacity ? sb2.ToString() : pth;
+    if (string.Equals(shortPth, pth, StringComparison.OrdinalIgnoreCase))
+    { Check("SR169i skipped (8.3 names unavailable on this volume)", true); return; }
+    var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E2"; e2.ParentId = season.Id; e2.Path = shortPth;
+    var children = new List<BaseItem> { e1, e2 };
+    var env = MakeEnv(item: season, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(c => c.Id == g) : null;
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        return null;
+    });
+    PutEntry(env.Reg, e1.Id.ToString(), pth, "stubbed", "opDP");
+    PutEntry(env.Reg, e2.Id.ToString(), shortPth, "stubbed", "opDP");
+    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString(), allowPurge: true);
+    Check("SR169i purged exactly once, dedupe reported, never two actions on one file", pu == 1 && a == 0 && sk.Any(s => s.Contains("already handled")), "pu=" + pu + " sk=" + string.Join("|", sk));
+    Check("SR169i file gone + purged entry tombstoned (dedupe-skipped entry untouched)",
+        !File.Exists(pth) && env.Reg.FindByItem(e1.Id.ToString())?.State == "deleted"
+        && env.Reg.FindByItem(e2.Id.ToString())?.State == "stubbed");
+});
+
+// ============ remaining defects, verified + pinned ============
+// (1) Direct Sonarr restoration must work after Jellyfin drops the episode AND Sonarr drops
+// its file record: the RECORDED identity (series boundary + SxxEyy numbers) stands in for the
+// gone item - fail closed when the recorded numbers are missing or contradicted.
+// (2) FreshSharedVerdict must distinguish a FAILED Sonarr lookup from a verified non-shared
+// result: a swallowed exception never passes as successful verification (fail closed).
+
+Test("SR170a r5: Unarchive re-marks Sonarr after the Jellyfin item drops (no file record - recorded identity)", () =>
+{
+    var data = Path.Combine(tmpRoot, "sr170a-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show R5"); Directory.CreateDirectory(showDir);
+    var pth = Path.Combine(showDir, "S01E01.mkv"); WriteStub(pth, "opSR1");
+    var series = new FakeSeries { Id = Guid.NewGuid(), Name = "Show R5" };
+    var seasonItem = new FakeSeason { Id = Guid.NewGuid(), ParentId = series.Id };
+    var ep = new FakeEpisode { Id = Guid.NewGuid(), Name = "E1", ParentId = seasonItem.Id, IndexNumber = 1, ParentIndexNumber = 1, Path = pth };
+    var reg = new StubRegistry(data);
+    reg.Put(new StubEntry { ItemId = ep.Id.ToString(), Title = "Show R5 - S01E01", Path = pth, State = "stubbed", OpId = "opSR1", Kind = "episode", SeriesName = "Show R5", EpisodeText = "S01E01", SonarrSeriesId = 3, SonarrEpisodeIds = "11", StubbedAt = DateTime.UtcNow.ToString("o") });
+    reg.Save();
+    var gone = false;
+    var folder = showDir.Replace('\\', '/');
+    var puts = new List<string>();
+    var env = MakeEnv(item: ep, data: data, reg: reg, cfg: c => { c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+            { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+            if (gone) return m.Name == "GetItemList" ? (object)new List<BaseItem>() : null; // the item is GONE
+            if (m.Name == "GetItemList") return new List<BaseItem> { ep };
+            if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == ep.Id ? (BaseItem)ep : g == seasonItem.Id ? seasonItem : g == series.Id ? series : null) : null;
+            return null;
+        });
+    env.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        if (m == "PUT") { puts.Add(q + " " + req.Content.ReadAsStringAsync().GetAwaiter().GetResult()); return ArrOk("{\"id\":11}"); }
+        // Sonarr DROPPED the file record: no episodeFileId, no episodeFile object
+        if (m == "GET" && q.StartsWith("/api/v3/episode/11")) return ArrOk("{\"id\":11,\"monitored\":true,\"seasonNumber\":1,\"episodeNumber\":1,\"series\":{\"id\":3,\"path\":\"" + folder + "\"}}");
+        if (m == "POST") return ArrOk("{\"id\":1}");
+        return ArrOk("[]");
+    };
+    var (ok1, m1) = env.Svc.UnstubItem(ep.Id.ToString(), true);
+    Check("SR170a first Unarchive (item live) re-marks the episode via Sonarr", ok1 && puts.Count == 1 && (m1 ?? "").Contains("Sonarr re-marked"), m1);
+    gone = true; // Jellyfin drops the library item
+    var (ok2, m2) = env.Svc.UnstubItem(ep.Id.ToString(), true);
+    Check("SR170a retry WITHOUT the item still re-marks via Sonarr (recorded series + S01E01 identity, no file record)",
+        ok2 && puts.Count == 2 && (m2 ?? "").Contains("Sonarr re-marked") && !(m2 ?? "").Contains("no verified Sonarr match"), m2);
+    Check("SR170a state awaiting-restoration throughout", EntryState(reg, pth) == "awaiting-restoration", EntryState(reg, pth) ?? "null");
+});
+
+Test("SR170b r5: contradicted or unparseable recorded identity fails closed (item gone, no file record)", () =>
+{
+    var data = Path.Combine(tmpRoot, "sr170b-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show R5B"); Directory.CreateDirectory(showDir);
+    var pth = Path.Combine(showDir, "S01E01.mkv");
+    var reg = new StubRegistry(data);
+    var id = Guid.NewGuid().ToString();
+    reg.Put(new StubEntry { ItemId = id, Title = "Show R5B - S01E01", Path = pth, State = "deleted", OpId = "opSR2", Kind = "episode", SeriesName = "Show R5B", EpisodeText = "S01E01", SonarrSeriesId = 3, SonarrEpisodeIds = "11", StubbedAt = DateTime.UtcNow.AddHours(-2).ToString("o"), DeletedAt = DateTime.UtcNow.AddHours(-1).ToString("o") });
+    reg.Save();
+    var folder = showDir.Replace('\\', '/');
+    var env = MakeEnv(data: data, reg: reg, cfg: c => { c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; },
+        libOverride: (m, a) => m.Name == "GetVirtualFolders" ? (object)new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } } : null); // item never resolves: gone
+    var puts = new List<string>();
+    env.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        if (m == "PUT") { puts.Add(q); return ArrOk("{\"id\":11}"); }
+        // provider states episodeNumber 2; the entry recorded S01E01 -> contradiction
+        if (m == "GET" && q.StartsWith("/api/v3/episode/11")) return ArrOk("{\"id\":11,\"monitored\":true,\"seasonNumber\":1,\"episodeNumber\":2,\"series\":{\"id\":3,\"path\":\"" + folder + "\"}}");
+        return ArrOk("[]");
+    };
+    var (ok1, m1) = env.Svc.Reacquire(id);
+    Check("SR170b provider numbers contradicting the recorded episode -> NOT accepted, state untouched",
+        !ok1 && (m1 ?? "").Contains("NOT accepted") && puts.Count == 0 && reg.FindByItem(id).State == "deleted", m1);
+    reg.Mutate(id, x => x.EpisodeText = "E01"); reg.Save(); // unparseable: no recorded numbers to stand in
+    var (ok2, m2) = env.Svc.Reacquire(id);
+    Check("SR170b unparseable recorded numbers -> fail closed (series membership alone never pins an episode)",
+        !ok2 && (m2 ?? "").Contains("NOT accepted") && puts.Count == 0, m2);
+});
+
+Test("SR170c r5: tombstone Reacquire succeeds after the item drops (recorded identity, no file record)", () =>
+{
+    var data = Path.Combine(tmpRoot, "sr170c-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show R5C"); Directory.CreateDirectory(showDir);
+    var pth = Path.Combine(showDir, "S01E01.mkv");
+    var reg = new StubRegistry(data);
+    var id = Guid.NewGuid().ToString();
+    reg.Put(new StubEntry { ItemId = id, Title = "Show R5C - S01E01", Path = pth, State = "deleted", OpId = "opSR3", Kind = "episode", SeriesName = "Show R5C", EpisodeText = "S01E01", SonarrSeriesId = 3, SonarrEpisodeIds = "11", StubbedAt = DateTime.UtcNow.AddHours(-2).ToString("o"), DeletedAt = DateTime.UtcNow.AddHours(-1).ToString("o") });
+    reg.Save();
+    var folder = showDir.Replace('\\', '/');
+    var env = MakeEnv(data: data, reg: reg, cfg: c => { c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; },
+        libOverride: (m, a) => m.Name == "GetVirtualFolders" ? (object)new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
+        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } } : null);
+    var puts = new List<string>();
+    env.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        if (m == "PUT") { puts.Add(q); return ArrOk("{\"id\":11}"); }
+        if (m == "GET" && q.StartsWith("/api/v3/episode/11")) return ArrOk("{\"id\":11,\"monitored\":false,\"seasonNumber\":1,\"episodeNumber\":1,\"series\":{\"id\":3,\"path\":\"" + folder + "\"}}"); // NO file record
+        if (m == "POST") return ArrOk("{\"id\":1}");
+        return ArrOk("[]");
+    };
+    var (ok, msg) = env.Svc.Reacquire(id);
+    Check("SR170c item gone + no Sonarr file record -> direct re-request ACCEPTED (recorded identity)",
+        ok && (msg ?? "").Contains("accepted") && puts.Any(p => p.StartsWith("/api/v3/episode/11")), msg + " " + string.Join("|", puts));
+    Check("SR170c state committed re-requested", reg.FindByItem(id).State == "re-requested", reg.FindByItem(id)?.State ?? "null");
+});
+
+Test("SR170d r5: a FAILED Sonarr lookup is never a verified non-shared verdict (fail closed; reachable clean = proceed)", () =>
+{
+    var tvJson = "{\"title\":\"Show R5D\",\"mediaStatus\":5,\"requests\":[],\"seasons\":[{\"seasonNumber\":1,\"status\":5}]}";
+    // FAILED lookup: Sonarr answers 500 -> verdict UNKNOWN -> Seerr refuses, stub stays
+    var (env, ep, reg, pth) = SeerrEpEnv(Path.Combine(tmpRoot, "sr170d1-" + Guid.NewGuid().ToString("N")), "Show R5D", "5101", 1, "opSR4", extra: c => { c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; });
+    var bodies = new List<string>(); var posts = new List<string>();
+    SeerrEpFactory(env.Svc, tvJson, SeerrCreated, posts, bodies);
+    env.Svc.Sender = req => new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.InternalServerError);
+    var (ok, msg) = env.Svc.RequestRestorationOnPlayback(ep, env.User.Id);
+    Check("SR170d Sonarr lookup failed -> verdict unknown, Seerr refuses (stub stays, no request)",
+        !ok && posts.Count == 0 && File.Exists(pth) && StubFormat.Inspect(pth).IsConfirmedStub && (msg ?? "").Contains("could not be verified"), msg);
+    Check("SR170d state still stubbed", EntryState(reg, pth) == "stubbed", EntryState(reg, pth) ?? "null");
+    // CONTROL: Sonarr reachable and clean (episode file sits on ANOTHER path -> direct fails,
+    // verdict probes succeed) -> the Seerr season request goes out as before
+    var (env2, ep2, reg2, pth2) = SeerrEpEnv(Path.Combine(tmpRoot, "sr170d2-" + Guid.NewGuid().ToString("N")), "Show R5E", "5102", 1, "opSR5", extra: c => { c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; });
+    var folder2 = Path.GetDirectoryName(pth2).Replace('\\', '/');
+    var bodies2 = new List<string>(); var posts2 = new List<string>();
+    SeerrEpFactory(env2.Svc, tvJson.Replace("Show R5D", "Show R5E"), SeerrCreated, posts2, bodies2);
+    env2.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        if (m == "GET" && q.StartsWith("/api/v3/series?")) return ArrOk("[{\"id\":3,\"path\":\"" + folder2 + "\"}]");
+        if (m == "GET" && q.StartsWith("/api/v3/episode?")) return ArrOk("[{\"id\":11,\"seasonNumber\":1,\"episodeNumber\":1,\"episodeFileId\":22}]");
+        if (m == "GET" && q.StartsWith("/api/v3/episodefile/22")) return ArrOk("{\"id\":22,\"path\":\"" + folder2 + "/Other.mkv\"}"); // NOT the recorded file -> direct fails
+        return ArrOk("[]");
+    };
+    var (ok2, msg2) = env2.Svc.RequestRestorationOnPlayback(ep2, env2.User.Id);
+    var jo = bodies2.Count == 1 ? Newtonsoft.Json.Linq.JObject.Parse(bodies2[0]) : null;
+    Check("SR170d Sonarr reachable + clean (not shared) -> Seerr proceeds (season 1)",
+        ok2 && posts2.Count == 1 && jo != null && (int)jo["mediaId"] == 5102 && (int)jo["seasons"][0] == 1, msg2 + " " + string.Join("|", bodies2));
+});
+
+// ================= public compatibility pass =================
+
+Test("H17 settings page API base survives reverse-proxy base paths", () =>
+{
+    var d = AppContext.BaseDirectory; string html = null;
+    for (var i = 0; i < 6 && d != null; i++) { var c = Path.Combine(d, "Configuration", "configPage.html"); if (File.Exists(c)) { html = File.ReadAllText(c); break; } d = Path.GetDirectoryName(d); }
+    Check("H17 page found", html != null);
+    Check("H17 no bare origin+root API", html != null && !html.Contains("var API = location.origin + '/';"));
+    Check("H17 anchors on the web app /web/ segment", html != null && html.Contains("indexOf('/web/')"));
+    Check("H17 prefix-aware base + origin fallback", html != null && html.Contains("location.origin + p.substring(0, i) + '/'") && html.Contains("return location.origin + '/';"));
+    // Live check on a fresh 12.4: the 12.x web client stores per-server credentials in
+    // jellyfin_credentials (no jellyfin-token key), so the token lookup must read both.
+    Check("H17 token: legacy jellyfin-token kept", html != null && html.Contains("jellyfin-token"));
+    Check("H17 token: jellyfin_credentials per-server lookup", html != null && html.Contains("jellyfin_credentials") && html.Contains("AccessToken") && html.Contains("location.origin.indexOf(s.LocalAddress) === 0"));
+});
+
+Test("CP1 registry/journal folder resolves into the persistent Jellyfin data dir", () =>
+{
+    var tmp = Path.Combine(Path.GetTempPath(), "aod-cp1-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(tmp);
+    var paths = (MediaBrowser.Common.Configuration.IApplicationPaths)MakeProxy(typeof(MediaBrowser.Common.Configuration.IApplicationPaths), (m, a) => m.Name == "get_PluginsPath" ? tmp : null);
+    var f1 = PluginServiceRegistrator.ResolveDataFolder(paths);
+    Check("CP1 target = plugins path + plugin namespace", f1.Contains("Jellyfin.Plugin.ArchiveOnDelete"), f1);
+    var legacy = Path.Combine(AppContext.BaseDirectory, "stubber-data");
+    var orphan = Path.Combine(AppContext.BaseDirectory, "archive-on-delete-data");
+    Directory.CreateDirectory(legacy);
+    File.WriteAllText(Path.Combine(legacy, "registry.json"), "[{\"ItemId\":\"legacy\"}]");
+    var f2 = PluginServiceRegistrator.ResolveDataFolder(paths);
+    Check("CP1 legacy registry migrated into the data dir", File.Exists(Path.Combine(f2, "registry.json")));
+    Check("CP1 legacy source kept (rollback safety)", File.Exists(Path.Combine(legacy, "registry.json")));
+    File.WriteAllText(Path.Combine(f2, "registry.json"), "[{\"ItemId\":\"persistent\"}]");
+    var f3 = PluginServiceRegistrator.ResolveDataFolder(paths);
+    Check("CP1 populated data dir wins over legacy", File.ReadAllText(Path.Combine(f3, "registry.json")).Contains("persistent"));
+    var f4 = PluginServiceRegistrator.ResolveDataFolder(null);
+    Check("CP1 host-less fallback keeps the old install-dir location", (AppContext.BaseDirectory ?? "").Length > 0 && f4.StartsWith(AppContext.BaseDirectory), f4);
+    try { Directory.Delete(tmp, true); } catch { }
+    try { Directory.Delete(legacy, true); } catch { }
+    try { Directory.Delete(orphan, true); } catch { }
+});
+
+Test("CP1b legacy migration (registry + journal + artwork) is atomic and restart-safe", () =>
+{
+    var tmp = Path.Combine(Path.GetTempPath(), "aod-cp1b-" + Guid.NewGuid().ToString("N"));
+    var paths = (MediaBrowser.Common.Configuration.IApplicationPaths)MakeProxy(typeof(MediaBrowser.Common.Configuration.IApplicationPaths), (m, a) => m.Name == "get_PluginsPath" ? tmp : null);
+    var legacy = Path.Combine(AppContext.BaseDirectory, "stubber-data");
+    // an older install: registry + journal + badge artwork stash (images/<id>/*.orig)
+    Directory.CreateDirectory(Path.Combine(legacy, "images", "item7"));
+    File.WriteAllText(Path.Combine(legacy, "registry.json"), "[{\"ItemId\":\"legacy\"}]");
+    File.WriteAllText(Path.Combine(legacy, "journal.json"), "[{\"op\":\"legacy\"}]");
+    File.WriteAllText(Path.Combine(legacy, "images", "item7", "Primary.orig"), "artwork-bytes");
+    var f = PluginServiceRegistrator.ResolveDataFolder(paths);
+    var target = Path.Combine(tmp, "Jellyfin.Plugin.ArchiveOnDelete");
+    Check("CP1b registry+journal+artwork all migrated", File.ReadAllText(Path.Combine(target, "registry.json")).Contains("legacy")
+        && File.ReadAllText(Path.Combine(target, "journal.json")).Contains("legacy")
+        && File.ReadAllText(Path.Combine(target, "images", "item7", "Primary.orig")) == "artwork-bytes");
+    Check("CP1b completion marker written, sources kept", File.Exists(Path.Combine(target, PluginServiceRegistrator.MigrationMarker))
+        && File.Exists(Path.Combine(legacy, "registry.json")) && File.Exists(Path.Combine(legacy, "images", "item7", "Primary.orig")));
+    Check("CP1b no .migrating temp files after a clean pass", Directory.GetFiles(target, "*.migrating", SearchOption.AllDirectories).Length == 0);
+    // marker short-circuits: legacy changes afterwards must NOT be re-copied
+    File.WriteAllText(Path.Combine(legacy, "registry.json"), "[{\"ItemId\":\"CHANGED-AFTER-MIGRATION\"}]");
+    var f2 = PluginServiceRegistrator.ResolveDataFolder(paths);
+    Check("CP1b completed migration never re-runs", f2 == target && !File.ReadAllText(Path.Combine(target, "registry.json")).Contains("CHANGED"));
+    // interrupted pass (crash between copy and move): orphan temp dropped, missing files resume
+    var tmp2 = Path.Combine(Path.GetTempPath(), "aod-cp1b2-" + Guid.NewGuid().ToString("N"));
+    var paths2 = (MediaBrowser.Common.Configuration.IApplicationPaths)MakeProxy(typeof(MediaBrowser.Common.Configuration.IApplicationPaths), (m, a) => m.Name == "get_PluginsPath" ? tmp2 : null);
+    var target2 = Path.Combine(tmp2, "Jellyfin.Plugin.ArchiveOnDelete");
+    Directory.CreateDirectory(target2);
+    File.WriteAllText(Path.Combine(target2, "journal.json"), "[{\"op\":\"legacy\"}]"); // half-migrated: journal landed, registry never did
+    File.WriteAllText(Path.Combine(target2, "registry.json.migrating"), "GARBAGE-HALF-COPY");
+    var f3 = PluginServiceRegistrator.ResolveDataFolder(paths2);
+    Check("CP1b interrupted pass resumes: registry lands, journal untouched, marker written",
+        f3 == target2 && File.ReadAllText(Path.Combine(target2, "registry.json")).Contains("CHANGED-AFTER-MIGRATION")
+        && File.ReadAllText(Path.Combine(target2, "journal.json")) == "[{\"op\":\"legacy\"}]"
+        && File.Exists(Path.Combine(target2, PluginServiceRegistrator.MigrationMarker)));
+    Check("CP1b orphan .migrating cleaned, nothing half-written left", !File.Exists(Path.Combine(target2, "registry.json.migrating"))
+        && Directory.GetFiles(target2, "*.migrating", SearchOption.AllDirectories).Length == 0);
+    try { Directory.Delete(tmp, true); } catch { }
+    try { Directory.Delete(tmp2, true); } catch { }
+    try { Directory.Delete(legacy, true); } catch { }
+});
+
+Test("CP2 path comparisons follow the operating system", () =>
+{
+    var win = OperatingSystem.IsWindows();
+    Check("CP2 comparer matches OS", (StubRegistry.PathCmp == StringComparison.OrdinalIgnoreCase) == win);
+    var dir = Path.Combine(Path.GetTempPath(), "aod-cp2-" + Guid.NewGuid().ToString("N"));
+    var reg = new StubRegistry(dir);
+    var p1 = win ? "M:\\Movies\\A.MKV" : "/movies/A.MKV";
+    var p2 = win ? "m:\\movies\\a.mkv" : "/movies/a.mkv";
+    reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Path = p1, State = "stubbed" });
+    var hit = reg.FindByPath(p2);
+    Check("CP2 case-differing path resolves the same file on Windows", !win || hit != null);
+    Check("CP2 case-differing paths stay distinct on Linux", win || hit == null);
+    Check("CP2 per-path lock follows OS semantics", (StubRegistry.PathLock(p1) == StubRegistry.PathLock(p2)) == win);
+    try { Directory.Delete(dir, true); } catch { }
+});
+
+Test("CP6 real case-differing FILES stay distinct on a case-sensitive filesystem (merge on Windows)", () =>
+{
+    var win = OperatingSystem.IsWindows();
+    var dir = Path.Combine(Path.GetTempPath(), "aod-cp6-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    var upper = Path.Combine(dir, "A.MKV");
+    var lower = Path.Combine(dir, "a.mkv");
+    File.WriteAllBytes(upper, new byte[] { 1 });
+    File.WriteAllBytes(lower, new byte[] { 2 });
+    var realCount = Directory.GetFiles(dir).Length;
+    Check("CP6 host filesystem behaves per OS", win ? realCount == 1 : realCount == 2, "files=" + realCount);
+    var reg = new StubRegistry(dir);
+    reg.Put(new StubEntry { ItemId = "up", Path = upper, State = "stubbed" });
+    if (win)
+    {
+        Check("CP6 Windows treats case-variants as the same file (ignore-case semantics)", string.Equals(upper, lower, StringComparison.OrdinalIgnoreCase));
+    }
+    else
+    {
+        // the real POSIX filesystem (ubuntu CI runner, Linux installs) is case-SENSITIVE
+        reg.Put(new StubEntry { ItemId = "low", Path = lower, State = "stubbed" });
+        Check("CP6 FindByPath resolves each case-variant to its OWN entry", reg.FindByPath(upper) != null && reg.FindByPath(upper).ItemId == "up" && reg.FindByPath(lower) != null && reg.FindByPath(lower).ItemId == "low");
+        Check("CP6 per-path locks differ for case-variants", StubRegistry.PathLock(upper) != StubRegistry.PathLock(lower));
+        reg.RemoveForPath(lower);
+        Check("CP6 removing one variant leaves the other intact", reg.FindByPath(upper) != null && reg.FindByPath(upper).ItemId == "up" && reg.FindByPath(lower) == null);
+    }
+    try { Directory.Delete(dir, true); } catch { }
+});
+
+Test("CP7 unwritable data dir fails HONESTLY (real POSIX permissions; CI runners are non-root)", () =>
+{
+    if (OperatingSystem.IsWindows())
+    {
+        // POSIX chmod is not the Windows permission model; the save-failure contract is
+        // covered on every OS by the FailAfterSave seam (D5b honest failure).
+        Check("CP7 skipped on Windows (POSIX permission model)", true);
+        return;
+    }
+    var dir = Path.Combine(Path.GetTempPath(), "aod-cp7-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    var reg = new StubRegistry(dir);
+    reg.Put(new StubEntry { ItemId = "x", Path = Path.Combine(dir, "m.mkv"), State = "stubbed" });
+    // the Docker/container reality: a non-root user (PUID/PGID) without write access to the volume
+    File.SetUnixFileMode(dir, UnixFileMode.UserRead | UnixFileMode.UserExecute); // chmod(2) on the dir
+    try
+    {
+        Check("CP7 Save() into a read-only dir returns false (never a silent success)", !reg.Save());
+        Check("CP7 in-memory state untouched by the failed save", reg.FindByPath(Path.Combine(dir, "m.mkv")) != null && reg.FindByPath(Path.Combine(dir, "m.mkv")).ItemId == "x");
+    }
+    finally
+    {
+        File.SetUnixFileMode(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+    // migration fallback: unwritable TARGET + legacy registry -> stay on the legacy folder, never blind
+    var tmp = Path.Combine(Path.GetTempPath(), "aod-cp7b-" + Guid.NewGuid().ToString("N"));
+    var target = Path.Combine(tmp, "Jellyfin.Plugin.ArchiveOnDelete");
+    Directory.CreateDirectory(target);
+    File.SetUnixFileMode(target, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+    var legacy = Path.Combine(AppContext.BaseDirectory, "stubber-data");
+    Directory.CreateDirectory(legacy);
+    File.WriteAllText(Path.Combine(legacy, "registry.json"), "[{\"ItemId\":\"legacy\"}]");
+    var paths = (MediaBrowser.Common.Configuration.IApplicationPaths)MakeProxy(typeof(MediaBrowser.Common.Configuration.IApplicationPaths), (m, a) => m.Name == "get_PluginsPath" ? tmp : null);
+    var f = PluginServiceRegistrator.ResolveDataFolder(paths);
+    Check("CP7 unwritable target falls back to the legacy folder (never blind)", f == legacy, f);
+    Check("CP7 legacy source untouched by the failed migration", File.Exists(Path.Combine(legacy, "registry.json")));
+    File.SetUnixFileMode(target, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    try { Directory.Delete(tmp, true); } catch { }
+    try { Directory.Delete(legacy, true); } catch { }
+});
+
+Test("CP4/CP5 Moonfin hints host-derived, build scripts free of machine defaults", () =>
+{
+    var dir = Path.Combine(Path.GetTempPath(), "aod-cp4-" + Guid.NewGuid().ToString("N"));
+    var reg = new StubRegistry(dir);
+    var paths = (MediaBrowser.Common.Configuration.IApplicationPaths)MakeProxy(typeof(MediaBrowser.Common.Configuration.IApplicationPaths), (m, a) =>
+        m.Name == "get_PluginConfigurationsPath" ? "/cfg" : (m.Name == "get_DataPath" ? "/data" : null));
+    StubService SvcWith(MediaBrowser.Common.Configuration.IApplicationPaths p) => new StubService(
+        (ILibraryManager)MakeProxy(typeof(ILibraryManager), (m, a) => null),
+        (IUserDataManager)MakeProxy(typeof(IUserDataManager), (m, a) => null),
+        (IUserManager)MakeProxy(typeof(IUserManager), (m, a) => null),
+        reg,
+        (ISessionManager)MakeProxy(typeof(ISessionManager), (m, a) => null),
+        LoggerFor<StubService>(),
+        p);
+    var cands = SvcWith(paths).MoonfinHintCandidates();
+    Check("CP4 Jellyfin plugin configurations dir first", cands.Count >= 2 && cands[0] == Path.Combine("/cfg", "Moonfin.Server.xml"), string.Join(" | ", cands));
+    Check("CP4 data-dir candidate second", cands.Count >= 2 && cands[1] == Path.Combine("/data", "configurations", "Moonfin.Server.xml"));
+    var cands2 = SvcWith(null).MoonfinHintCandidates();
+    Check("CP4 host-less: install-dir candidates only", cands2.Count == 2 && cands2[0].StartsWith(AppContext.BaseDirectory ?? ""), string.Join(" | ", cands2));
+    var d = AppContext.BaseDirectory; var root = d;
+    for (var i = 0; i < 6 && d != null; i++) { if (Directory.Exists(Path.Combine(d, "Configuration"))) { root = d; break; } d = Path.GetDirectoryName(d); }
+    var bad = Directory.GetFiles(root, "*.cs", SearchOption.TopDirectoryOnly).Where(f => File.ReadAllText(f).Contains(@"C:\ProgramData")).ToList();
+    Check("CP5 no C:\\ProgramData literal in runtime sources", bad.Count == 0, string.Join(", ", bad));
+    var csproj = File.ReadAllText(Path.Combine(root, "ArchiveOnDelete.csproj"));
+    Check("CP5 csproj has no machine-specific default JfDir", !csproj.Contains(@"C:\Program Files\Jellyfin"));
+    Check("CP5 csproj defaults to the official NuGet packages", csproj.Contains("PackageReference Include=\"Jellyfin.Controller\""));
+    var buildPs1 = File.ReadAllText(Path.Combine(root, "build.ps1"));
+    Check("CP5 build.ps1 carries no machine-specific defaults", !buildPs1.Contains(@"C:\ProgramData") && !buildPs1.Contains(@"C:\Program Files\Jellyfin") && buildPs1.Contains("JF_PLUGINS"));
+    try { Directory.Delete(dir, true); } catch { }
+});
+
+// ================= acceptance round: badge gating, honest notices, batch caches =================
+
+string PngArt(string path)
+{
+    Directory.CreateDirectory(Path.GetDirectoryName(path));
+    using var bmp = new SkiaSharp.SKBitmap(320, 180);
+    using var canvas = new SkiaSharp.SKCanvas(bmp);
+    canvas.Clear(SkiaSharp.SKColors.DarkSlateGray);
+    using var img = SkiaSharp.SKImage.FromBitmap(bmp);
+    using var d = img.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+    File.WriteAllBytes(path, d.ToArray());
+    return path;
+}
+void ClearBadgeThrottle(StubService svc, string itemId)
+{
+    var f = typeof(StubService).GetField("_badgeLastApply", BindingFlags.NonPublic | BindingFlags.Instance);
+    ((System.Collections.Concurrent.ConcurrentDictionary<string, DateTime>)f.GetValue(svc)).TryRemove(itemId, out _);
+}
+object InvokePriv(object target, string name, params object[] args)
+{
+    var mi = target.GetType().GetMethod(name, BindingFlags.NonPublic | BindingFlags.Instance);
+    return mi.Invoke(target, args);
+}
+List<MediaBrowser.Model.Entities.VirtualFolderInfo> VFs(string data) => new()
+{ new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+
+Test("AC1 BadgeEnabled off: no badge at the archive entry point and on refresh events", () =>
+{
+    var data = Path.Combine(tmpRoot, "ac1-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T.mkv"), 400000);
+    var item = MovieFile(pth, "AC1");
+    var art = PngArt(Path.Combine(data, "art.png"));
+    item.ImageInfos = new[] { new MediaBrowser.Controller.Entities.ItemImageInfo { Path = art, Type = MediaBrowser.Model.Entities.ImageType.Primary, DateModified = DateTime.UtcNow } };
+    EventHandler<ItemChangeEventArgs> captured = null;
+    var env = MakeEnv(item: item, data: data, cfg: c => c.BadgeEnabled = false, libOverride: (m, a) =>
+    {
+        if (m.Name == "add_ItemUpdated") { captured = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return new List<BaseItem> { item };
+        if (m.Name == "GetItemById") return a[0] is Guid g && g == item.Id ? item : null;
+        return null;
+    });
+    Check("AC1 archived with badge off", env.Svc.StubItemCore(item).ok);
+    Check("AC1 artwork NOT repointed", item.ImageInfos[0].Path == art, item.ImageInfos[0].Path);
+    Check("AC1 no badge file", !StubBadge.IsBadgePath(data, item.ImageInfos[0].Path));
+    captured?.Invoke(null, new ItemChangeEventArgs { Item = item });
+    Check("AC1 refresh event with badge off: artwork untouched", item.ImageInfos[0].Path == art, item.ImageInfos[0].Path);
+});
+
+Test("AC2 stale events never re-badge a restored item; the badge gate revalidates under the lock", () =>
+{
+    var data = Path.Combine(tmpRoot, "ac2-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T.mkv"), 400000);
+    var item = MovieFile(pth, "AC2");
+    var art = PngArt(Path.Combine(data, "art.png"));
+    item.ImageInfos = new[] { new MediaBrowser.Controller.Entities.ItemImageInfo { Path = art, Type = MediaBrowser.Model.Entities.ImageType.Primary, DateModified = DateTime.UtcNow } };
+    EventHandler<ItemChangeEventArgs> captured = null;
+    var env = MakeEnv(item: item, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "add_ItemUpdated") { captured = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return new List<BaseItem> { item };
+        if (m.Name == "GetItemById") return a[0] is Guid g && g == item.Id ? item : null;
+        return null;
+    });
+    Check("AC2 archived + badged", env.Svc.StubItemCore(item).ok && StubBadge.IsBadgePath(data, item.ImageInfos[0].Path), item.ImageInfos[0].Path);
+    // verified restore: placeholder removed, real file back, restore confirmed + stripped
+    env.Svc.UnstubItem(item.Id.ToString(), false);
+    File.WriteAllBytes(pth, new byte[400000]);
+    var (okR, msgR) = env.Svc.UnstubItem(item.Id.ToString(), false);
+    Check("AC2 restored + badge stripped", okR && item.ImageInfos[0].Path == art, msgR + " " + item.ImageInfos[0].Path);
+    // stale event aimed at the restored item (throttle cleared so ONLY the gate can stop it)
+    ClearBadgeThrottle(env.Svc, item.Id.ToString());
+    captured?.Invoke(null, new ItemChangeEventArgs { Item = item });
+    Check("AC2 stale event does not re-badge", item.ImageInfos[0].Path == art, item.ImageInfos[0].Path);
+    // the gate itself revalidates: invoked directly on a restored entry, no badge
+    InvokePriv(env.Svc, "ApplyBadgeGated", item);
+    Check("AC2 ApplyBadgeGated refuses a restored entry", item.ImageInfos[0].Path == art, item.ImageInfos[0].Path);
+    // re-archive race: the same item archived AGAIN is a fresh cycle - the badge returns
+    var (ok2, m2) = env.Svc.StubItemCore(item);
+    Check("AC2 re-archived", ok2, m2);
+    Check("AC2 fresh badge on the re-archive", StubBadge.IsBadgePath(data, item.ImageInfos[0].Path) && item.ImageInfos[0].Path != art, item.ImageInfos[0].Path);
+});
+
+Test("AC3 stale strip never touches an active archive; a restored entry still strips", () =>
+{
+    var data = Path.Combine(tmpRoot, "ac3-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T.mkv"), 400000);
+    var item = MovieFile(pth, "AC3");
+    var art = PngArt(Path.Combine(data, "art.png"));
+    item.ImageInfos = new[] { new MediaBrowser.Controller.Entities.ItemImageInfo { Path = art, Type = MediaBrowser.Model.Entities.ImageType.Primary, DateModified = DateTime.UtcNow } };
+    var env = MakeEnv(item: item, data: data);
+    Check("AC3 archived + badged", env.Svc.StubItemCore(item).ok && StubBadge.IsBadgePath(data, item.ImageInfos[0].Path));
+    var markedName = item.Name;
+    env.Reg.Mutate(item.Id.ToString(), x => x.MarkersPending = true); // a stale pending flag from an old cycle
+    var stripped = (bool)InvokePriv(env.Svc, "StripMarkers", item);
+    Check("AC3 strip refused while the entry is stubbed", !stripped && item.Name == markedName, item.Name);
+    Check("AC3 badge untouched while stubbed", StubBadge.IsBadgePath(data, item.ImageInfos[0].Path), item.ImageInfos[0].Path);
+    Check("AC3 markers intact while stubbed", item.Overview.StartsWith(StubService.OverviewNotice), item.Overview);
+    // control: a genuinely restored entry still strips
+    env.Reg.Mutate(item.Id.ToString(), x => x.State = "awaiting-restoration");
+    var stripped2 = (bool)InvokePriv(env.Svc, "StripMarkers", item);
+    Check("AC3 strip runs for awaiting-restoration", stripped2 && !item.Name.EndsWith(" [Archived]"), item.Name);
+});
+
+Test("AC4 manifest write failure: artwork NOT repointed, no temp litter (atomic-before-repoint)", () =>
+{
+    var data = Path.Combine(tmpRoot, "ac4-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T.mkv"), 400000);
+    var item = MovieFile(pth, "AC4");
+    var art = PngArt(Path.Combine(data, "art.png"));
+    item.ImageInfos = new[] { new MediaBrowser.Controller.Entities.ItemImageInfo { Path = art, Type = MediaBrowser.Model.Entities.ImageType.Primary, DateModified = DateTime.UtcNow } };
+    // occupy the manifest path with a directory: the atomic Move over it MUST fail
+    Directory.CreateDirectory(StubBadge.ManifestPath(data, item.Id.ToString()));
+    var env = MakeEnv(item: item, data: data);
+    Check("AC4 archive stays best-effort ok", env.Svc.StubItemCore(item).ok);
+    Check("AC4 artwork NOT repointed without a committed manifest", item.ImageInfos[0].Path == art, item.ImageInfos[0].Path);
+    var folder = StubBadge.ImagesFolder(data, item.Id.ToString());
+    var litter = Directory.GetFiles(folder, "*.tmp-*", SearchOption.AllDirectories);
+    Check("AC4 no temp litter after the failed write", litter.Length == 0, string.Join(",", litter));
+    // control: once the manifest path is free, the same entry stamps normally
+    Directory.Delete(StubBadge.ManifestPath(data, item.Id.ToString()));
+    ClearBadgeThrottle(env.Svc, item.Id.ToString());
+    InvokePriv(env.Svc, "ApplyBadgeGated", item);
+    Check("AC4 control: manifest + repoint once writable", StubBadge.IsBadgePath(data, item.ImageInfos[0].Path) && File.Exists(StubBadge.ManifestPath(data, item.Id.ToString())), item.ImageInfos[0].Path);
+});
+
+Test("AC5 restore sentence is flag-only: fixed text regardless of provider config, stored identity or shared files (no probe under the gate)", () =>
+{
+    string Sentence(bool movie, Action<PluginConfiguration> cfg, Action<StubEntry> seed)
+    {
+        var data = Path.Combine(tmpRoot, "ac5-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(data);
+        var reg = new StubRegistry(data);
+        var ipath = Path.Combine(data, movie ? "m.mkv" : "e.mkv");
+        WriteStub(ipath, "opAC5"); // a confirmed stub: Reconcile keeps the entry "stubbed"
+        BaseItem it = movie
+            ? MovieFile(ipath, "AC5")
+            : new FakeEpisode { Id = Guid.NewGuid(), Name = "AC5E", Path = ipath, ParentIndexNumber = 1, IndexNumber = 2 };
+        reg.Put(new StubEntry { ItemId = it.Id.ToString(), Title = it.Name, Path = it.Path, State = "stubbed", OpId = "opAC5", Kind = movie ? "movie" : "episode", StubbedAt = DateTime.UtcNow.ToString("o") });
+        reg.Save();
+        if (seed != null) reg.Mutate(it.Id.ToString(), seed); // FindByItem hands out a SHALLOW COPY - seed through Mutate
+        EventHandler<ItemChangeEventArgs> captured = null;
+        var env = MakeEnv(item: it, data: data, reg: reg, cfg: cfg, libOverride: (m, a) =>
+        {
+            if (m.Name == "add_ItemUpdated") { captured = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+            if (m.Name == "GetVirtualFolders") return VFs(data);
+            if (m.Name == "GetItemList") return new List<BaseItem> { it };
+            if (m.Name == "GetItemById") return a[0] is Guid g && g == it.Id ? it : null;
+            return null;
+        });
+        it.Overview = "user text";
+        it.Name = "plain";
+        captured?.Invoke(null, new ItemChangeEventArgs { Item = it });
+        return it.Overview;
+    }
+    var radarr = (Action<PluginConfiguration>)(c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; });
+    var sonarr = (Action<PluginConfiguration>)(c => { c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; });
+    var want = StubService.OverviewNotice + StubService.PlayRestoreNotice + "\n\nuser text";
+    var bare = StubService.OverviewNotice + "\n\nuser text";
+    Check("AC5 stored Radarr id WITHOUT Radarr config: fixed sentence anyway", Sentence(true, null, x => x.RadarrMovieId = 42) == want);
+    Check("AC5 stored Radarr id WITH Radarr config: same fixed sentence", Sentence(true, radarr, x => x.RadarrMovieId = 42) == want);
+    Check("AC5 stored Sonarr identity WITHOUT Sonarr config: same fixed sentence", Sentence(false, null, x => { x.SonarrSeriesId = 7; x.SonarrEpisodeIds = "11"; }) == want);
+    Check("AC5 stored Sonarr identity WITH Sonarr config: same fixed sentence", Sentence(false, sonarr, x => { x.SonarrSeriesId = 7; x.SonarrEpisodeIds = "11"; }) == want);
+    Check("AC5 shared Sonarr file: same fixed sentence (the refusal is a play-time gate)", Sentence(false, sonarr, x => { x.SonarrSeriesId = 7; x.SonarrEpisodeIds = "11"; x.SonarrSharedFile = true; }) == want);
+    Check("AC5 Seerr enabled but URL unconfigured: same fixed sentence", Sentence(true, c => { c.SeerrEnabled = true; c.SeerrApiKey = "sk"; }, x => x.SeerrTmdbId = "123") == want);
+    Check("AC5 Seerr fully configured: same fixed sentence", Sentence(true, c => { c.SeerrEnabled = true; c.SeerrUrl = "http://seerr.test"; c.SeerrApiKey = "sk"; }, x => x.SeerrTmdbId = "123") == want);
+    Check("AC5 playback setting off: sentence omitted, description intact", Sentence(true, c => c.RestoreOnPlayback = false, null) == bare);
+    // probe-free gate: the unconfigured-URL case must NOT block on a connectivity probe
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    Sentence(true, c => { c.SeerrEnabled = true; c.SeerrApiKey = "sk"; }, x => x.SeerrTmdbId = "123");
+    sw.Stop();
+    Check("AC5 notice gate never blocks on a provider probe", sw.ElapsedMilliseconds < 2500, sw.ElapsedMilliseconds + "ms");
+});
+
+Test("AC6 Seerr archive-time advisory runs ONLY when the restore promise depends on Seerr", () =>
+{
+    // Radarr link present: the promise rides on Radarr - no Seerr advisory call at all
+    var data = Path.Combine(tmpRoot, "ac6a-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "Movie", "movie.mkv"), 400000);
+    var mv = MovieFile(pth, "AC6a");
+    var env = MakeEnv(item: mv, data: data, cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; c.SeerrEnabled = true; c.SeerrUrl = "http://seerr.test"; c.SeerrApiKey = "sk"; });
+    var fwd = pth.Replace('\\', '/');
+    env.Svc.Sender = req =>
+    {
+        var q = req.RequestUri.PathAndQuery; var m = req.Method.ToString();
+        if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[{\"id\":5,\"path\":\"C:/m5\",\"movieFile\":{\"path\":\"" + fwd + "\"}}]");
+        if (m == "GET") return ArrOk("[]");
+        return ArrOk("{\"id\":5}");
+    };
+    int seerrFactory = 0;
+    env.Svc.SeerrClientFactory = (u, k) => { seerrFactory++; var c = new SeerrClient(u, k); c.Sender = req => ArrOk("{\"title\":\"x\",\"mediaInfo\":{\"status\":4,\"requests\":[]}}"); return c; };
+    Check("AC6a archived via Radarr", env.Svc.StubItemCore(mv).ok);
+    Check("AC6a Radarr link recorded", env.Reg.FindByItem(mv.Id.ToString()).RadarrMovieId == 5);
+    Check("AC6a NO Seerr advisory when Radarr carries the promise", seerrFactory == 0, "factory=" + seerrFactory);
+    // no Radarr link: Seerr is the only fallback - the advisory must run
+    var data2 = Path.Combine(tmpRoot, "ac6b-" + Guid.NewGuid().ToString("N"));
+    var pth2 = BigFile(Path.Combine(data2, "Movie", "movie.mkv"), 400000);
+    var mv2 = MovieFile(pth2, "AC6b");
+    var env2 = MakeEnv(item: mv2, data: data2, cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; c.SeerrEnabled = true; c.SeerrUrl = "http://seerr.test"; c.SeerrApiKey = "sk"; });
+    env2.Svc.Sender = req => req.Method.ToString() == "GET" && req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie?") ? ArrOk("[]") : ArrOk("[]");
+    int seerrFactory2 = 0;
+    env2.Svc.SeerrClientFactory = (u, k) => { seerrFactory2++; var c = new SeerrClient(u, k); c.Sender = req => ArrOk("{\"title\":\"x\",\"mediaInfo\":{\"status\":4,\"requests\":[]}}"); return c; };
+    Check("AC6b archived without a provider link", env2.Svc.StubItemCore(mv2).ok && env2.Reg.FindByItem(mv2.Id.ToString()).RadarrMovieId == null);
+    Check("AC6b Seerr advisory runs when Seerr is the only fallback", seerrFactory2 >= 1, "factory=" + seerrFactory2);
+});
+
+Test("AC7 targeted path lookup keeps shared-file detection exact and fails closed", () =>
+{
+    var data = Path.Combine(tmpRoot, "ac7-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "shared.mkv"), 400000);
+    var mv = MovieFile(pth, "AC7");
+    var mv2 = MovieFile(pth, "AC7b"); // SAME file, second library item
+    Func<MediaBrowser.Controller.Entities.InternalItemsQuery, List<BaseItem>> pathAware = q =>
+    {
+        var all = new List<BaseItem> { mv, mv2 };
+        // Path honoured -> exact answer; a Path-less enumeration UNDER-delivers on purpose,
+        // so only the TARGETED lookup can produce the count of 2 (removing the targeted
+        // branch would silently archive a shared file and fail this check).
+        return q != null && !string.IsNullOrEmpty(q.Path) ? all.Where(i => string.Equals(i.Path, q.Path, StringComparison.OrdinalIgnoreCase)).ToList() : new List<BaseItem> { mv };
+    };
+    var env = MakeEnv(item: mv, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return pathAware(a[0] as MediaBrowser.Controller.Entities.InternalItemsQuery);
+        if (m.Name == "GetItemById") return a[0] is Guid g ? new[] { mv, mv2 }.FirstOrDefault(i => i.Id == g) : null;
+        return null;
+    });
+    var (ok, msg) = env.Svc.StubItemCore(mv);
+    Check("AC7 shared file refused via the targeted lookup", !ok && (msg ?? "").Contains("shared"), msg);
+    // the library IGNORES the Path filter: the enumeration fallback must still count exactly
+    var data2 = Path.Combine(tmpRoot, "ac7b-" + Guid.NewGuid().ToString("N"));
+    var pth2 = BigFile(Path.Combine(data2, "shared.mkv"), 400000);
+    var mvB = MovieFile(pth2, "AC7c");
+    var mvB2 = MovieFile(pth2, "AC7d");
+    var env2 = MakeEnv(item: mvB, data: data2, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") return VFs(data2);
+        if (m.Name == "GetItemList") return new List<BaseItem> { mvB, mvB2 }; // Path filter ignored
+        if (m.Name == "GetItemById") return a[0] is Guid g ? new[] { mvB, mvB2 }.FirstOrDefault(i => i.Id == g) : null;
+        return null;
+    });
+    var (ok2, msg2) = env2.Svc.StubItemCore(mvB);
+    Check("AC7 shared file refused via the fallback when Path is unsupported", !ok2 && (msg2 ?? "").Contains("shared"), msg2);
+    // a library that cannot answer at all: fail closed, never assume "not shared"
+    var data3 = Path.Combine(tmpRoot, "ac7c-" + Guid.NewGuid().ToString("N"));
+    var pth3 = BigFile(Path.Combine(data3, "T.mkv"), 400000);
+    var mvC = MovieFile(pth3, "AC7e");
+    var env3 = MakeEnv(item: mvC, data: data3, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") return VFs(data3);
+        if (m.Name == "GetItemList") throw new InvalidOperationException("boom");
+        if (m.Name == "GetItemById") return a[0] is Guid g && g == mvC.Id ? mvC : null;
+        return null;
+    });
+    var (ok3, msg3) = env3.Svc.StubItemCore(mvC);
+    Check("AC7 unqueryable library fails closed", !ok3 && (msg3 ?? "").Contains("Cannot verify"), msg3);
+    // single item, Path honoured: archives normally
+    var data4 = Path.Combine(tmpRoot, "ac7d-" + Guid.NewGuid().ToString("N"));
+    var pth4 = BigFile(Path.Combine(data4, "T.mkv"), 400000);
+    var mvD = MovieFile(pth4, "AC7f");
+    var env4 = MakeEnv(item: mvD, data: data4, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") return VFs(data4);
+        if (m.Name == "GetItemList")
+        {
+            var q = a[0] as MediaBrowser.Controller.Entities.InternalItemsQuery;
+            return q != null && !string.IsNullOrEmpty(q.Path) && !string.Equals(q.Path, pth4, StringComparison.OrdinalIgnoreCase) ? new List<BaseItem>() : new List<BaseItem> { mvD };
+        }
+        if (m.Name == "GetItemById") return a[0] is Guid g && g == mvD.Id ? mvD : null;
+        return null;
+    });
+    Check("AC7 single item archives via the targeted lookup", env4.Svc.StubItemCore(mvD).ok);
+});
+
+Test("AC8 batch provider caches: one listing scan per batch, not per child", () =>
+{
+    // Sonarr season batch: 3 episodes, 600 series, 24 episodes in Sonarr
+    var data = Path.Combine(tmpRoot, "ac8a-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir;
+    var eps = new List<FakeEpisode>();
+    for (int i = 1; i <= 3; i++)
+    {
+        var e = new FakeEpisode(); e.Id = Guid.NewGuid(); e.Name = "E" + i; e.ParentId = season.Id;
+        e.ParentIndexNumber = 1; e.IndexNumber = i;
+        e.Path = BigFile(Path.Combine(showDir, "S01E" + i.ToString("D2") + ".mkv"), 400000);
+        eps.Add(e);
+    }
+    var children = new List<BaseItem> { season };
+    children.AddRange(eps);
+    var seriesJson = new Newtonsoft.Json.Linq.JArray();
+    for (int i = 1; i <= 600; i++) seriesJson.Add(new Newtonsoft.Json.Linq.JObject { ["id"] = i, ["path"] = i == 42 ? showDir.Replace('\\', '/') : "/tv/show" + i });
+    var epsJson = new Newtonsoft.Json.Linq.JArray();
+    for (int i = 1; i <= 24; i++)
+        epsJson.Add(new Newtonsoft.Json.Linq.JObject { ["id"] = 100 + i, ["seasonNumber"] = 1, ["episodeNumber"] = i, ["episodeFileId"] = 900 + i,
+            ["episodeFile"] = new Newtonsoft.Json.Linq.JObject { ["id"] = 900 + i, ["path"] = Path.Combine(showDir, "S01E" + i.ToString("D2") + ".mkv").Replace('\\', '/') } });
+    int seriesGets = 0, epGets = 0;
+    var env = MakeEnv(item: season, data: data, cfg: c => { c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; c.UnmonitorOnStub = false; }, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(c => c.Id == g) : null;
+        return null;
+    });
+    env.Svc.Sender = req =>
+    {
+        var q = req.RequestUri.PathAndQuery; var m = req.Method.ToString();
+        if (m == "GET" && q.StartsWith("/api/v3/series?")) { seriesGets++; return ArrOk(new Newtonsoft.Json.Linq.JArray(seriesJson.Skip((PageNum(q) - 1) * 500).Take(500)).ToString()); }
+        if (m == "GET" && q.StartsWith("/api/v3/episode?")) { epGets++; return ArrOk(new Newtonsoft.Json.Linq.JArray(epsJson.Skip((PageNum(q) - 1) * 500).Take(500)).ToString()); }
+        if (m == "PUT") return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.NoContent);
+        return ArrOk("[]");
+    };
+    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString());
+    Check("AC8a all three episodes archived", a == 3 && fl.Count == 0, "a=" + a + " fl=" + string.Join("|", fl));
+    Check("AC8a series listing scanned once for the batch", seriesGets <= 3, "seriesGets=" + seriesGets);
+    Check("AC8a episode listing scanned once per series", epGets <= 2, "epGets=" + epGets);
+    // bulk 8 movies through the real RunBulk pipeline: the movie listing is scanned once
+    var data2 = Path.Combine(tmpRoot, "ac8b-" + Guid.NewGuid().ToString("N"));
+    var movies = new List<FakeMovie>();
+    for (int i = 1; i <= 8; i++)
+    {
+        var mv = new FakeMovie(); mv.Id = Guid.NewGuid(); mv.Name = "B" + i;
+        mv.Path = BigFile(Path.Combine(data2, "Movie" + i, "movie.mkv"), 400000);
+        movies.Add(mv);
+    }
+    var moviesJson = new Newtonsoft.Json.Linq.JArray();
+    for (int i = 1; i <= 600; i++)
+    {
+        var benchIdx = i >= 501 && i <= 508 ? i - 500 : 0;
+        var folder = benchIdx > 0 ? Path.Combine(data2, "Movie" + benchIdx).Replace('\\', '/') : "/movies/m" + i;
+        var fpath = benchIdx > 0 ? Path.Combine(data2, "Movie" + benchIdx, "movie.mkv").Replace('\\', '/') : "/movies/m" + i + "/m.mkv";
+        moviesJson.Add(new Newtonsoft.Json.Linq.JObject { ["id"] = i, ["path"] = folder, ["movieFile"] = new Newtonsoft.Json.Linq.JObject { ["path"] = fpath } });
+    }
+    var env2 = MakeEnv(item: movies[0], data: data2, cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; c.UnmonitorOnStub = false; }, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") return VFs(data2);
+        if (m.Name == "GetItemList")
+        {
+            var q = a[0] as MediaBrowser.Controller.Entities.InternalItemsQuery;
+            return q != null && !string.IsNullOrEmpty(q.Path) ? movies.Where(x => string.Equals(x.Path, q.Path, StringComparison.OrdinalIgnoreCase)).ToList() : movies.ToList();
+        }
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? movies.FirstOrDefault(x => x.Id == g) : null;
+        return null;
+    });
+    int radarrGets = 0;
+    env2.Svc.Sender = req =>
+    {
+        var q = req.RequestUri.PathAndQuery; var m = req.Method.ToString();
+        if (m == "GET" && q.StartsWith("/api/v3/movie?")) { radarrGets++; return ArrOk(new Newtonsoft.Json.Linq.JArray(moviesJson.Skip((PageNum(q) - 1) * 500).Take(500)).ToString()); }
+        if (m == "GET") { radarrGets++; return ArrOk("[]"); }
+        radarrGets++;
+        return ArrOk("{\"id\":1}");
+    };
+    var http = MakeHttpContext(env2.Svc, "/Items/Delete", "DELETE", string.Join(",", movies.Select(x => x.Id)), userId: env2.User.Id);
+    var res = RunBulk(env2.Svc, http, movies.Select(x => x.Id.ToString()).ToArray());
+    Check("AC8b bulk archived all eight", BulkStatus(res) == 204, res.GetType().Name + " | " + BulkText(res));
+    Check("AC8b movie listing scanned once for the bulk selection", radarrGets <= 4, "radarrGets=" + radarrGets);
+});
+int PageNum(string q)
+{
+    var i = q.IndexOf("page=");
+    if (i < 0) return 1;
+    var s = q.Substring(i + 5);
+    var j = s.IndexOf('&');
+    return int.Parse(j < 0 ? s : s.Substring(0, j));
+}
+
+// ================= acceptance: batch-scoped caches, Mutate identity, notice corrections =================
+Test("SW9a batch provider caches belong to the batch's own async flow (concurrent batches never share; non-batch paths always read fresh)", () =>
+{
+    var data = Path.Combine(tmpRoot, "sw9a-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var dir1 = Path.Combine(data, "M1"); var dir2 = Path.Combine(data, "M2");
+    var p1 = BigFile(Path.Combine(dir1, "movie.mkv"), 400000);
+    var p2 = BigFile(Path.Combine(dir2, "movie.mkv"), 400000);
+    var m1 = MovieFile(p1, "SW9a1"); var m2 = MovieFile(p2, "SW9a2");
+    var env = MakeEnv(item: m1, data: data, cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "GetVirtualFolders") return VFs(data);
+            if (m.Name == "GetItemList") return new List<BaseItem> { m1, m2 };
+            if (m.Name == "GetItemById") return a[0] is Guid g && (g == m1.Id || g == m2.Id) ? (g == m1.Id ? (BaseItem)m1 : m2) : null;
+            return null;
+        });
+    var fwd1 = p1.Replace('\\', '/'); var fwd2 = p2.Replace('\\', '/');
+    var dir1f = dir1.Replace('\\', '/'); var dir2f = dir2.Replace('\\', '/');
+    int listingGets = 0;
+    var m2InListing = new[] { true }; // provider reorganization switch, flipped between the two flows
+    env.Svc.Sender = req =>
+    {
+        var q = req.RequestUri.PathAndQuery;
+        if (req.Method.ToString() == "GET" && q.StartsWith("/api/v3/movie?"))
+        {
+            listingGets++;
+            if (PageNum(q) > 1) return ArrOk("[]"); // a 2-movie library: page 1 only
+            var arr = new Newtonsoft.Json.Linq.JArray();
+            arr.Add(Newtonsoft.Json.Linq.JObject.Parse("{\"id\":1,\"path\":\"" + dir1f + "\",\"movieFile\":{\"path\":\"" + fwd1 + "\"}}"));
+            if (m2InListing[0]) arr.Add(Newtonsoft.Json.Linq.JObject.Parse("{\"id\":2,\"path\":\"" + dir2f + "\",\"movieFile\":{\"path\":\"" + fwd2 + "\"}}"));
+            return ArrOk(arr.ToString());
+        }
+        return ArrOk("[]");
+    };
+    var scannedA = new System.Threading.ManualResetEventSlim(false);
+    var doneB = new System.Threading.ManualResetEventSlim(false);
+    Exception errA = null; var rA = (ok: false, message: ""); 
+    var taskA = System.Threading.Tasks.Task.Run(() =>
+    {
+        try
+        {
+            // flow A: one archival batch scope - its listing scan belongs to THIS flow
+            using (env.Svc.BeginProviderCacheScope())
+            {
+                rA = env.Svc.StubItemCore(m1);
+                scannedA.Set();
+                doneB.Wait(); // keep the scope open across flow B's archive
+            }
+        }
+        catch (Exception ex) { errA = ex; scannedA.Set(); }
+    });
+    Check("SW9a flow A archived", scannedA.Wait(10000) && errA == null && rA.ok, errA?.Message ?? rA.message);
+    // provider reorganizes: m2 leaves Radarr. Flow B archives WITHOUT a scope (single-delete
+    // path): it must scan FRESH and find nothing - a shared/stale cache would link m2.
+    // finally: flow A waits INSIDE its scope - a B-side failure must never hang it.
+    try
+    {
+        m2InListing[0] = false;
+        var rB = env.Svc.StubItemCore(m2);
+        Check("SW9a flow B archived (identity is best-effort)", rB.ok, rB.message);
+    }
+    finally { doneB.Set(); }
+    taskA.Wait(10000);
+    var e1 = env.Reg.FindByItem(m1.Id.ToString());
+    var e2 = env.Reg.FindByItem(m2.Id.ToString());
+    Check("SW9a batch A linked its movie", e1 != null && e1.RadarrMovieId == 1, e1?.RadarrMovieId?.ToString() ?? "null");
+    Check("SW9a non-batch flow B saw the FRESH listing (no stale-cache link)", e2 != null && e2.RadarrMovieId == null, e2?.RadarrMovieId?.ToString() ?? "null");
+    // A's scan = 2 pages (2 movies, then empty); B's fresh scan = 1 page (1 movie, early exit).
+    // A shared cache would leave B at 0 extra pages.
+    Check("SW9a flow B re-scanned instead of reusing A's listing", listingGets == 3, "listingGets=" + listingGets);
+});
+
+Test("SW9b provider identity writes reload under the registry lock (a concurrent entry change is never clobbered)", () =>
+{
+    var data = Path.Combine(tmpRoot, "sw9b-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = BigFile(Path.Combine(data, "T", "Movie.mkv"), 400000);
+    var item = MovieFile(pth);
+    var env = MakeEnv(item: item, data: data, cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; });
+    var fwd = pth.Replace('\\', '/');
+    var folder = Path.GetDirectoryName(pth).Replace('\\', '/');
+    env.Svc.Sender = req =>
+    {
+        var q = req.RequestUri.PathAndQuery;
+        if (req.Method.ToString() == "GET" && q.StartsWith("/api/v3/movie?"))
+        {
+            // MID-LOOKUP: something else changes the live entry (watch state, a marker
+            // flag, an identity). The archive-time identity write must reload under the
+            // lock - never overwrite the live entry with this stale pre-lookup copy.
+            env.Reg.Mutate(item.Id.ToString(), x => x.WatchedBy = "concurrent-editor");
+            return ArrOk("[{\"id\":9,\"path\":\"" + folder + "\",\"movieFile\":{\"path\":\"" + fwd + "\"}}]");
+        }
+        return ArrOk("{\"id\":9}");
+    };
+    Check("SW9b archived", env.Svc.StubItemCore(item).ok);
+    var ent = env.Reg.FindByItem(item.Id.ToString());
+    Check("SW9b identity recorded through Mutate", ent != null && ent.RadarrMovieId == 9, ent?.RadarrMovieId?.ToString() ?? "null");
+    Check("SW9b concurrent entry change survived (no stale-copy clobber)", ent != null && ent.WatchedBy == "concurrent-editor", ent?.WatchedBy);
+    Check("SW9b archive markers intact after the race", (item.Name ?? "").EndsWith(StubService.TitleMarker) && (item.Overview ?? "").StartsWith(StubService.OverviewNotice));
+});
+
+Test("SW9c restore sentence follows the play-to-restore flag only (both directions, legacy upgrade, zero provider queries)", () =>
+{
+    var data = Path.Combine(tmpRoot, "sw9c-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var reg = new StubRegistry(data);
+    var ipath = Path.Combine(data, "e.mkv");
+    WriteStub(ipath, "opSW9c");
+    var it = new FakeEpisode { Id = Guid.NewGuid(), Name = "SW9cE", Path = ipath, ParentIndexNumber = 1, IndexNumber = 2 };
+    reg.Put(new StubEntry { ItemId = it.Id.ToString(), Title = it.Name, Path = ipath, State = "stubbed", OpId = "opSW9c", Kind = "episode", SeriesName = "S", EpisodeText = "S01E02", StubbedAt = DateTime.UtcNow.ToString("o"), SonarrSeriesId = 7, SonarrEpisodeIds = "11", SonarrSharedFile = true, SeerrTmdbId = "555" });
+    reg.Save();
+    EventHandler<ItemChangeEventArgs> captured = null;
+    PluginConfiguration cfgObj = null;
+    var env = MakeEnv(item: it, data: data, reg: reg,
+        cfg: c => { cfgObj = c; c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; c.SeerrEnabled = false; c.SeerrUrl = "http://seerr.test"; c.SeerrApiKey = "sk"; },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "add_ItemUpdated") { captured = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+            if (m.Name == "GetVirtualFolders") return VFs(data);
+            if (m.Name == "GetItemList") return new List<BaseItem> { it };
+            if (m.Name == "GetItemById") return a[0] is Guid g && g == it.Id ? it : null;
+            return null;
+        });
+    void Fire() { it.Overview = "user text"; it.Name = "plain"; captured?.Invoke(null, new ItemChangeEventArgs { Item = it }); }
+    int providerCalls = 0;
+    env.Svc.Sender = req => { providerCalls++; return ArrOk("[]"); }; // ANY provider call from the notice path fails the test
+    var want = StubService.OverviewNotice + StubService.PlayRestoreNotice + "\n\nuser text";
+    var bare = StubService.OverviewNotice + "\n\nuser text";
+    Fire();
+    Check("SW9c shared episode gets the SAME fixed sentence (the refusal is a play-time gate)", it.Overview == want, it.Overview);
+    cfgObj.RestoreOnPlayback = false; // playback setting off
+    Fire();
+    Check("SW9c setting off drops the sentence", it.Overview == bare, it.Overview);
+    cfgObj.RestoreOnPlayback = true; // and back on
+    Fire();
+    Check("SW9c setting on restores the sentence", it.Overview == want, it.Overview);
+    // ---- resweep: the flag flip corrects BOTH directions; provider config NEVER moves it ----
+    cfgObj.RestoreOnPlayback = false;
+    env.Svc.ResweepRestoreSentences();
+    Check("SW9c resweep off drops the sentence", it.Overview == bare, it.Overview);
+    cfgObj.RestoreOnPlayback = true;
+    env.Svc.ResweepRestoreSentences();
+    Check("SW9c resweep on restores the sentence", it.Overview == want, it.Overview);
+    cfgObj.SonarrUrl = ""; cfgObj.SeerrEnabled = false; // provider config removed mid-stub
+    env.Svc.ResweepRestoreSentences();
+    Check("SW9c provider config gone: sentence UNCHANGED (self-qualifying)", it.Overview == want, it.Overview);
+    Check("SW9c notice path made ZERO provider calls", providerCalls == 0, "calls=" + providerCalls);
+    // ---- RC-era legacy wording: upgraded to the fixed sentence, user text kept ----
+    it.Overview = StubService.OverviewNotice + StubService.LegacyPlayRestoreNotice + "user text";
+    env.Svc.ResweepRestoreSentences();
+    Check("SW9c legacy promise upgraded to the fixed sentence", it.Overview == want, it.Overview);
+    it.Overview = StubService.OverviewNotice + StubService.LegacyNoProviderRestoreNotice + "user text";
+    env.Svc.ResweepRestoreSentences();
+    Check("SW9c legacy manual wording upgraded too", it.Overview == want, it.Overview);
+    cfgObj.RestoreOnPlayback = false;
+    env.Svc.ResweepRestoreSentences();
+    Check("SW9c legacy manual + setting off -> bare notice", it.Overview == bare, it.Overview);
+    cfgObj.RestoreOnPlayback = true;
+    // a restored (non-stubbed) entry is never re-noticed
+    reg.Mutate(it.Id.ToString(), x => x.State = "restored");
+    it.Overview = want;
+    env.Svc.ResweepRestoreSentences();
+    Check("SW9c restored entries keep their (stripped) state untouched", it.Overview == want, it.Overview);
+    // ---- wiring: Jellyfin's own ConfigurationUpdated event drives the same sweep ----
+    var data2 = Path.Combine(tmpRoot, "sw9c2-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data2);
+    var reg2 = new StubRegistry(data2);
+    var pth2 = Path.Combine(data2, "m.mkv");
+    WriteStub(pth2, "opSW9c2");
+    var mv2 = MovieFile(pth2, "SW9c2");
+    reg2.Put(new StubEntry { ItemId = mv2.Id.ToString(), Title = mv2.Name, Path = pth2, State = "stubbed", OpId = "opSW9c2", Kind = "movie", RadarrMovieId = 5, StubbedAt = DateTime.UtcNow.ToString("o") });
+    reg2.Save();
+    EventHandler<EventArgs> cfgUpdated = null;
+    var cfgMgr = (MediaBrowser.Common.Configuration.IConfigurationManager)MakeProxy(typeof(MediaBrowser.Common.Configuration.IConfigurationManager), (m, a) =>
+    {
+        if (m.Name == "add_ConfigurationUpdated") { cfgUpdated = (EventHandler<EventArgs>)a[0]; return null; }
+        return null;
+    });
+    var env2 = MakeEnv(item: mv2, data: data2, reg: reg2,
+        cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; },
+        svcFactory: (lib, ud, users, r2, sess, log) => new StubService(lib, ud, users, r2, sess, log, null, cfgMgr),
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "GetVirtualFolders") return VFs(data2);
+            if (m.Name == "GetItemList") return new List<BaseItem> { mv2 };
+            if (m.Name == "GetItemById") return a[0] is Guid g && g == mv2.Id ? mv2 : null;
+            return null;
+        });
+    Check("SW9c wiring subscribed", cfgUpdated != null);
+    mv2.Overview = StubService.OverviewNotice + StubService.PlayRestoreNotice + "user text";
+    Plugin.Config.RestoreOnPlayback = false; // settings change: play-to-restore off (the SAME object the sweep reads)
+    cfgUpdated.Invoke(cfgMgr, EventArgs.Empty);
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    var want2 = StubService.OverviewNotice + "\n\nuser text"; // the sweep normalizes the missing paragraph break too
+    while (mv2.Overview != want2 && sw.ElapsedMilliseconds < 5000) System.Threading.Thread.Sleep(20);
+    Check("SW9c ConfigurationUpdated event drops the sentence (async, bounded wait)", mv2.Overview == want2, mv2.Overview + " after " + sw.ElapsedMilliseconds + "ms");
+    Plugin.Config.RestoreOnPlayback = true; // and back on
+    cfgUpdated.Invoke(cfgMgr, EventArgs.Empty);
+    var want3 = StubService.OverviewNotice + StubService.PlayRestoreNotice + "\n\nuser text";
+    sw.Restart();
+    while (mv2.Overview != want3 && sw.ElapsedMilliseconds < 5000) System.Threading.Thread.Sleep(20);
+    Check("SW9c ConfigurationUpdated event restores the sentence too", mv2.Overview == want3, mv2.Overview + " after " + sw.ElapsedMilliseconds + "ms");
+});
+
+
+
+Console.WriteLine($"=== {pass} passed, {fail} failed ===");
+if (failures.Count > 0) Console.WriteLine("failed: " + string.Join(" | ", failures));
+return fail == 0 ? 0 : 1;
+
+// ============ types ============
+class Env
+{
+    public StubService Svc;
+    public StubRegistry Reg;
+    public string Data;
+    public ISessionManager Sessions;
+    public User User = HU.NewUser();
+    public Func<string, bool> Sees = _ => true;
+}
+class EventFiringStubService : StubService
+{
+    // Jellyfin's LibraryManager raises ItemUpdated INLINE from UpdateToRepositoryAsync -
+    // this reproduces that (persist deferred by default = the retry scenario) so the
+    // re-entrancy guards are exercised exactly like production. Flip Result to let the
+    // retry stick while the inline events keep firing.
+    public Action<BaseItem> OnPersist;
+    public int PersistCount;
+    public bool Result;
+    public EventFiringStubService(ILibraryManager lib, IUserDataManager ud, IUserManager users, StubRegistry reg, ISessionManager sessions, ILogger<StubService> log)
+        : base(lib, ud, users, reg, sessions, log) { }
+    protected override bool PersistItem(BaseItem item) { PersistCount++; OnPersist?.Invoke(item); return Result; }
+}
+
+class TestStubService : StubService
+{
+    // Pinned via a static BEFORE construction: the base constructor runs Reconcile, and a
+    // persist pinned only in the derived ctor body would not be visible there yet.
+    public static bool? PersistPinned;
+    public TestStubService(ILibraryManager lib, IUserDataManager ud, IUserManager users, StubRegistry reg, ISessionManager sessions, ILogger<StubService> log, bool persist)
+        : base(lib, ud, users, reg, sessions, log) { }
+    protected override bool PersistItem(BaseItem item) => PersistPinned ?? base.PersistItem(item);
+}
+sealed class TestActionDescriptor : Microsoft.AspNetCore.Mvc.Abstractions.ActionDescriptor { }
+
+class Handler : DispatchProxy
+{
+    public Func<MethodInfo, object[], object> Fn;
+    protected override object Invoke(MethodInfo targetMethod, object[] args) => Fn?.Invoke(targetMethod, args);
+}
+class FakeMovie : Movie
+{
+    public bool CanDeleteResult = true;
+    public bool CanDeleteThrows;
+    public override bool CanDelete(User user)
+    {
+        if (CanDeleteThrows) throw new InvalidOperationException("probe boom");
+        return CanDeleteResult;
+    }
+}
+class FakeEpisode : Episode
+{
+    public bool CanDeleteResult = true;
+    public bool CanDeleteThrows;
+    public override bool CanDelete(User user)
+    {
+        if (CanDeleteThrows) throw new InvalidOperationException("CanDelete probe boom");
+        return CanDeleteResult;
+    }
+}
+class FakeSeries : Series
+{
+    public bool CanDeleteResult = true;
+    public override bool CanDelete(User user) => CanDeleteResult;
+}
+class FakeSeason : Season
+{
+    public bool CanDeleteResult = true;
+    public override bool CanDelete(User user) => CanDeleteResult;
+}
+class FailAfterSave : StubRegistry
+{
+    public int SaveCalls;
+    public int FailFrom = int.MaxValue;
+    public FailAfterSave(string dir) : base(dir) { }
+    public override bool Save() { SaveCalls++; return SaveCalls >= FailFrom ? false : base.Save(); }
+}
+static class WinPaths
+{
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    public static extern uint GetShortPathName(string lpszLongPath, System.Text.StringBuilder lpszShortPath, uint cchBuffer);
+}
+class FakeVideo : MediaBrowser.Controller.Entities.Video
+{
+    public bool CanDeleteResult = true;
+    public override bool CanDelete(User user) => CanDeleteResult;
+}
+class TestQueryFeature : IQueryFeature
+{
+    private readonly QueryCollection _q;
+    public TestQueryFeature(Dictionary<string, StringValues> d) => _q = new QueryCollection(d);
+    public IQueryCollection Query { get => _q; set { } }
+}
+class MapProvider : IServiceProvider
+{
+    private readonly Dictionary<Type, object> _m = new();
+    public MapProvider Map(Type t, object v) { _m[t] = v; return this; }
+    public object GetService(Type t) => _m.TryGetValue(t, out var v) ? v : null;
+}
+class VerdictBox
+{
+    private readonly object _v;
+    public VerdictBox(object v) => _v = v;
+    public string Kind => _v.GetType().GetField("Kind").GetValue(_v).ToString();
+    public string Message => (string)_v.GetType().GetField("Message").GetValue(_v);
+    public string Name => (string)_v.GetType().GetField("Name").GetValue(_v);
+    public string Path => (string)_v.GetType().GetField("Path").GetValue(_v);
+}
+static class Helpers
+{
+    public static void PropSet(object o, string name, object val)
+    {
+        for (var ty = o.GetType(); ty != null; ty = ty.BaseType)
+        {
+            var pi = ty.GetProperty(name, BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly);
+            if (pi != null) { pi.SetValue(o, val); return; }
+        }
+        throw new InvalidOperationException("prop not found: " + name + " on " + o.GetType().FullName);
+    }
+    public static readonly Type UserDataT = typeof(MediaBrowser.Controller.Library.IUserDataManager)
+        .GetMethods().First(m => m.Name == "GetUserData").ReturnType;
+    public static User NewUser(string name = "tester")
+    {
+        var u = (User)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(User));
+        PropSet(u, "Id", Guid.NewGuid());
+        u.Username = name;
+        return u;
+    }
+    public static object NewUserData(bool played)
+    {
+        var o = System.Runtime.Serialization.FormatterServices.GetUninitializedObject(UserDataT);
+        UserDataT.GetProperty("Played")?.SetValue(o, played);
+        if (played) UserDataT.GetProperty("LastPlayedDate")?.SetValue(o, DateTime.UtcNow.AddHours(-3));
+        return o;
+    }
+}

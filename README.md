@@ -1,0 +1,91 @@
+# Archive on Delete
+
+[![Release](https://img.shields.io/github/v/release/thatsage/jellyfin-archive-on-delete?label=release)](https://github.com/thatsage/jellyfin-archive-on-delete/releases/latest)
+[![CI](https://github.com/thatsage/jellyfin-archive-on-delete/actions/workflows/ci.yml/badge.svg)](https://github.com/thatsage/jellyfin-archive-on-delete/actions/workflows/ci.yml)
+[![License: MIT (source)](https://img.shields.io/badge/license-MIT-blue)](LICENSE) [![Binaries: GPL-3.0](https://img.shields.io/badge/binaries-GPL--3.0-blue)](licenses/GPL-3.0.txt)
+[![Jellyfin 12.4+ / 13](https://img.shields.io/badge/Jellyfin-12.4%2B%20%C2%B7%20tested%20on%2013-success)](#compatibility)
+
+**Free up disk space without losing your Jellyfin collection.**
+
+Delete a title and Archive on Delete replaces its media file with a tiny (~3 kB)
+stub — the library item, metadata and watch history stay. Delete it again to
+remove the archived placeholder for good. Press Play on an archived title to
+request it back through Radarr, Sonarr or Seerr. Movies, TV shows, anime, whole
+seasons and entire series are supported, and no modified clients are needed:
+every standard Jellyfin app works as-is.
+
+![Library grid: archived titles carry a centered ARCHIVED badge on a darkened poster](docs/images/library-grid.png)
+
+> **Not a backup.** Archiving removes the original media file and leaves a small stub. Restoration depends on your providers having the content. Keep backups for anything you can't re-acquire.
+
+## Installation
+
+**Catalog (recommended):** Dashboard → Plugins → Repositories, add:
+
+    https://raw.githubusercontent.com/thatsage/jellyfin-archive-on-delete/main/manifest.json
+
+Install **Archive on Delete** from the catalog and restart Jellyfin.
+
+**Manual:** download the zip from the [latest release](https://github.com/thatsage/jellyfin-archive-on-delete/releases/latest)
+and extract `Jellyfin.Plugin.ArchiveOnDelete.dll` and `meta.json` into
+`<data dir>/plugins/ArchiveOnDelete/` (`C:\ProgramData\Jellyfin\Server\plugins`
+on Windows, `/config/plugins` in Docker, `/var/lib/jellyfin/plugins` on Linux
+package installs), then restart Jellyfin.
+
+## What deleting does
+
+| Action | Result |
+| --- | --- |
+| Delete a title | File becomes a ~3 kB stub; space freed, item and history stay |
+| Delete an archived title again | Stub purged after verification (real media is never purged by accident); item and history stay, marked for re-request |
+| Delete a season or series | Batch: every eligible episode archived (or purged when already archived); container and episode histories stay |
+| Bulk / multi-select delete | Same per-file rules and batch behaviour |
+| Delete inside an excluded library | Normal Jellyfin delete |
+| Delete on storage the server cannot reach | Refused, never executed |
+
+Archived titles keep their metadata and watch history. The item page shows a fixed notice above the original description, an `Archived` tag, a ` [Archived]` title suffix, and an optional poster badge; indicators are re-applied after refreshes and removed on verified restore. Changes use Jellyfin's native library notifications (no rescan, no client changes).
+
+![Item details: the ARCHIVED notice above the original description, the Archived tag and the Play button](docs/images/item-details.png)
+
+## Restoring
+
+- **Play to request:** a configured provider re-acquires the title (Radarr movies, Sonarr TV/anime; Seerr optional fallback). No provider configured = Play does nothing.
+- **Safe by default:** provider match is re-verified live; unknown/ambiguous matches fail closed. Repeat plays don't double-request.
+- Playback stays unavailable until the real file is back.
+
+## Configuration
+
+Dashboard → Plugins → **Archive on Delete**. Settings persist across restarts/upgrades; an explicit *off* stays off.
+
+| Setting | Default |
+| --- | --- |
+| Archive on delete | On |
+| Library coverage | Every video library (new libraries included) |
+| Only archive watched titles | Off |
+| Request restoration when playing archived videos | On |
+| Show an ARCHIVED badge on pictures | On (cosmetic; tag and notice still apply) |
+| Radarr / Sonarr / Seerr (URL + API key) | Off until configured |
+| Advanced: stub size, auto-stub age, path exclusions, marker text, re-monitor/search on unarchive | Conservative defaults |
+
+The dashboard also lists archived/deleted titles with **Unarchive**, **Purge** and **Request again** (admin only).
+
+## Compatibility and limits
+
+- **Jellyfin 12.4+** (.NET 10). Tested on 12.4 and 13; CI runs on Windows and Linux.
+- **Standalone:** no integration required unless configured. Provider-path identity checks fail closed (all sides must see the same library paths).
+- **Limits:** a delayed delete retry can look like a second delete (delete once, wait for the response); archived titles are unplayable until restored.
+
+## Development
+
+Build, server API and regression harness (836 checks Windows / 839 Linux, CI on every push): [docs/DEVELOPER.md](docs/DEVELOPER.md).
+
+## Licensing
+
+Source code is MIT ([LICENSE](LICENSE)). Compiled plugin binaries are **GPL-3.0**: plugins link
+against Jellyfin's GPLv3 NuGet assemblies, so the GPL applies to the compiled form (see the
+[official plugin-template licensing guidance](https://github.com/jellyfin/jellyfin-plugin-template#licensing)).
+Release zips include both license texts.
+
+## AI-assisted development
+
+Built with AI assistance under human direction (code/tests/docs AI-drafted; maintainer reviews and approves). Each release is gated by the 836/839-check CI suite; artifacts are checksummed.

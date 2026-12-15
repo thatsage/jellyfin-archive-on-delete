@@ -1,0 +1,78 @@
+# Developer documentation
+
+Build, test, API and implementation notes. User-facing docs: [README](../README.md).
+
+## Build
+
+`./build.ps1` — needs only the .NET 10 SDK; compiles against the official Jellyfin 12.4 NuGet
+packages by default. `JF_PLUGINS` copies the built dll into a plugins folder; `DOTNET` overrides the SDK; `-Package` builds `dist\ArchiveOnDelete_<version>.zip` (dll + meta.json + MIT LICENSE + licenses/GPL-3.0.txt)
+overrides the SDK; `-p:JfDir="<server dir>"` compiles against a specific server's assemblies
+(e.g. a Jellyfin 13 install). Restart Jellyfin after installing.
+
+## Tests
+
+`tests/` is a synthetic regression harness (836 checks on Windows, 839 on Linux): faked
+Jellyfin interfaces + disposable temp files, no server needed. CI runs it on
+ubuntu-latest and windows-latest on every push.
+
+```
+dotnet run --project tests -v q                                # official 12.4 packages
+dotnet run --project tests -v q -p:JfDir="<Jellyfin server dir>"   # server assemblies
+```
+
+[tests/README.md](../tests/README.md) defines the exact coverage boundary — these
+are regression checks, not integration tests.
+
+## Server API (relative to the Jellyfin base URL)
+
+- `GET /ArchiveOnDelete/Candidates?all=false` — eligible titles available to archive
+- `GET /ArchiveOnDelete/List` — registry (archived / restored / tombstoned)
+- `POST /ArchiveOnDelete/Stub` / `StubBatch` — archive one title or a batch
+- `POST /ArchiveOnDelete/Unstub` — remove the stub; item awaits restoration; may re-monitor in Radarr/Sonarr, never searches
+- `POST /ArchiveOnDelete/Reacquire` — re-request a purged title (once per title)
+- `POST /ArchiveOnDelete/Purge`, `ResolveCorruption` — admin: remove / clear a registry-journal lockout
+- `GET /ArchiveOnDelete/Status` — plugin state incl. Seerr reachability
+
+All management endpoints are Administrator-only; the delete filter itself rides on
+the caller's existing native delete permission.
+
+## Implementation notes
+
+- **Stub format:** versioned magic line (`JELLYFIN-STUBBER v1 <opId>`) plus a marker (original
+  filename, size, watchers, date). Stubs are positively identifiable, never by
+  size alone; the magic prefix must not change.
+- **Fail-closed probe:** only a confirmed absence (FileNotFound) authorizes a
+  native delete; DirectoryNotFound, permission errors, offline volumes and probe
+  failures read "uncertain" and refuse.
+- **Indicators:** ` [Archived]` suffix, `Archived` tag and a fixed description notice —
+  applied idempotently, re-applied after refreshes, removed on verified restore
+  (only a plugin-added tag goes; user tags/description untouched). The notice
+  never queries providers; the original description stays verbatim underneath.
+  The picture badge is separate cosmetics, re-stamped at startup from the stashed
+  original — never double-darkened.
+- **Notifications:** normal archive persists metadata, so Jellyfin's own chain
+  tells clients; purge/unstub raise the same native chain best-effort (no rescan,
+  no session code); refusals raise nothing.
+- **Journal + registry:** intent journaled before the file swap, reconciled at
+  startup; corruption is quarantined (`*.corrupt-*`) and destructive ops stay blocked until an
+  admin restores the file and calls ResolveCorruption.
+- **Concurrency:** per-file lock with fresh state reload; concurrent operations
+  defer instead of racing; playback is never blocked.
+- **Paths/OS:** case-insensitive on Windows, case-sensitive on Linux; 8.3
+  expansion Windows-only.
+- **Data:** registry, journal and badge stash live in
+  `{data dir}/plugins/Jellyfin.Plugin.ArchiveOnDelete` on every platform; older-install data is
+  copied atomically once (sources kept, rollback-safe).
+- **Scheduled task:** auto-stub old watched titles (off by default).
+
+## Optional Docker smoke test
+
+1. `docker run -d --name jellyfin-aod -p 8096:8096 -v /srv/jellyfin/config:/config -v /srv/media:/data/media jellyfin/jellyfin:12.4`
+2. Finish the wizard, install the plugin (catalog, or drop dll + meta.json into
+   `/srv/jellyfin/config/plugins/ArchiveOnDelete/`) and restart.
+3. Add a library on `/data/media`, delete a movie → stub + `registry.json`; delete again →
+   purge. Replace the container (same volumes) → library, history, stubs intact.
+
+Gotchas: the container user must write `/config` and the media mount; give Jellyfin and the
+providers the same media path for the same host folder; never delete the config
+volume on container replacement.

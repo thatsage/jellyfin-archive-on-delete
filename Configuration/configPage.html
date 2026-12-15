@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Archive on Delete</title></head>
+<body>
+    <div id="AodConfigPage" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-input,emby-button,emby-checkbox">
+        <div data-role="content">
+            <div class="content-primary">
+                <form id="AodConfigForm">
+                    <p><b>Archive on Delete</b> frees disk space without losing your library: when a video is deleted (watched or not - optional watched-only gate below), its file is replaced with a tiny stub at the same path. The Jellyfin item, metadata and watch history all survive. Delete it again and the VERIFIED stub is purged - tombstoned, so the title can be re-requested; real media is never purged (a delayed HTTP retry of the first delete can trigger that purge, so delete once and wait for the success response). Deleting a season, series or a multi-item selection decides the mode BEFORE any file is touched: everything regular archives; existing stubs are kept - they are purged only when the WHOLE selection is already archived. Restoration is <b>on by default</b>: with a provider connected (section 1 below), pressing Play on an archived title re-requests its real file; without one, Play does nothing. Everything on this page works out of the box - the only optional step is the provider connection. Archiving is <b>not a backup</b>: the real file only comes back through your provider (or by dropping it back manually), so keep backups of anything irreplaceable.</p>
+
+                    <div class="checkboxContainer">
+                        <label><input is="emby-checkbox" type="checkbox" id="StubOnDelete" name="StubOnDelete" /> <span><b>Archive on delete</b> - deleting a title archives it instead of really deleting (a second delete purges the verified stub)</span></label>
+                    </div>
+
+                    <div class="checkboxContainer">
+                        <label><input is="emby-checkbox" type="checkbox" id="UseLibrarySelection" name="UseLibrarySelection" /> <span><b>Library coverage</b> - on (default): every library is covered regardless of name or media type, and new libraries are included automatically - uncheck libraries below to exclude them. Off: legacy per-kind toggles (Advanced settings).</span></label>
+                    </div>
+                    <div id="aod-libraries">
+                        <label class="inputLabel inputLabelUnfocused">Libraries covered by archiving</label>
+                        <p style="opacity:.75;margin:4px 0 8px 0"><i>Loading libraries...</i></p>
+                    </div>
+                    <div class="inputContainer" style="display:none">
+                        <label class="inputLabel inputLabelUnfocused" for="EnabledLibraryIds">Library ids (comma separated)</label>
+                        <input id="EnabledLibraryIds" name="EnabledLibraryIds" type="text" is="emby-input" />
+                    </div>
+                    <div class="inputContainer" style="display:none">
+                        <label class="inputLabel inputLabelUnfocused" for="ExcludedLibraryIds">Excluded library ids (comma separated)</label>
+                        <input id="ExcludedLibraryIds" name="ExcludedLibraryIds" type="text" is="emby-input" />
+                    </div>
+
+                    <div class="checkboxContainer">
+                        <label><input is="emby-checkbox" type="checkbox" id="RequireWatched" name="RequireWatched" /> <span>Only archive titles someone has watched - optional safety net, OFF by default (watched and unwatched titles are archived)</span></label>
+                    </div>
+
+                    <details style="margin:14px 0">
+                        <summary style="cursor:pointer;opacity:.85">Advanced settings</summary>
+                        <div class="inputContainer">
+                            <label class="inputLabel inputLabelUnfocused" for="StubSizeBytes">Stub size (bytes)</label>
+                            <input id="StubSizeBytes" name="StubSizeBytes" type="number" is="emby-input" min="500" />
+                        </div>
+                        <div class="checkboxContainer">
+                            <label><input is="emby-checkbox" type="checkbox" id="StubEpisodes" name="StubEpisodes" /> <span>Legacy mode only: also archive TV episodes (only used when Library coverage is switched off)</span></label>
+                        </div>
+                        <div class="checkboxContainer">
+                            <label><input is="emby-checkbox" type="checkbox" id="StubOtherVideo" name="StubOtherVideo" /> <span>Legacy mode only: also archive other videos (music videos, home videos) - a stub is NOT a backup for irreplaceable files</span></label>
+                        </div>
+                        <div class="inputContainer">
+                            <label class="inputLabel inputLabelUnfocused" for="AutoStubDaysOld">Auto-stub watched titles older than (days, 0=off)</label>
+                            <input id="AutoStubDaysOld" name="AutoStubDaysOld" type="number" is="emby-input" min="0" />
+                        </div>
+                        <div class="inputContainer">
+                            <label class="inputLabel inputLabelUnfocused" for="ExcludedPaths">Never archive these paths (comma separated prefixes)</label>
+                            <input id="ExcludedPaths" name="ExcludedPaths" type="text" is="emby-input" />
+                        </div>
+                        <div class="inputContainer">
+                            <label class="inputLabel inputLabelUnfocused" for="MarkerTemplate">Marker text inside stub (placeholders: {title} {original} {originalSize} {watchedBy} {date})</label>
+                            <textarea id="MarkerTemplate" name="MarkerTemplate" is="emby-input" rows="5" style="width:100%"></textarea>
+                        </div>
+                    </details>
+
+                    <h2 style="margin:18px 0 4px 0">1. Connect your provider (Radarr / Sonarr) - recommended</h2>
+                    <p style="opacity:.8;margin:4px 0 10px 0">Archiving works on its own, but this is what makes restoration automatic: connect Radarr (movies) and/or Sonarr (TV/anime) and Archive on Delete re-acquires archived titles for you - press Play on an archived video and the provider fetches the real file in the background. Videos with no provider match (unmanaged files) are never touched. The API key is shown under <b>Settings &#8594; General</b> in Radarr/Sonarr; leave a field empty if you do not run that provider.</p>
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="RadarrUrl">Radarr URL (e.g. http://127.0.0.1:7878)</label>
+                        <input id="RadarrUrl" name="RadarrUrl" type="text" is="emby-input" placeholder="http://127.0.0.1:7878" />
+                    </div>
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="RadarrApiKey">Radarr API key (Settings &#8594; General)</label>
+                        <input id="RadarrApiKey" name="RadarrApiKey" type="password" is="emby-input" />
+                    </div>
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="SonarrUrl">Sonarr URL - TV/anime, episode level (e.g. http://127.0.0.1:8989)</label>
+                        <input id="SonarrUrl" name="SonarrUrl" type="text" is="emby-input" placeholder="http://127.0.0.1:8989" />
+                    </div>
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="SonarrApiKey">Sonarr API key (Settings &#8594; General)</label>
+                        <input id="SonarrApiKey" name="SonarrApiKey" type="password" is="emby-input" />
+                    </div>
+                    <h2 style="margin:18px 0 4px 0">1b. Seerr - Optional media restoration fallback</h2>
+                    <p style="opacity:.8;margin:4px 0 10px 0">Seerr sits in front of Radarr/Sonarr as the request portal and is consulted only when <b>no direct Radarr/Sonarr match exists</b> for an archived title - movies, TV shows and anime alike. Movies are requested by title; episodes are requested by <b>SEASON</b>: the specific season containing the archived episode, never the whole series just for one episode. <b>Note:</b> a Seerr season request re-acquires the <b>ENTIRE season</b>, not the single episode. A season Seerr cannot re-acquire leaves the placeholder untouched. Seerr's permissions and approval rules apply untouched. Never reads credentials from any other plugin.</p>
+                    <div class="checkboxContainer">
+                        <label><input is="emby-checkbox" type="checkbox" id="SeerrEnabled" name="SeerrEnabled" /> <span><b>Enable Seerr as a restoration fallback</b> (off by default)</span></label>
+                    </div>
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="SeerrUrl">Seerr URL - empty = auto-detect (a Moonfin/Moonbase hint, then the default port)</label>
+                        <input id="SeerrUrl" name="SeerrUrl" type="text" is="emby-input" placeholder="http://127.0.0.1:5055 (auto)" />
+                    </div>
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="SeerrApiKey">Seerr API key (Seerr profile page &#8594; API Key) - requests run as that user</label>
+                        <input id="SeerrApiKey" name="SeerrApiKey" type="password" is="emby-input" />
+                    </div>
+                    <label class="inputLabel inputLabelUnfocused" style="margin-top:10px">What Archive on Delete does with your provider (all on by default)</label>
+                    <div class="checkboxContainer">
+                        <label><input is="emby-checkbox" type="checkbox" id="UnmonitorOnStub" name="UnmonitorOnStub" /> <span>Unmonitor in Radarr / Sonarr when archiving (stops "missing, re-grab me")</span></label>
+                    </div>
+                    <div class="checkboxContainer">
+                        <label><input is="emby-checkbox" type="checkbox" id="RemonitorOnUnstub" name="RemonitorOnUnstub" /> <span>Re-mark as monitored in Radarr / Sonarr when unarchiving</span></label>
+                    </div>
+                    <div class="checkboxContainer">
+                        <label><input is="emby-checkbox" type="checkbox" id="TriggerSearchOnUnstub" name="TriggerSearchOnUnstub" /> <span>On unarchive, also press the provider's targeted search (off = re-mark only)</span></label>
+                    </div>
+                    <div class="checkboxContainer">
+                        <label><input is="emby-checkbox" type="checkbox" id="TriggerSearchOnReacquire" name="TriggerSearchOnReacquire" /> <span>On re-request, also press the provider's targeted search (off = re-mark only)</span></label>
+                    </div>
+                    <div class="checkboxContainer">
+                        <label><input is="emby-checkbox" type="checkbox" id="RestoreOnPlayback" name="RestoreOnPlayback" /> <span><b>Request restoration when playing archived videos</b> (on by default) - <span id="restorePromise"></span> Off = play does nothing.</span></label>
+                    </div>
+                    <div class="checkboxContainer">
+                        <label><input is="emby-checkbox" type="checkbox" id="BadgeEnabled" name="BadgeEnabled" /> <span><b>Show an "ARCHIVED" badge on pictures</b> (on by default) - a centered badge on a darkened poster/thumbnail so grids and lists show what is archived; untouched originals return on verified restore. Archived items also carry an "Archived" tag and a description notice (standard Jellyfin metadata, removed on verified restore).</span></label>
+                    </div>
+                    <p style="opacity:.7;margin:4px 0"><i>Episodes are matched by file path at archive time; a file shared by several episodes is never unmonitored automatically. Titles you archived before a provider existed simply stay manual until you connect one.</i></p>
+
+                    <div id="aod-save-msg" style="margin:8px 0"></div>
+                    <button is="emby-button" type="submit" class="raised button-submit block" id="AodSaveBtn" disabled style="opacity:.5"><span>Save</span></button>
+                    <p id="aod-save-hint" style="opacity:.7;margin:4px 0"><i>Loading current settings...</i></p>
+                </form>
+
+                <hr/>
+                <h2>Archived titles</h2>
+                <p style="opacity:.8">Unarchive a title to put the slot back for its real file (Radarr re-grabs it when configured, or drop the file back manually - watch history stays with the item). A title whose placeholder is already removed but whose provider side failed shows <b>Retry unarchive</b>.</p>
+                <div id="aod-stubbed"></div>
+                <h2>Deleted titles</h2>
+                <p style="opacity:.8">Titles permanently removed (admin purge) stay tombstoned here so you can re-request them from this one place.</p>
+                <div id="aod-tombstones"></div>
+            </div>
+        </div>
+        <script>
+            // API base: this page is injected into the Jellyfin web app's own document. When
+            // the web app is served under a path prefix (reverse proxy / custom base URL)
+            // location.pathname carries that prefix - anchor on the app's /web/ segment
+            // instead of assuming the domain root. Falls back to the root for odd layouts.
+            var API = (function () {
+                try {
+                    var p = decodeURIComponent(location.pathname || '');
+                    var i = p.indexOf('/web/');
+                    if (i > 0) return location.origin + p.substring(0, i) + '/';
+                } catch (e) { }
+                return location.origin + '/';
+            })();
+            function aodTok() {
+                // Legacy web builds store the session token here.
+                try {
+                    var t = JSON.parse(localStorage.getItem('jellyfin-token') || '{}').accessToken;
+                    if (t) return t;
+                } catch (e) { }
+                // jellyfin-web 10.9+/12.x stores per-server credentials instead: pick the
+                // record matching THIS server's origin (multi-server browsers keep several).
+                try {
+                    var servers = (JSON.parse(localStorage.getItem('jellyfin_credentials') || '{}')).Servers || [];
+                    var pick = null;
+                    for (var i = 0; i < servers.length; i++) {
+                        var s = servers[i] || {};
+                        if ((s.LocalAddress && location.origin.indexOf(s.LocalAddress) === 0) ||
+                            (s.ManualAddress && location.origin.indexOf(s.ManualAddress) === 0)) { pick = s; break; }
+                    }
+                    if (!pick && servers.length === 1) pick = servers[0];
+                    return pick ? (pick.AccessToken || null) : null;
+                } catch (e) { return null; }
+            }
+            function aodHdr(post) {
+                var h = { Accept: 'application/json' };
+                var t = aodTok();
+                if (t) h.Authorization = 'MediaBrowser Token="' + t + '"';
+                if (post) h['Content-Type'] = 'application/json';
+                return h;
+            }
+            function aodEsc(s) {
+                return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+            }
+            var aodPluginId = null;
+            var aodCfgLoaded = false;
+            // Save stays disabled until the CURRENT settings have loaded: saving a
+            // form that never loaded would silently overwrite every stored value
+            // with defaults. Library-discovery failure is different - it keeps the
+            // stored selection (see aodSyncLibraryIds) and does not block Save.
+            function aodSaveReady() {
+                aodCfgLoaded = true;
+                var b = document.getElementById('AodSaveBtn');
+                if (b) { b.disabled = false; b.style.opacity = ''; }
+                var h = document.getElementById('aod-save-hint');
+                if (h) h.innerHTML = '';
+            }
+            function aodSaveBlocked(msg) {
+                aodCfgLoaded = false;
+                var b = document.getElementById('AodSaveBtn');
+                if (b) b.disabled = true;
+                var h = document.getElementById('aod-save-hint');
+                if (h) h.innerHTML = '<i>' + aodEsc(msg) + '</i>';
+            }
+
+            // libraries -> checkboxes synced into EnabledLibraryIds (explicit allow-list) or
+            // ExcludedLibraryIds (default mode: everything covered except unchecked)
+            var aodLibAllowMode = false; // true when the saved config has an explicit allow-list
+            function aodNormId(s) { s = (s || '').trim(); return s.length === 36 && s.indexOf('-') === 8 ? s.toLowerCase() : s; } // GUID case/format-insensitive on both sides
+            function aodLoadLibraries(selected, excluded) {
+                var sel = (selected || '').split(',').map(aodNormId).filter(Boolean);
+                var exc = (excluded || '').split(',').map(aodNormId).filter(Boolean);
+                aodLibAllowMode = sel.length > 0;
+                fetch(API + 'Library/VirtualFolders', { headers: aodHdr(false) })
+                    .then(function (r) { return r.ok ? r.json() : null; })
+                    .then(function (list) {
+                        var box = document.getElementById('aod-libraries');
+                        if (!box) return;
+                        var arr = list ? (list.Items || list) : [];
+                        if (!arr.length) {
+                            aodLibsOk = false;
+                            box.innerHTML = '<label class="inputLabel inputLabelUnfocused">Libraries covered by archiving</label><p style="opacity:.75"><i>None found - nothing will be archived until libraries are selectable.</i></p>';
+                            return;
+                        }
+                        var html = '<label class="inputLabel inputLabelUnfocused">Libraries covered by archiving <small style="opacity:.7">' + (aodLibAllowMode ? '(explicit selection - only checked libraries are covered; unchecking all keeps nothing covered)' : '(every library is covered - New libraries are included automatically; uncheck to exclude)') + '</small></label><ul style="list-style:none;padding:0;margin:0 0 6px 0">';
+                        arr.forEach(function (lib) {
+                            var id = aodNormId(lib.ItemId || lib.Id);
+                            if (!id) return;
+                            var on = aodLibAllowMode ? sel.indexOf(id) >= 0 : exc.indexOf(id) < 0;
+                            html += '<li><label><input is="emby-checkbox" type="checkbox" class="aod-lib" data-id="' + aodEsc(id) + '"' + (on ? ' checked' : '') + ' /> <span>' + aodEsc(lib.Name || id) + '</span></label></li>';
+                        });
+                        html += '</ul><p style="opacity:.75;margin:0 0 10px 0"><i>Delete inside an excluded library performs a normal Jellyfin delete: item and file are removed permanently - no stub, no watch history.</i></p>';
+                        box.innerHTML = html;
+                        aodLibsOk = true;
+                        aodSyncLibraryIds();
+                    })
+                    .catch(function () {
+                        aodLibsOk = false;
+                        var box = document.getElementById('aod-libraries');
+                        if (box) box.innerHTML = '<label class="inputLabel inputLabelUnfocused">Libraries covered by archiving</label><p style="opacity:.75"><i>Could not load libraries - the stored selection is kept, nothing is overwritten.</i></p>';
+                    });
+            }
+            var aodLibsOk = false; // true only when discovery rendered real checkboxes
+            function aodSyncLibraryIds() {
+                // Discovery failed or returned nothing: NEVER overwrite the stored selection
+                if (!aodLibsOk) return false;
+                var ids = []; var off = [];
+                document.querySelectorAll('.aod-lib').forEach(function (cb) { (cb.checked ? ids : off).push(aodNormId(cb.getAttribute('data-id'))); });
+                var en = document.querySelector('[name="EnabledLibraryIds"]');
+                var ex = document.querySelector('[name="ExcludedLibraryIds"]');
+                if (aodLibAllowMode && ids.length === 0) {
+                    // Explicit allow-list with EVERYTHING unchecked must never flip to "cover all
+                    // libraries" (an empty stored list means that now): keep the stored allow-list
+                    // and exclude every rendered library instead - nothing stays covered.
+                    if (ex) ex.value = off.join(',');
+                } else if (aodLibAllowMode) { if (en) en.value = ids.join(','); if (ex) ex.value = off.join(','); }
+                else { if (en) en.value = ''; if (ex) ex.value = off.join(','); }
+                return true;
+            }
+            document.addEventListener('change', function (e) {
+                if (!e.target || !e.target.classList) return;
+                if (e.target.classList.contains('aod-lib')) aodSyncLibraryIds();
+                if (e.target.id === 'RadarrUrl' || e.target.id === 'RadarrApiKey' || e.target.id === 'SonarrUrl' || e.target.id === 'SonarrApiKey' || e.target.id === 'SeerrEnabled' || e.target.id === 'SeerrUrl' || e.target.id === 'SeerrApiKey') updateRestoreWording();
+            });
+
+            // Play-to-restore promise is conditional: without a configured provider, pressing
+            // Play on an archived title does nothing - never promise a restoration that cannot run.
+            function updateRestoreWording() {
+                var el = document.getElementById('restorePromise');
+                if (!el) return;
+                function cfgd(u, k) { var a = document.querySelector('[name="' + u + '"]'), b = document.querySelector('[name="' + k + '"]'); return !!(a && a.value.trim() && b && b.value.trim()); }
+                var se = document.querySelector('[name="SeerrEnabled"]');
+                var seerrOn = !!(se && se.checked);
+                el.textContent = (cfgd('RadarrUrl', 'RadarrApiKey') || cfgd('SonarrUrl', 'SonarrApiKey'))
+                    ? 'pressing Play on an archived title queues its restoration in the background: the stub is removed and the provider re-marked (+ targeted search).' + (seerrOn ? ' Titles with no provider match can fall back to a Seerr request - movies by title, episodes by season (Seerr re-acquires the whole season, not one episode).' : '') + ' The play itself still fails on the stub until the real file arrives; only verified archives whose provider media still matches the recorded file are touched (moved or replaced titles stay archived), repeat plays never double-request, and with re-monitoring off a stub is never removed because nothing would re-acquire it.'
+                    : (seerrOn
+                        ? 'no direct provider is connected, so only Seerr can restore: pressing Play on an archived title with no provider match requests it through Seerr (if it knows the title and its rules allow it) - movies by title, episodes by season (a Seerr season request re-acquires the WHOLE season, not one episode); titles Seerr cannot restore are never touched - connect Radarr or Sonarr in section 1 for direct per-file restoration.'
+                        : 'no provider is connected yet, so pressing Play on an archived title does NOTHING - connect Radarr or Sonarr in section 1 first (or enable Seerr in section 1b for movies and episode seasons). Titles with no provider match (unmanaged videos) are never touched either way.');
+            }
+
+            // config prefill
+            function aodPrefill() {
+                fetch(API + 'Plugins', { headers: aodHdr(false) })
+                    .then(function (r) { return r.ok ? r.json() : null; })
+                    .then(function (list) {
+                        if (!list) { aodSaveBlocked('Could not reach the server - Save stays disabled.'); return null; }
+                        var arr = list.Items || list;
+                        var p = null;
+                        for (var i = 0; i < arr.length; i++) if ((arr[i].Name || '') === 'Archive on Delete') p = arr[i];
+                        if (!p) { aodSaveBlocked('Archive on Delete plugin not found on the server - Save stays disabled.'); return null; }
+                        aodPluginId = p.Id;
+                        return fetch(API + 'Plugins/' + p.Id + '/Configuration', { headers: aodHdr(false) });
+                    })
+                    .then(function (r) { return r && r.ok ? r.json() : null; })
+                    .then(function (c) {
+                        if (!c) { aodSaveBlocked('Current settings could not be loaded - Save stays disabled so stored values are not overwritten.'); return; }
+                        Object.keys(c).forEach(function (k) {
+                            var el = document.querySelector('[name="' + k + '"]');
+                            if (!el) return;
+                            if (el.type === 'checkbox') el.checked = !!c[k]; else el.value = c[k];
+                        });
+                        aodLoadLibraries(c.EnabledLibraryIds || '', c.ExcludedLibraryIds || '');
+                        updateRestoreWording();
+                        aodSaveReady();
+                    })
+                    .catch(function () { aodSaveBlocked('Current settings could not be loaded - Save stays disabled so stored values are not overwritten.'); });
+            }
+
+            // save
+            document.getElementById('AodConfigForm').addEventListener('submit', function (e) {
+                e.preventDefault();
+                if (!aodCfgLoaded) { aodMsg('Current settings have not loaded yet - Save is disabled so nothing gets overwritten.', true); return; }
+                if (!aodSyncLibraryIds()) aodMsg('Library list could not be loaded - your stored library selection was kept, nothing else changed.', false);
+                var body = {};
+                document.querySelectorAll('#AodConfigForm [name]').forEach(function (el) {
+                    body[el.getAttribute('name')] = el.type === 'checkbox' ? el.checked : el.value;
+                });
+                if (!aodPluginId) {
+                    fetch(API + 'Plugins', { headers: aodHdr(false) }).then(function (r) { return r.json(); }).then(function (list) {
+                        var arr = list.Items || list;
+                        for (var i = 0; i < arr.length; i++) if ((arr[i].Name || '') === 'Archive on Delete') aodPluginId = arr[i].Id;
+                        aodDoSave(body);
+                    }).catch(function () { aodMsg('Could not reach the server.', true); });
+                } else aodDoSave(body);
+            });
+            function aodDoSave(body) {
+                fetch(API + 'Plugins/' + aodPluginId + '/Configuration', { method: 'POST', headers: aodHdr(true), body: JSON.stringify(body) })
+                    .then(function (r) { aodMsg(r.ok ? 'Saved.' : 'Save failed (' + r.status + ').', !r.ok); })
+                    .catch(function () { aodMsg('Save failed - could not reach the server.', true); });
+            }
+            function aodMsg(text, bad) {
+                var el = document.getElementById('aod-save-msg');
+                if (el) { el.textContent = text; el.style.color = bad ? '#e53935' : '#43a047'; }
+            }
+
+            // archived + tombstoned management
+            function aodLoadLists() {
+                fetch(API + 'ArchiveOnDelete/List', { headers: aodHdr(false) })
+                    .then(function (r) { return r.ok ? r.json() : null; })
+                    .then(function (d) {
+                        var entries = (d && d.entries) || [];
+                        var stubbed = entries.filter(function (e) { return e.State === 'stubbed' || e.State === 'awaiting-restoration'; });
+                        var gone = entries.filter(function (e) { return e.State === 'deleted' || e.State === 're-requested'; });
+                        var boxA = document.getElementById('aod-stubbed');
+                        var boxD = document.getElementById('aod-tombstones');
+                        if (boxA) boxA.innerHTML = stubbed.length ? aodRows(stubbed, 'Unarchive') : '<p><i>Nothing archived yet.</i></p>';
+                        if (boxD) boxD.innerHTML = gone.length ? aodRows(gone, 'Request again') : '<p><i>Nothing here yet.</i></p>';
+                    })
+                    .catch(function () {
+                        var b = document.getElementById('aod-stubbed');
+                        if (b) b.innerHTML = '<p><i>Could not load the archive list.</i></p>';
+                    });
+            }
+            function aodRows(rows, action) {
+                var html = '<ul style="list-style:none;padding:0;margin:0">';
+                rows.forEach(function (e) {
+                    html += '<li style="margin:0 0 12px 0;padding:10px;border:1px solid rgba(128,128,128,.35);border-radius:8px">';
+                    html += '<b>' + aodEsc(e.Title || '(untitled)') + '</b> <small>(' + aodEsc(e.State);
+                    if (e.Kind === 'episode' && e.SeriesName) html += ', ' + aodEsc(e.SeriesName) + ' ' + aodEsc(e.EpisodeText || '');
+                    if (e.DeletedAt) html += ', deleted ' + aodEsc(String(e.DeletedAt).slice(0, 10));
+                    if (e.StubbedAt) html += ', archived ' + aodEsc(String(e.StubbedAt).slice(0, 10));
+                    if (e.WatchedBy) html += ', watched by ' + aodEsc(e.WatchedBy);
+                    html += ')</small><br><small style="opacity:.7">' + aodEsc(e.Path || '') + '</small><br>';
+                    if (e.ItemId) {
+                        var isStub = e.State === 'stubbed';
+                        var isAwaiting = e.State === 'awaiting-restoration';
+                        var url = (isStub || isAwaiting) ? 'ArchiveOnDelete/Unstub' : 'ArchiveOnDelete/Reacquire';
+                        var label = isStub ? 'Unarchive' : (isAwaiting ? 'Retry unarchive' : action);
+                        html += '<button type="button" style="margin-top:8px;padding:6px 14px;border-radius:6px;border:1px solid rgba(128,128,128,.5);background:rgba(128,128,128,.15);cursor:pointer" onclick="aodAct(\'' + aodEsc(url) + '\',\'' + aodEsc(e.ItemId) + '\')">' + label + '</button> ';
+                        if (isStub) html += '<button type="button" style="margin-top:8px;padding:6px 14px;border-radius:6px;border:1px solid rgba(229,57,53,.5);background:rgba(229,57,53,.12);cursor:pointer" onclick="aodAct(\'ArchiveOnDelete/Purge\',\'' + aodEsc(e.ItemId) + '\')">Purge (really delete)</button>';
+                    }
+                    html += '</li>';
+                });
+                return html + '</ul>';
+            }
+            function aodAct(endpoint, itemId) {
+                if (endpoint.indexOf('Purge') >= 0 && !confirm('Really delete this archive permanently? The placeholder goes for good. The Jellyfin item, its history and the archive markers stay - delete the item natively in Jellyfin to remove it too.')) return;
+                fetch(API + endpoint, { method: 'POST', headers: aodHdr(true), body: JSON.stringify({ ItemId: itemId }) })
+                    .then(function (r) {
+                        return r.json().catch(function () { return null; }).then(function (j) {
+                            return { ok: r.ok, msg: (j && j.message) || (r.ok ? 'Done' : 'Failed') };
+                        });
+                    })
+                    .then(function (res) { alert(res.msg); aodLoadLists(); })
+                    .catch(function () { alert('Action failed'); });
+            }
+            aodPrefill();
+            aodLoadLists();
+        </script>
+    </div>
+</body>
+</html>

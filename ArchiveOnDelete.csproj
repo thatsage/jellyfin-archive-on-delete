@@ -1,0 +1,61 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
+    <Version>1.0.0</Version>
+    <RootNamespace>Jellyfin.Plugin.ArchiveOnDelete</RootNamespace>
+    <AssemblyName>Jellyfin.Plugin.ArchiveOnDelete</AssemblyName>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+  <PropertyGroup>
+    <!-- JfDir may be passed with or without a trailing separator (global -p: properties cannot be reassigned, so normalize into JfDirN) -->
+    <JfDirN>$([MSBuild]::EnsureTrailingSlash('$(JfDir)'))</JfDirN>
+  </PropertyGroup>
+  <ItemGroup Condition=" '$(JfDir)' == '' ">
+    <!-- Default build: the official Jellyfin 12.4 packages - NO local Jellyfin installation
+         needed. Pass -p:JfDir="<server dir>" to compile against a specific server's
+         assemblies instead (e.g. a Jellyfin 13 install). Versions match the Jellyfin 12.4
+         server runtime (jellyfin.deps.json) so the compiled references bind cleanly. -->
+    <PackageReference Include="Jellyfin.Controller" Version="12.4.0" />
+    <PackageReference Include="Jellyfin.Common" Version="12.4.0" />
+    <PackageReference Include="Jellyfin.Model" Version="12.4.0" />
+    <PackageReference Include="Jellyfin.Data" Version="12.4.0" />
+    <PackageReference Include="Jellyfin.Database.Implementations" Version="12.4.0" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
+    <PackageReference Include="SkiaSharp" Version="3.119.4" />
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+  <ItemGroup Condition=" '$(JfDir)' != '' ">
+    <Reference Include="MediaBrowser.Controller"><HintPath>$(JfDirN)MediaBrowser.Controller.dll</HintPath></Reference>
+    <Reference Include="MediaBrowser.Common"><HintPath>$(JfDirN)MediaBrowser.Common.dll</HintPath></Reference>
+    <Reference Include="MediaBrowser.Model"><HintPath>$(JfDirN)MediaBrowser.Model.dll</HintPath></Reference>
+    <Reference Include="Jellyfin.Data"><HintPath>$(JfDirN)Jellyfin.Data.dll</HintPath></Reference>
+    <Reference Include="Jellyfin.Database.Implementations"><HintPath>$(JfDirN)Jellyfin.Database.Implementations.dll</HintPath></Reference>
+    <Reference Include="Microsoft.Extensions.Logging.Abstractions"><HintPath>$(JfDirN)Microsoft.Extensions.Logging.Abstractions.dll</HintPath></Reference>
+    <Reference Include="Microsoft.Extensions.DependencyInjection.Abstractions"><HintPath>$(JfDirN)Microsoft.Extensions.DependencyInjection.Abstractions.dll</HintPath></Reference>
+    <Reference Include="Microsoft.Extensions.Hosting.Abstractions"><HintPath>$(JfDirN)Microsoft.Extensions.Hosting.Abstractions.dll</HintPath></Reference>
+    <Reference Include="Microsoft.AspNetCore.Authorization"><HintPath>$(JfDirN)Microsoft.AspNetCore.Authorization.dll</HintPath></Reference>
+    <Reference Include="Microsoft.AspNetCore.Hosting.Abstractions"><HintPath>$(JfDirN)Microsoft.AspNetCore.Hosting.Abstractions.dll</HintPath></Reference>
+    <Reference Include="Microsoft.Extensions.Primitives"><HintPath>$(JfDirN)Microsoft.Extensions.Primitives.dll</HintPath></Reference>
+    <Reference Include="Microsoft.AspNetCore.Http.Features"><HintPath>$(JfDirN)Microsoft.AspNetCore.Http.Features.dll</HintPath></Reference>
+    <Reference Include="Microsoft.AspNetCore.Http.Abstractions"><HintPath>$(JfDirN)Microsoft.AspNetCore.Http.Abstractions.dll</HintPath></Reference>
+    <Reference Include="Microsoft.AspNetCore.Mvc.Core"><HintPath>$(JfDirN)Microsoft.AspNetCore.Mvc.Core.dll</HintPath></Reference>
+    <Reference Include="Microsoft.AspNetCore.Mvc.Abstractions"><HintPath>$(JfDirN)Microsoft.AspNetCore.Mvc.Abstractions.dll</HintPath></Reference>
+    <Reference Include="Microsoft.AspNetCore.Routing.Abstractions"><HintPath>$(JfDirN)Microsoft.AspNetCore.Routing.Abstractions.dll</HintPath></Reference>
+    <Reference Include="Microsoft.Extensions.Http"><HintPath>$(JfDirN)Microsoft.Extensions.Http.dll</HintPath></Reference>
+    <Reference Include="Microsoft.Extensions.Options"><HintPath>$(JfDirN)Microsoft.Extensions.Options.dll</HintPath></Reference>
+    <Reference Include="Microsoft.Extensions.Configuration.Abstractions"><HintPath>$(JfDirN)Microsoft.Extensions.Configuration.Abstractions.dll</HintPath></Reference>
+    <Reference Include="Microsoft.Extensions.Options.ConfigurationExtensions"><HintPath>$(JfDirN)Microsoft.Extensions.Options.ConfigurationExtensions.dll</HintPath></Reference>
+    <Reference Include="Newtonsoft.Json"><HintPath>$(JfDirN)Newtonsoft.Json.dll</HintPath></Reference>
+    <Reference Include="SkiaSharp"><HintPath>$(JfDirN)SkiaSharp.dll</HintPath></Reference>
+  </ItemGroup>
+  <ItemGroup>
+    <!-- the regression harness is a separate project; keep its sources out of the plugin build -->
+    <Compile Remove="tests/**" />
+    <None Remove="Configuration\configPage.html" />
+    <EmbeddedResource Include="Configuration\configPage.html" />
+  </ItemGroup>
+</Project>

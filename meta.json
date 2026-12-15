@@ -1,0 +1,15 @@
+{
+  "category": "General",
+  "changelog": "First public release.\n- Delete to archive a video while retaining its metadata and watch history; delete again to remove the archived entry.\n- Play to request restoration through Radarr, Sonarr or Seerr (all optional; movies, TV, anime, seasons, series).\n- ARCHIVED picture badges and item-page indicators (fixed notice above the untouched original description, Archived tag, [Archived] suffix); batch handling for season/series and bulk deletes; every video library covered by default.\n- Data lives in Jellyfin's persistent data directory on every OS (Windows/Linux/Docker); older installs migrate automatically on first start.\n- Verified on Jellyfin 12.4 and 13; 836-check regression suite (839 on Linux) runs in CI on Windows and Linux.\n- Licensing: source code MIT; compiled plugin binaries GPL-3.0 (they link against Jellyfin's GPLv3 assemblies - official plugin-template guidance). Release zips include both license texts.\n",
+  "description": "Free up disk space without losing your Jellyfin collection. When you delete a title, its media file is replaced by a tiny stub - the library item, metadata and watch history stay; delete again to remove the archived entry. Press Play on an archived title to request it back through Radarr, Sonarr or Seerr (all optional). Movies, TV, anime, seasons and series; ARCHIVED badges in every client; no modified clients needed. Not a backup: the original file is removed. Requires Jellyfin 12.4 or newer.",
+  "guid": "7c9f2a1e-9b3d-4f6a-b8e1-2d5a8c4e9f17",
+  "name": "Archive on Delete",
+  "overview": "Free up disk space without losing your Jellyfin collection.",
+  "owner": "thatsage",
+  "targetAbi": "12.4.0.0",
+  "timestamp": "2026-12-15T07:32:11Z",
+  "version": "1.0.0.0",
+  "status": "Active",
+  "autoUpdate": false,
+  "assemblies": []
+}

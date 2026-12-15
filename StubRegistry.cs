@@ -1,0 +1,278 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using Newtonsoft.Json;
+
+namespace Jellyfin.Plugin.ArchiveOnDelete;
+
+/// <summary>Registry entry. Schema v2: media-kind agnostic (movie | episode | video).</summary>
+public class StubEntry
+{
+    public string ItemId { get; set; }
+    public string Title { get; set; }
+    public string Path { get; set; }
+    public string Kind { get; set; } = "movie";   // movie | episode | video
+    public string SeriesName { get; set; }        // episodes: show name
+    public string EpisodeText { get; set; }       // episodes: S01E02 style
+    public long OriginalSize { get; set; }
+    public string WatchedBy { get; set; }
+    public string LastPlayed { get; set; }
+    public string StubbedAt { get; set; }
+    public string DeletedAt { get; set; }
+    public string OpId { get; set; }              // archive operation id (matches stub header)
+    public int FormatVersion { get; set; }        // stub format version used (0 = legacy)
+    public string State { get; set; } = "stubbed"; // stubbing | stubbed | restored | deleted | re-requested | aborted | missing
+    public int? RadarrMovieId { get; set; }
+    public int? SonarrSeriesId { get; set; }      // episodes: resolved Sonarr series id
+    public string SonarrEpisodeIds { get; set; }  // episodes: csv of resolved Sonarr episode ids
+    public bool SonarrSharedFile { get; set; }    // one file covers several episodes: Sonarr left untouched
+    public string SeerrTmdbId { get; set; }       // Persisted Seerr identity (movie id / SERIES tmdb id) - a retry survives a dropped Jellyfin item
+    public int? SeerrSeason { get; set; }         // Persisted season number (episodes) for the same reason
+    public string RestoreNote { get; set; }       // optional manual-restoration instructions
+    /// <summary>: marker/badge cleanup was attempted but the repository DEFERRED
+    /// persistence - our markers (and the badge stash) are still pending; reconciliation
+    /// retries the cleanup until it sticks.</summary>
+    public bool MarkersPending { get; set; }
+    /// <summary>Set when the PLUGIN itself added the "Archived" tag: only this tag is removed on
+    /// verified restore - a pre-existing user/provider "Archived" tag is the user's and stays.</summary>
+    public bool TagAdded { get; set; }
+    /// <summary>: markers were applied in memory but the repository DEFERRED the persist -
+    /// reconciliation and the next item update retry the persist until it sticks, even though
+    /// the in-memory metadata already looks right.</summary>
+    public bool ApplyPending { get; set; }
+
+    public StubEntry ShallowCopy() => (StubEntry)base.MemberwiseClone();
+}
+
+/// <summary>
+/// Persistent JSON registry. All access goes through synchronized methods; callers
+/// get copies, never the live list. Per-path operation locks are shared with the
+/// service and the delete filter so manual/auto/batch/delete operations on one
+/// file can never interleave.
+/// </summary>
+public class StubRegistry
+{
+    private readonly string _dataFolder;
+    private readonly object _lock = new();
+    /// <summary>Path comparison semantics: case-insensitive on Windows, case-sensitive
+    /// (ordinal) everywhere else - Linux/Docker file systems are case-sensitive, so two paths
+    /// differing only in case are two different files there.</summary>
+    public static StringComparison PathCmp => OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+    private static readonly StringComparer PathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+    private static readonly ConcurrentDictionary<string, object> PathLocks = new(PathComparer);
+    private List<StubEntry> _entries = new();
+
+    public string RegistryPath => Path.Combine(_dataFolder, "registry.json");
+
+    /// <summary>Shared per-path lock (normalized: trimmed, case-insensitive on Windows semantics).</summary>
+    /// <summary>Canonical lock key: unified separators, trimmed, case-insensitive on Windows.</summary>
+    private static string NormKey(string path)
+    {
+        var k = (path ?? "").Trim().Replace('\\', '/').TrimEnd('/');
+        return OperatingSystem.IsWindows() ? k.ToLowerInvariant() : k;
+    }
+    public static object PathLock(string path)
+    {
+        var key = NormKey(path);
+        if (PathLocks.TryGetValue(key, out var existing)) return existing;
+        var created = new object();
+        return PathLocks.GetOrAdd(key, created);
+    }
+
+    /// <summary>True when registry.json existed but could not be deserialized.
+    /// The corrupted file is preserved (renamed aside) and destructive operations
+    /// are blocked until an administrator restores it - history is never silently lost.</summary>
+    public bool CorruptionDetected { get; private set; }
+    /// <summary>Set when legacy migration was aborted (backup could not be created).</summary>
+    public string MigrationWarning { get; private set; }
+
+    private string CorruptionMarker => Path.Combine(_dataFolder, "registry.corruption.lock");
+
+    public StubRegistry(string dataFolder)
+    {
+        _dataFolder = dataFolder;
+        // the lockout marker survives restarts: quarantine is not self-healing
+        if (File.Exists(CorruptionMarker)) CorruptionDetected = true;
+        if (!File.Exists(RegistryPath)) { _entries = new List<StubEntry>(); return; }
+        try
+        {
+            var raw = File.ReadAllText(RegistryPath);
+            _entries = JsonConvert.DeserializeObject<List<StubEntry>>(raw) ?? new List<StubEntry>();
+        }
+        catch
+        {
+            // Never overwrite a corrupted registry: preserve it for manual recovery,
+            // run empty, and let the service block destructive operations.
+            CorruptionDetected = true;
+            _entries = new List<StubEntry>();
+            try { File.Move(RegistryPath, RegistryPath + ".corrupt-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss"), true); }
+            catch { /* even preservation failed; flag still set, ops stay blocked */ }
+            try { File.WriteAllText(CorruptionMarker, DateTime.UtcNow.ToString("o")); }
+            catch { /* marker best-effort; in-memory flag still blocks this run */ }
+        }
+        if (!CorruptionDetected) MigrateLegacyEntries();
+    }
+
+    /// <summary>Schema v2 migration: back up once, then fill in defaults. Non-destructive, idempotent.</summary>
+    private void MigrateLegacyEntries()
+    {
+        var legacy = _entries.Where(e => string.IsNullOrEmpty(e.Kind) || e.FormatVersion == 0).ToList();
+        if (legacy.Count == 0) return;
+        try
+        {
+            var bak = RegistryPath + ".pre-v2.bak";
+            if (!File.Exists(bak)) File.Copy(RegistryPath, bak);
+        }
+        catch
+        {
+            // No backup => no migration. The registry stays usable in memory
+            // (Kind defaults to "movie") but nothing is persisted over the original.
+            MigrationWarning = "Legacy registry migration aborted: backup could not be created.";
+            return;
+        }
+        foreach (var e in legacy)
+        {
+            if (string.IsNullOrEmpty(e.Kind)) e.Kind = "movie"; // legacy registry was movies-only
+            if (e.FormatVersion == 0) e.FormatVersion = 0;      // stubs carry the legacy marker
+        }
+        Save();
+    }
+
+    /// <summary>Explicit admin resolution of a corruption lockout: registry.json must
+    /// exist again and deserialize (restored by hand from the .corrupt- copy if needed).
+    /// Only then is the lock marker removed and destructive operations re-enabled.</summary>
+    public bool ResolveCorruption()
+    {
+        lock (_lock)
+        {
+            if (!File.Exists(RegistryPath)) return false; // operator must restore it from the .corrupt- copy first
+            // RELOAD the entries: without this, destructive ops would resume against the
+            // empty list loaded at corruption time until a restart (history looks "gone").
+            try { var list = JsonConvert.DeserializeObject<List<StubEntry>>(File.ReadAllText(RegistryPath)); if (list == null) return false; _entries = list; }
+            catch { return false; }
+            try { if (File.Exists(CorruptionMarker)) File.Delete(CorruptionMarker); }
+            catch { return false; }
+            CorruptionDetected = false;
+            return true;
+        }
+    }
+
+    public IReadOnlyList<StubEntry> Snapshot()
+    {
+        lock (_lock) return _entries.Select(e => e.ShallowCopy()).ToList();
+    }
+
+    public int CountByState(string state)
+    {
+        lock (_lock) return _entries.Count(e => e.State == state);
+    }
+
+    private static string NormId(string id) => Guid.TryParse(id, out var g) ? g.ToString() : (id ?? "");
+
+    public StubEntry FindByPath(string path)
+    {
+        lock (_lock) return _entries.FirstOrDefault(e => e.State == "stubbed" && string.Equals(e.Path, path, PathCmp))?.ShallowCopy();
+    }
+
+    public StubEntry FindByItem(string itemId)
+    {
+        var norm = NormId(itemId);
+        if (norm.Length == 0) return null;
+        lock (_lock) return _entries.FirstOrDefault(e => NormId(e.ItemId) == norm)?.ShallowCopy();
+    }
+
+    public StubEntry FindByOpId(string opId)
+    {
+        if (string.IsNullOrEmpty(opId)) return null;
+        lock (_lock) return _entries.FirstOrDefault(e => e.OpId == opId)?.ShallowCopy();
+    }
+
+    /// <summary>Add or replace the entry for this item/path (caller holds the path lock).</summary>
+    public void Put(StubEntry entry)
+    {
+        lock (_lock)
+        {
+            _entries.RemoveAll(e =>
+                (entry.ItemId != null && NormId(e.ItemId) == NormId(entry.ItemId)) ||
+                (entry.Path != null && string.Equals(e.Path, entry.Path, PathCmp)));
+            _entries.Add(entry);
+        }
+    }
+
+    /// <summary>Drop every entry for a path (used before re-stubbing: no duplicate tombstones).</summary>
+    public void RemoveForPath(string path)
+    {
+        lock (_lock) _entries.RemoveAll(e => string.Equals(e.Path, path, PathCmp));
+    }
+
+    /// <summary>Read-only snapshot of every entry (under the lock): safe for sweeps
+    /// that must not hold the registry lock while working.</summary>
+    public List<StubEntry> All()
+    {
+        lock (_lock) return _entries.Select(e => e.ShallowCopy()).ToList();
+    }
+
+    public StubEntry Mutate(string itemId, Action<StubEntry> change)
+    {
+        var norm = NormId(itemId);
+        lock (_lock)
+        {
+            var e = _entries.FirstOrDefault(x => NormId(x.ItemId) == norm);
+            if (e == null) return null;
+            change(e);
+            return e.ShallowCopy();
+        }
+    }
+
+    /// <summary>Find by item id OR path (either may be null), apply a change to the
+    /// LIVE entry and persist immediately. Returns true only when an entry matched
+    /// and the save succeeded - callers must not treat a false result as committed.</summary>
+    public bool MutateEntry(string itemId, string path, Action<StubEntry> change)
+    {
+        var norm = NormId(itemId);
+        lock (_lock)
+        {
+            var e = _entries.FirstOrDefault(x =>
+                (norm.Length > 0 && NormId(x.ItemId) == norm) ||
+                (path != null && string.Equals(x.Path, path, PathCmp)));
+            if (e == null) return false;
+            change(e);
+            return SaveLocked();
+        }
+    }
+
+    /// <summary>Save without re-acquiring the lock (caller already holds it).</summary>
+    private bool SaveLocked()
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(RegistryPath));
+            var snapshot = _entries.Select(e => e.ShallowCopy()).ToList();
+            var tmp = RegistryPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            File.WriteAllText(tmp, JsonConvert.SerializeObject(snapshot, Formatting.Indented), new UTF8Encoding(false));
+            File.Move(tmp, RegistryPath, true);
+            return true;
+        }
+        catch { return false; }
+    }
+
+    public virtual bool Save()
+    {
+        lock (_lock)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(RegistryPath));
+                var snapshot = _entries.Select(e => e.ShallowCopy()).ToList();
+                var tmp = RegistryPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                File.WriteAllText(tmp, JsonConvert.SerializeObject(snapshot, Formatting.Indented), new UTF8Encoding(false));
+                File.Move(tmp, RegistryPath, true);
+                return true;
+            }
+            catch { return false; }
+        }
+    }
+}
