@@ -6487,6 +6487,48 @@ Test("SW9c restore sentence follows the play-to-restore flag only (both directio
     Check("SW9c ConfigurationUpdated event restores the sentence too", mv2.Overview == want3, mv2.Overview + " after " + sw.ElapsedMilliseconds + "ms");
 });
 
+Test("RT1 reconcile task: identity + 30-minute default trigger, independent of auto-stub", () =>
+{
+    var env1 = MakeEnv(data: Path.Combine(tmpRoot, "rt1-" + Guid.NewGuid().ToString("N")));
+    var task = new ReconcileTask(env1.Svc, LoggerFor<ReconcileTask>());
+    Check("RT1 key stable", task.Key == "ArchiveOnDeleteReconcile");
+    Check("RT1 category + name", task.Category == "Archive on Delete" && task.Name.StartsWith("Archive on Delete"));
+    Check("RT1 description user-facing", task.Description.Length > 0 && task.Description.Contains("Never archives"));
+    var trig = task.GetDefaultTriggers().ToList();
+    Check("RT1 single interval trigger", trig.Count == 1 && trig[0].Type == MediaBrowser.Model.Tasks.TaskTriggerInfoType.IntervalTrigger);
+    Check("RT1 30-minute interval", trig[0].IntervalTicks == TimeSpan.FromMinutes(30).Ticks);
+});
+
+Test("RT2 scheduled reconcile detects a manual restore; a busy path defers", () =>
+{
+    var data = Path.Combine(tmpRoot, "rt2-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var reg = new StubRegistry(data);
+    var pth = BigFile(Path.Combine(data, "T.mkv"), 400000); // real file back at the recorded path
+    var it = MovieFile(pth);
+    var env = MakeEnv(item: it, data: data, reg: reg); // ctor Reconcile runs against the EMPTY registry
+    PutEntry(reg, it.Id.ToString(), pth, "stubbed", "opRT2");
+    var task = new ReconcileTask(env.Svc, LoggerFor<ReconcileTask>());
+    // Busy path = lock held by ANOTHER thread: Reconcile uses TryEnter, and Monitor
+    // locks are reentrant per thread, so a same-thread hold would not simulate busy.
+    var lk = StubRegistry.PathLock(pth);
+    var hold = new System.Threading.ManualResetEventSlim(false);
+    var release = new System.Threading.ManualResetEventSlim(false);
+    var holder = System.Threading.Tasks.Task.Run(() =>
+    {
+        System.Threading.Monitor.Enter(lk);
+        hold.Set();
+        release.Wait();
+        System.Threading.Monitor.Exit(lk);
+    });
+    hold.Wait();
+    try { task.ExecuteAsync(new Progress<double>(_ => { }), System.Threading.CancellationToken.None).GetAwaiter().GetResult(); }
+    finally { release.Set(); holder.GetAwaiter().GetResult(); }
+    Check("RT2 busy path deferred (state kept)", env.Reg.FindByItem(it.Id.ToString()).State == "stubbed");
+    task.ExecuteAsync(new Progress<double>(_ => { }), System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+    Check("RT2 manual restore detected", env.Reg.FindByItem(it.Id.ToString()).State == "restored");
+});
+
 
 
 Console.WriteLine($"=== {pass} passed, {fail} failed ===");
