@@ -73,9 +73,12 @@ the caller's existing native delete permission.
 - **Data:** registry, journal and badge stash live in
   `{data dir}/plugins/Jellyfin.Plugin.ArchiveOnDelete` on every platform; older-install data is
   copied atomically once (sources kept, rollback-safe).
-- **Scheduled tasks:** auto-stub old watched titles (off by default); a 30-minute
-  reconcile task converges registry/filesystem drift (manual restores clear indicators
-  without a restart) - it never archives.
+- **Scheduled tasks:** auto-stub old watched titles (off by default).
+- **Restore detection:** manual/provider restores are detected from Jellyfin's own item
+  events (ItemUpdated for re-resolved titles during library scans, ItemAdded when a
+  purged title is re-resolved) using the same evidence checks and per-path locking as
+  reconciliation - no polling, no watchers; startup, the dashboard and Play remain the
+  immediate paths.
 
 ## Optional Docker smoke test
 
