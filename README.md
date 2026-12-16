@@ -59,7 +59,6 @@ Archived titles keep their metadata and watch history. The item page shows a fix
 
 - **Play to request:** a configured provider re-acquires the title (Radarr movies, Sonarr TV/anime; Seerr optional fallback). No provider configured = Play does nothing.
 - **Conservative by default:** the provider match is re-verified live; unknown or ambiguous matches are refused rather than guessed. Repeated plays do not create duplicate requests.
-- **Manual restore:** dropping the real file back at the recorded path is detected automatically - a built-in check runs every 30 minutes; Play and the dashboard reconcile immediately.
 - Playback stays unavailable until the real file is back.
 
 ## Configuration
