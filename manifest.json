@@ -8,6 +8,14 @@
     "owner": "thatsage",
     "versions": [
       {
+        "version": "1.1.1.0",
+        "changelog": "Manually restored titles are now detected automatically: dropping the real file back at its recorded path is recognized during Jellyfin's library scans (item events - no polling, no background task), clearing the archive markers and rebuilding the poster badge; a purged title whose file comes back is likewise recognized on the next scan. Pressing Play restores from the same file evidence - no provider integration needed - when play-to-restore is enabled. Automatic detection depends on Jellyfin emitting item events during library scans; the dashboard and Play remain immediate.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/thatsage/jellyfin-archive-on-delete/releases/download/v1.1.1/ArchiveOnDelete_1.1.1.0.zip",
+        "checksum": "44a7dc35a60c4f44d891842c7ed12af6",
+        "timestamp": "2026-12-16T08:29:46Z"
+      },
+      {
         "version": "1.1.0.0",
         "changelog": "Season/series deletes report what actually happened: a fully archived season/series is removed on the second delete, partially archived ones keep their verified stubs, and anything kept, skipped or failed is reported rather than passing silently. Deletes on unreachable storage and ambiguous provider matches are refused rather than guessed; excluded paths, excluded libraries and title types the plugin does not archive get the normal Jellyfin delete. More robust after crashes and power loss: metadata writes are made durable before commit, crash-recovery evidence is preserved, and a corrupted registry is quarantined rather than overwritten. Archived-title badges no longer leave orphaned cleanup folders, and retry guidance is clearer when restoration cannot proceed automatically.",
         "targetAbi": "12.4.0.0",
