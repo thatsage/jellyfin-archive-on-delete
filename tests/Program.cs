@@ -6487,30 +6487,94 @@ Test("SW9c restore sentence follows the play-to-restore flag only (both directio
     Check("SW9c ConfigurationUpdated event restores the sentence too", mv2.Overview == want3, mv2.Overview + " after " + sw.ElapsedMilliseconds + "ms");
 });
 
-Test("RT1 reconcile task: identity + 30-minute default trigger, independent of auto-stub", () =>
-{
-    var env1 = MakeEnv(data: Path.Combine(tmpRoot, "rt1-" + Guid.NewGuid().ToString("N")));
-    var task = new ReconcileTask(env1.Svc, LoggerFor<ReconcileTask>());
-    Check("RT1 key stable", task.Key == "ArchiveOnDeleteReconcile");
-    Check("RT1 category + name", task.Category == "Archive on Delete" && task.Name.StartsWith("Archive on Delete"));
-    Check("RT1 description user-facing", task.Description.Length > 0 && task.Description.Contains("Never archives"));
-    var trig = task.GetDefaultTriggers().ToList();
-    Check("RT1 single interval trigger", trig.Count == 1 && trig[0].Type == MediaBrowser.Model.Tasks.TaskTriggerInfoType.IntervalTrigger);
-    Check("RT1 30-minute interval", trig[0].IntervalTicks == TimeSpan.FromMinutes(30).Ticks);
-});
 
-Test("RT2 scheduled reconcile detects a manual restore; a busy path defers", () =>
+
+
+Test("ET1 ItemUpdated detects a manual restore during library scans (file evidence, no provider, markers cleared, sibling untouched)", () =>
 {
-    var data = Path.Combine(tmpRoot, "rt2-" + Guid.NewGuid().ToString("N"));
+    var data = Path.Combine(tmpRoot, "et1-" + Guid.NewGuid().ToString("N"));
     Directory.CreateDirectory(data);
     var reg = new StubRegistry(data);
-    var pth = BigFile(Path.Combine(data, "T.mkv"), 400000); // real file back at the recorded path
+    var pth = BigFile(Path.Combine(data, "m.mkv"), 400000); // real file back at the recorded path
     var it = MovieFile(pth);
-    var env = MakeEnv(item: it, data: data, reg: reg); // ctor Reconcile runs against the EMPTY registry
-    PutEntry(reg, it.Id.ToString(), pth, "stubbed", "opRT2");
-    var task = new ReconcileTask(env.Svc, LoggerFor<ReconcileTask>());
-    // Busy path = lock held by ANOTHER thread: Reconcile uses TryEnter, and Monitor
-    // locks are reentrant per thread, so a same-thread hold would not simulate busy.
+    it.Name = "T [Archived]";
+    it.Overview = StubService.OverviewNotice + StubService.PlayRestoreNotice + "\n\nuser text";
+    it.Tags = new[] { StubService.ArchiveTag };
+    var sibId = Guid.NewGuid().ToString();
+    var dir2 = Path.Combine(data, "sub"); Directory.CreateDirectory(dir2);
+    var sibPath = Path.Combine(dir2, "other.mkv"); WriteStub(sibPath, "opET1s");
+    EventHandler<ItemChangeEventArgs> et1Fire = null;
+    var env = MakeEnv(item: it, data: data, reg: reg, // ctor Reconcile runs against the EMPTY registry
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "add_ItemUpdated") { et1Fire = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+            if (m.Name == "GetVirtualFolders") return VFs(data);
+            if (m.Name == "GetItemList") return new List<BaseItem> { it };
+            if (m.Name == "GetItemById") return a[0] is Guid g && g == it.Id ? it : null;
+            return null;
+        });
+    reg.Put(new StubEntry { ItemId = it.Id.ToString(), Title = "T", Path = pth, State = "stubbed", OpId = "opET1", Kind = "movie", TagAdded = true });
+    reg.Put(new StubEntry { ItemId = sibId, Title = "other", Path = sibPath, State = "stubbed", OpId = "opET1s", Kind = "movie" });
+    reg.Save();
+    int providerCalls = 0;
+    env.Svc.Sender = req => { providerCalls++; return ArrOk("[]"); };
+    et1Fire?.Invoke(null, new ItemChangeEventArgs { Item = it });
+    Check("ET1 state restored", reg.FindByItem(it.Id.ToString()).State == "restored", reg.FindByItem(it.Id.ToString()).State);
+    Check("ET1 suffix cleared", it.Name == "T", it.Name);
+    Check("ET1 notice cleared, user text kept", it.Overview == "user text", it.Overview);
+    Check("ET1 tag cleared", !(it.Tags ?? Array.Empty<string>()).Contains(StubService.ArchiveTag), string.Join(",", it.Tags ?? Array.Empty<string>()));
+    Check("ET1 no provider requests", providerCalls == 0, providerCalls.ToString());
+    Check("ET1 sibling entry untouched (single entry, no full reconcile)", reg.FindByItem(sibId).State == "stubbed", reg.FindByItem(sibId).State);
+});
+
+Test("ET2 ItemUpdated with a healthy stub keeps re-applying markers (detection defers, existing behavior)", () =>
+{
+    var data = Path.Combine(tmpRoot, "et2-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var reg = new StubRegistry(data);
+    var pth = BigFile(Path.Combine(data, "m.mkv"), 4000);
+    WriteStub(pth, "opET2"); // confirmed stub still in place
+    var it = MovieFile(pth);
+    EventHandler<ItemChangeEventArgs> fire = null;
+    var env = MakeEnv(item: it, data: data, reg: reg,
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "add_ItemUpdated") { fire = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+            if (m.Name == "GetVirtualFolders") return VFs(data);
+            if (m.Name == "GetItemList") return new List<BaseItem> { it };
+            if (m.Name == "GetItemById") return a[0] is Guid g && g == it.Id ? it : null;
+            return null;
+        });
+    reg.Put(new StubEntry { ItemId = it.Id.ToString(), Title = "T", Path = pth, State = "stubbed", OpId = "opET2", Kind = "movie" });
+    reg.Save();
+    int providerCalls = 0;
+    env.Svc.Sender = req => { providerCalls++; return ArrOk("[]"); };
+    fire?.Invoke(null, new ItemChangeEventArgs { Item = it });
+    Check("ET2 state stays stubbed", reg.FindByItem(it.Id.ToString()).State == "stubbed", reg.FindByItem(it.Id.ToString()).State);
+    Check("ET2 markers re-applied", it.Name == "T [Archived]" && (it.Overview ?? "").StartsWith(StubService.OverviewNotice) && (it.Tags ?? Array.Empty<string>()).Contains(StubService.ArchiveTag), it.Name);
+    Check("ET2 no provider requests", providerCalls == 0, providerCalls.ToString());
+});
+
+Test("ET3 busy path defers detection to the next event (lock held by another thread; Monitor locks are reentrant per thread)", () =>
+{
+    var data = Path.Combine(tmpRoot, "et3-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var reg = new StubRegistry(data);
+    var pth = BigFile(Path.Combine(data, "m.mkv"), 400000); // real file back
+    var it = MovieFile(pth);
+    EventHandler<ItemChangeEventArgs> fire = null;
+    var env = MakeEnv(item: it, data: data, reg: reg,
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "add_ItemUpdated") { fire = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+            if (m.Name == "GetVirtualFolders") return VFs(data);
+            if (m.Name == "GetItemList") return new List<BaseItem> { it };
+            if (m.Name == "GetItemById") return a[0] is Guid g && g == it.Id ? it : null;
+            return null;
+        });
+    reg.Put(new StubEntry { ItemId = it.Id.ToString(), Title = "T", Path = pth, State = "stubbed", OpId = "opET3", Kind = "movie" });
+    reg.Save();
+    env.Svc.Sender = req => ArrOk("[]");
     var lk = StubRegistry.PathLock(pth);
     var hold = new System.Threading.ManualResetEventSlim(false);
     var release = new System.Threading.ManualResetEventSlim(false);
@@ -6522,14 +6586,89 @@ Test("RT2 scheduled reconcile detects a manual restore; a busy path defers", () 
         System.Threading.Monitor.Exit(lk);
     });
     hold.Wait();
-    try { task.ExecuteAsync(new Progress<double>(_ => { }), System.Threading.CancellationToken.None).GetAwaiter().GetResult(); }
+    try { fire?.Invoke(null, new ItemChangeEventArgs { Item = it }); }
     finally { release.Set(); holder.GetAwaiter().GetResult(); }
-    Check("RT2 busy path deferred (state kept)", env.Reg.FindByItem(it.Id.ToString()).State == "stubbed");
-    task.ExecuteAsync(new Progress<double>(_ => { }), System.Threading.CancellationToken.None).GetAwaiter().GetResult();
-    Check("RT2 manual restore detected", env.Reg.FindByItem(it.Id.ToString()).State == "restored");
+    Check("ET3 busy path deferred (state kept, markers re-applied as before)", reg.FindByItem(it.Id.ToString()).State == "stubbed", reg.FindByItem(it.Id.ToString()).State);
+    fire?.Invoke(null, new ItemChangeEventArgs { Item = it });
+    Check("ET3 next event detects the restore", reg.FindByItem(it.Id.ToString()).State == "restored", reg.FindByItem(it.Id.ToString()).State);
+    Check("ET3 markers cleared after restore", it.Name == "T", it.Name);
 });
 
+Test("ET4 ItemAdded detects a purged title re-resolved with its real file back (id reused; no provider)", () =>
+{
+    var data = Path.Combine(tmpRoot, "et4-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var reg = new StubRegistry(data);
+    var pth = BigFile(Path.Combine(data, "m.mkv"), 400000);
+    var it = MovieFile(pth);
+    EventHandler<ItemChangeEventArgs> fire = null;
+    var env = MakeEnv(item: it, data: data, reg: reg,
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "add_ItemAdded") { fire = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+            if (m.Name == "GetVirtualFolders") return VFs(data);
+            if (m.Name == "GetItemList") return new List<BaseItem> { it };
+            if (m.Name == "GetItemById") return a[0] is Guid g && g == it.Id ? it : null;
+            return null;
+        });
+    reg.Put(new StubEntry { ItemId = it.Id.ToString(), Title = "T", Path = pth, State = "deleted", OpId = "opET4", Kind = "movie" });
+    reg.Save();
+    int providerCalls = 0;
+    env.Svc.Sender = req => { providerCalls++; return ArrOk("[]"); };
+    fire?.Invoke(null, new ItemChangeEventArgs { Item = it });
+    Check("ET4 purged+reacquired title restored via ItemAdded", reg.FindByItem(it.Id.ToString()).State == "restored", reg.FindByItem(it.Id.ToString()).State);
+    Check("ET4 no provider requests", providerCalls == 0, providerCalls.ToString());
+});
 
+Test("ET5 ambiguous file keeps the state (neither confirmed stub nor confirmed real; markers re-applied)", () =>
+{
+    var data = Path.Combine(tmpRoot, "et5-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var reg = new StubRegistry(data);
+    var pth = BigFile(Path.Combine(data, "m.mkv"), 120); // stub-sized, unsigned -> ambiguous
+    var it = MovieFile(pth);
+    EventHandler<ItemChangeEventArgs> fire = null;
+    var env = MakeEnv(item: it, data: data, reg: reg,
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "add_ItemUpdated") { fire = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+            if (m.Name == "GetVirtualFolders") return VFs(data);
+            if (m.Name == "GetItemList") return new List<BaseItem> { it };
+            if (m.Name == "GetItemById") return a[0] is Guid g && g == it.Id ? it : null;
+            return null;
+        });
+    reg.Put(new StubEntry { ItemId = it.Id.ToString(), Title = "T", Path = pth, State = "stubbed", OpId = "opET5", Kind = "movie" });
+    reg.Save();
+    env.Svc.Sender = req => ArrOk("[]");
+    fire?.Invoke(null, new ItemChangeEventArgs { Item = it });
+    Check("ET5 ambiguous keeps state stubbed", reg.FindByItem(it.Id.ToString()).State == "stubbed", reg.FindByItem(it.Id.ToString()).State);
+    Check("ET5 markers re-applied", it.Name == "T [Archived]", it.Name);
+});
+
+Test("ET6 verified-missing stubbed entry flips to missing on the event (never called restored; markers not re-applied)", () =>
+{
+    var data = Path.Combine(tmpRoot, "et6-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var reg = new StubRegistry(data);
+    var pth = Path.Combine(data, "gone.mkv"); // no file at all -> confirmed absence
+    var it = MovieFile(pth);
+    EventHandler<ItemChangeEventArgs> fire = null;
+    var env = MakeEnv(item: it, data: data, reg: reg,
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "add_ItemUpdated") { fire = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+            if (m.Name == "GetVirtualFolders") return VFs(data);
+            if (m.Name == "GetItemList") return new List<BaseItem> { it };
+            if (m.Name == "GetItemById") return a[0] is Guid g && g == it.Id ? it : null;
+            return null;
+        });
+    reg.Put(new StubEntry { ItemId = it.Id.ToString(), Title = "T", Path = pth, State = "stubbed", OpId = "opET6", Kind = "movie" });
+    reg.Save();
+    env.Svc.Sender = req => ArrOk("[]");
+    fire?.Invoke(null, new ItemChangeEventArgs { Item = it });
+    Check("ET6 state missing (not restored)", reg.FindByItem(it.Id.ToString()).State == "missing", reg.FindByItem(it.Id.ToString()).State);
+    Check("ET6 markers not re-applied on the missing flip", it.Name == "T", it.Name);
+});
 
 Console.WriteLine($"=== {pass} passed, {fail} failed ===");
 if (failures.Count > 0) Console.WriteLine("failed: " + string.Join(" | ", failures));

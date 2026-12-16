@@ -57,9 +57,9 @@ Archived titles keep their metadata and watch history. The item page shows a fix
 
 ## Restoring
 
-- **Play to request:** a configured provider re-acquires the title (Radarr movies, Sonarr TV/anime; Seerr optional fallback). No provider configured = Play does nothing.
+- **Play to request:** a configured provider re-acquires the title (Radarr movies, Sonarr TV/anime; Seerr optional fallback). With no provider configured, Play cannot re-acquire - but it still restores from file evidence when the real file is already back (see manual restore).
 - **Conservative by default:** the provider match is re-verified live; unknown or ambiguous matches are refused rather than guessed. Repeated plays do not create duplicate requests.
-- **Manual restore:** dropping the real file back at the recorded path is detected automatically - a built-in check runs every 30 minutes; Play and the dashboard reconcile immediately.
+- **Manual restore:** dropping the real file back at the recorded path is detected automatically - detection depends on Jellyfin emitting item events during library scans (no polling, no background task). Pressing Play restores immediately from the same file evidence - no provider integration needed - when "Request restoration when playing archived videos" is enabled; the dashboard also reconciles when opened.
 - Playback stays unavailable until the real file is back.
 
 ## Configuration

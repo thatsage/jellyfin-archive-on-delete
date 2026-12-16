@@ -422,6 +422,74 @@ public class StubService
         return Path.GetDirectoryName(_registry.RegistryPath);
     }
 
+    private void OnItemAddedDetectRestore(object sender, ItemChangeEventArgs e)
+    {
+        try
+        {
+            var item = e?.Item;
+            if (item == null) return;
+            var entry = _registry.FindByItem(item.Id.ToString());
+            if (entry == null) return; // brand-new title, no archive history - nothing to detect
+            TryDetectRestore(item, entry);
+        }
+        catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: restore detection on item-added skipped"); }
+    }
+
+    /// <summary>Single-entry restore detection for Jellyfin's own item events (a library
+    /// scan raises ItemUpdated for a re-resolved title, ItemAdded when a purged title is
+    /// re-resolved): a DEFINITELY real file back at an archived entry's path is a verified
+    /// restoration - flipped with the SAME evidence checks and per-path lock as
+    /// reconciliation, never a provider request. Busy paths defer to the next event; no
+    /// full-registry pass runs per event. Returns true when the entry was flipped
+    /// (restored/missing) so callers skip marker re-apply.</summary>
+    private bool TryDetectRestore(BaseItem item, StubEntry entry)
+    {
+        if (_registry.CorruptionDetected) return false;
+        var lk = StubRegistry.PathLock(entry.Path);
+        if (!System.Threading.Monitor.TryEnter(lk)) return false; // an active op owns this path - defer
+        try
+        {
+            var live = _registry.FindByItem(entry.ItemId); // reload under lock - never act through a stale snapshot
+            if (live == null) return false;
+            if (live.State == "stubbed")
+            {
+                var pfs = ArchiveFileProbe.Probe(live.Path);
+                if (pfs == ArchiveFileState.Uncertain) return false; // unreachable storage - keep state
+                if (pfs == ArchiveFileState.VerifiedMissing)
+                {
+                    // NEVER call a missing file "restored" - it is missing
+                    _registry.Mutate(live.ItemId, x => x.State = "missing");
+                    if (!_registry.Save()) _log.LogWarning("Archive on Delete: registry save failed after restore detection of {ItemId} - a restart reconciles from the file evidence", live.ItemId);
+                    return true;
+                }
+                var k = StubFormat.Inspect(live.Path).Kind;
+                if (k == StubFormat.Kind.Confirmed || k == StubFormat.Kind.Legacy || k == StubFormat.Kind.Ambiguous)
+                    return false; // healthy stub / ambiguous - caller re-applies markers
+                // a DEFINITELY real (non-stub) file is back at the path: restoration verified
+                _registry.Mutate(live.ItemId, x => x.State = "restored");
+                if (!_registry.Save()) _log.LogWarning("Archive on Delete: registry save failed after restore detection of {ItemId} - a restart reconciles from the file evidence", live.ItemId);
+                StripMarkers(item);
+                _log.LogInformation("Archive on Delete: restored \"{Title}\" - real file detected at the recorded path (item event)", live.Title);
+                return true;
+            }
+            if (live.State == "awaiting-restoration" || live.State == "re-requested" || live.State == "missing" || live.State == "deleted")
+            {
+                // placeholder gone; a DEFINITELY real file dropped back - by hand OR by the
+                // provider after a re-request - is a verified restoration
+                if (ArchiveFileProbe.Probe(live.Path) == ArchiveFileState.Exists && IsDefinitelyReal(live.Path))
+                {
+                    _registry.Mutate(live.ItemId, x => x.State = "restored");
+                    if (!_registry.Save()) _log.LogWarning("Archive on Delete: registry save failed after restore detection of {ItemId} - a restart reconciles from the file evidence", live.ItemId);
+                    StripMarkers(item);
+                    _log.LogInformation("Archive on Delete: restored \"{Title}\" - real file detected at the recorded path (item event)", live.Title);
+                    return true;
+                }
+            }
+            return false;
+        }
+        finally { System.Threading.Monitor.Exit(lk); }
+    }
+
     private void OnItemUpdatedForBadge(object sender, ItemChangeEventArgs e)
     {
         try
@@ -430,6 +498,7 @@ public class StubService
             if (item == null) return;
             var id = item.Id.ToString();
             var entry = _registry.FindByItem(id);
+            if (entry != null && TryDetectRestore(item, entry)) return; // restored from file evidence - never re-apply markers
             if (entry == null || entry.State != "stubbed")
             {
                 // Deferred-cleanup retry - a restore whose metadata
@@ -1060,6 +1129,10 @@ public class StubService
         // again (markers idempotent, badge throttled, stubbed-only).
         try { _library.ItemUpdated += OnItemUpdatedForBadge; }
         catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: could not subscribe to ItemUpdated - re-apply after refresh stays off"); }
+        // Restore detection on re-resolved titles: a library scan raises ItemAdded when a
+        // purged title's file is back (the item id is reused) - same evidence check.
+        try { _library.ItemAdded += OnItemAddedDetectRestore; }
+        catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: could not subscribe to ItemAdded - purged-title detection stays startup/dashboard-driven"); }
         // Settings changed: re-apply the FIXED restore sentence on every archived item
         // (present/absent with the play-to-restore flag; legacy wording upgraded).
         // Jellyfin's own event - no polling, no new dependencies. Best-effort only:
