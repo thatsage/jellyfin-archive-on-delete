@@ -2234,7 +2234,8 @@ public class StubService
 
     // ---------- startup reconciliation ----------
 
-    public void Reconcile()
+    // virtual so the regression harness can pin task-failure behavior (RT3)
+    public virtual void Reconcile()
     {
         // A quarantined registry runs EMPTY: reconciling over it would Save an empty
         // registry.json (which ResolveCorruption would then accept as "restored" - history

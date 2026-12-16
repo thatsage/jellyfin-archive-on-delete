@@ -6529,6 +6529,18 @@ Test("RT2 scheduled reconcile detects a manual restore; a busy path defers", () 
     Check("RT2 manual restore detected", env.Reg.FindByItem(it.Id.ToString()).State == "restored");
 });
 
+Test("RT3 scheduled reconcile reports failure: exceptions propagate (task marked failed, not successful)", () =>
+{
+    var env3 = MakeEnv(data: Path.Combine(tmpRoot, "rt3-" + Guid.NewGuid().ToString("N")));
+    var thrower = new ThrowingStubService(null, null, null, env3.Reg, null, LoggerFor<StubService>());
+    thrower.Arm = true; // the base ctor's Reconcile ran disarmed
+    var task = new ReconcileTask(thrower, LoggerFor<ReconcileTask>());
+    Exception caught = null;
+    try { task.ExecuteAsync(new Progress<double>(_ => { }), System.Threading.CancellationToken.None).GetAwaiter().GetResult(); }
+    catch (Exception ex) { caught = ex; }
+    Check("RT3 exception propagates (task fails, not succeeds)", caught is InvalidOperationException, caught?.GetType().Name ?? "no exception");
+});
+
 
 
 Console.WriteLine($"=== {pass} passed, {fail} failed ===");
@@ -6567,6 +6579,14 @@ class TestStubService : StubService
     public TestStubService(ILibraryManager lib, IUserDataManager ud, IUserManager users, StubRegistry reg, ISessionManager sessions, ILogger<StubService> log, bool persist)
         : base(lib, ud, users, reg, sessions, log) { }
     protected override bool PersistItem(BaseItem item) => PersistPinned ?? base.PersistItem(item);
+}
+class ThrowingStubService : StubService
+{
+    // Arms AFTER construction: the base ctor runs Reconcile, which must not throw there.
+    public bool Arm;
+    public ThrowingStubService(ILibraryManager lib, IUserDataManager ud, IUserManager users, StubRegistry reg, ISessionManager sessions, ILogger<StubService> log)
+        : base(lib, ud, users, reg, sessions, log) { }
+    public override void Reconcile() { if (Arm) throw new InvalidOperationException("boom"); }
 }
 sealed class TestActionDescriptor : Microsoft.AspNetCore.Mvc.Abstractions.ActionDescriptor { }
 

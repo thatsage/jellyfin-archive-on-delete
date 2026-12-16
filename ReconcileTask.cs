@@ -29,9 +29,11 @@ public class ReconcileTask : IScheduledTask
 
     public Task ExecuteAsync(IProgress<double> progress, CancellationToken cancellationToken)
     {
-        // Reconcile is idempotent and lock-guarded per file (busy paths defer); a failure
-        // here must never take the task down - the next pass retries.
-        try { _svc.Reconcile(); } catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: scheduled reconciliation failed"); }
+        // Reconcile is idempotent and lock-guarded per file (busy paths defer). A failure
+        // must be REPORTED: log for context, then rethrow so TaskManager marks the run
+        // FAILED instead of successful - the next scheduled pass retries.
+        try { _svc.Reconcile(); }
+        catch (Exception ex) { _log.LogError(ex, "Archive on Delete: scheduled reconciliation failed"); throw; }
         progress?.Report(100);
         return Task.CompletedTask;
     }
