@@ -459,7 +459,7 @@ public class StubService
                 {
                     // NEVER call a missing file "restored" - it is missing
                     _registry.Mutate(live.ItemId, x => x.State = "missing");
-                    _registry.Save();
+                    if (!_registry.Save()) _log.LogWarning("Archive on Delete: registry save failed after restore detection of {ItemId} - a restart reconciles from the file evidence", live.ItemId);
                     return true;
                 }
                 var k = StubFormat.Inspect(live.Path).Kind;
@@ -467,7 +467,7 @@ public class StubService
                     return false; // healthy stub / ambiguous - caller re-applies markers
                 // a DEFINITELY real (non-stub) file is back at the path: restoration verified
                 _registry.Mutate(live.ItemId, x => x.State = "restored");
-                _registry.Save();
+                if (!_registry.Save()) _log.LogWarning("Archive on Delete: registry save failed after restore detection of {ItemId} - a restart reconciles from the file evidence", live.ItemId);
                 StripMarkers(item);
                 _log.LogInformation("Archive on Delete: restored \"{Title}\" - real file detected at the recorded path (item event)", live.Title);
                 return true;
@@ -479,7 +479,7 @@ public class StubService
                 if (ArchiveFileProbe.Probe(live.Path) == ArchiveFileState.Exists && IsDefinitelyReal(live.Path))
                 {
                     _registry.Mutate(live.ItemId, x => x.State = "restored");
-                    _registry.Save();
+                    if (!_registry.Save()) _log.LogWarning("Archive on Delete: registry save failed after restore detection of {ItemId} - a restart reconciles from the file evidence", live.ItemId);
                     StripMarkers(item);
                     _log.LogInformation("Archive on Delete: restored \"{Title}\" - real file detected at the recorded path (item event)", live.Title);
                     return true;
