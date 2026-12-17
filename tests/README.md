@@ -24,7 +24,7 @@ dotnet run --project tests -v q -p:JfDir="<Jellyfin server dir>"   # server asse
 Expected output ends with:
 
 ```
-=== 943 passed, 0 failed ===    (Linux differs slightly - platform checks exercise the real host filesystem)
+=== 1000 passed, 0 failed ===    (Linux differs slightly - platform checks exercise the real host filesystem)
 ```
 
 Exit code is 0 only when everything passes (usable in CI — `.github/workflows/ci.yml`

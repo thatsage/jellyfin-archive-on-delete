@@ -137,11 +137,22 @@ public class StubService
         var gate = _markerGates.GetOrAdd(id, _ => new object());
         lock (gate)
         {
-            // Revalidate the registry state UNDER the gate: a restore that completed
-            // while this call was waiting (or a stale refresh event) must never be
-            // re-marked. Only a live "stubbed" entry gets markers.
-            var ent = _registry.FindByItem(id);
-            if (ent == null || ent.State != "stubbed") return false;
+            // Containers (Series/Season) are never archive targets themselves: their
+            // markers are DERIVED from the episodes - only a FULLY archived container
+            // is marked, and no registry entry of its own ever exists. Leaves keep the
+            // registry gate: a restore that completed while this call was waiting (or a
+            // stale refresh event) must never be re-marked.
+            var container = IsArchiveContainer(item);
+            StubEntry ent = null;
+            if (container)
+            {
+                if (!ContainerFullyArchived(item)) return false;
+            }
+            else
+            {
+                ent = _registry.FindByItem(id);
+                if (ent == null || ent.State != "stubbed") return false;
+            }
             var changed = false;
             if (!(item.Name ?? "").EndsWith(TitleMarker, StringComparison.Ordinal)) { item.Name = (item.Name ?? "") + TitleMarker; changed = true; }
             var ov = item.Overview ?? "";
@@ -163,12 +174,17 @@ public class StubService
                 changed = true;
                 // Remember that OUR tag is on the item: only this tag is removed on
                 // verified restore; a user-created "Archived" tag is never touched.
-                if (!ent.TagAdded) { _registry.Mutate(id, x => x.TagAdded = true); _registry.Save(); }
+                // Leaves record it in the registry entry; containers have no entry
+                // (derived status only), so a tiny sidecar marker file carries the
+                // same fact - without it a strip could not tell our tag from a
+                // user-created one.
+                if (ent != null) { if (!ent.TagAdded) { _registry.Mutate(id, x => x.TagAdded = true); _registry.Save(); } }
+                else WriteContainerTagMarker(id);
             }
             // A persist the repository DEFERRED leaves ApplyPending: retry it even when
             // the in-memory metadata already looks right (the markers are there - only
             // the repository write is missing).
-            var applyPending = ent.ApplyPending;
+            var applyPending = ent?.ApplyPending ?? false;
             // Skip a retry persist while this item's apply is already on the stack:
             // the inline ItemUpdated it raises would otherwise bounce back here with
             // the flag still set (cleared only after the persist returns) and recurse.
@@ -183,7 +199,7 @@ public class StubService
                     {
                         if (applyPending) { _registry.Mutate(id, x => x.ApplyPending = false); _registry.Save(); }
                     }
-                    else if (!applyPending) { _registry.Mutate(id, x => x.ApplyPending = true); _registry.Save(); }
+                    else if (ent != null && !applyPending) { _registry.Mutate(id, x => x.ApplyPending = true); _registry.Save(); }
                 }
                 finally { _applyInFlight.TryRemove(id, out _); }
             }
@@ -325,11 +341,22 @@ public class StubService
         // Same per-item gate as ApplyMarkers: application and removal never interleave
         // on one item (a strip running under an in-flight apply would be re-marked).
         var gate = _markerGates.GetOrAdd(gk, _ => new object());
+        bool changed;
         lock (gate)
         {
-            try { return StripMarkersCore(item); }
+            try { changed = StripMarkersCore(item); }
             finally { _stripInFlight.TryRemove(gk, out _); }
         }
+        // A stripped leaf episode no longer keeps its container FULLY archived: recompute
+        // the Series/Season ancestors right here - restore detection, manual unstub,
+        // reconciliation and play-to-restore all funnel through this method. Containers
+        // themselves are handled by their own recompute (RecomputeContainer), never here.
+        if (item is Episode or Video)
+        {
+            try { RecomputeAncestors(item, false); } // a strip can never COMPLETE a container - strip-only walk
+            catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: container ancestor recompute after stripping {Id} skipped (cosmetic)", item.Id); }
+        }
+        return changed;
     }
 
     private bool StripMarkersCore(BaseItem item)
@@ -366,10 +393,19 @@ public class StubService
         // a pre-existing user/provider tag with the same name stays exactly as it is, and
         // an entry with no record of adding ours leaves the tag alone too.
         var tags = item.Tags;
-        if (ent != null && ent.TagAdded && tags != null && tags.Any(t => string.Equals(t, ArchiveTag, StringComparison.OrdinalIgnoreCase)))
+        if (tags != null && tags.Any(t => string.Equals(t, ArchiveTag, StringComparison.OrdinalIgnoreCase)))
         {
-            item.Tags = tags.Where(t => !string.Equals(t, ArchiveTag, StringComparison.OrdinalIgnoreCase)).ToArray();
-            changed = true;
+            // Leaves: ONLY the tag the plugin recorded adding (registry TagAdded) goes -
+            // a pre-existing user/provider tag stays. Containers have no registry entry;
+            // the sidecar marker file (written when the plugin added the tag) carries the
+            // same proof - a user-created tag on a container is never removed.
+            var removeTag = ent != null ? ent.TagAdded : IsArchiveContainer(item) && HasContainerTagMarker(item.Id.ToString());
+            if (removeTag)
+            {
+                item.Tags = tags.Where(t => !string.Equals(t, ArchiveTag, StringComparison.OrdinalIgnoreCase)).ToArray();
+                changed = true;
+                if (ent == null) DeleteContainerTagMarker(item.Id.ToString());
+            }
         }
         // A deferred persist leaves the cleanup PENDING - the flags
         // make reconciliation and the next item update RETRY the persist and the cleanup
@@ -429,7 +465,17 @@ public class StubService
             var item = e?.Item;
             if (item == null) return;
             var entry = _registry.FindByItem(item.Id.ToString());
-            if (entry == null) return; // brand-new title, no archive history - nothing to detect
+            if (entry == null)
+            {
+                // Brand-new title, no archive history - but a new episode/season under a
+                // marked container breaks its fully-archived status: recompute ancestors.
+                if (item is Episode or Season)
+                {
+                    try { RecomputeAncestors(item, false); } // a new item can never COMPLETE a container - strip-only walk
+                    catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: container ancestor recompute after item-added skipped"); }
+                }
+                return;
+            }
             TryDetectRestore(item, entry);
         }
         catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: restore detection on item-added skipped"); }
@@ -497,6 +543,10 @@ public class StubService
             var item = e?.Item;
             if (item == null) return;
             var id = item.Id.ToString();
+            // Containers (Series/Season) never carry registry entries: their indicators
+            // are DERIVED from the episodes - recompute on every update (idempotent;
+            // persist-only-on-change makes our own persist's inline bounce a no-op).
+            if (IsArchiveContainer(item)) { RecomputeContainer(item); return; }
             var entry = _registry.FindByItem(id);
             if (entry != null && TryDetectRestore(item, entry)) return; // restored from file evidence - never re-apply markers
             if (entry == null || entry.State != "stubbed")
@@ -699,6 +749,137 @@ public class StubService
         catch { /* best effort: the delete below stays guarded by its own try/catch */ }
         try { Directory.Delete(folder, true); return true; }
         catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: badge folder cleanup failed for {Item} - kept, cleanup stays pending", item.Id); return false; }
+    }
+
+    // ---------- container (Series/Season) derived indicators ----------
+
+    /// <summary>Series and Season are containers, never archive targets themselves - but
+    /// when EVERY episode inside one is archived the container carries the SAME
+    /// indicators a stubbed leaf gets (title suffix, description notice, Archived tag,
+    /// badge). Status is DERIVED from the children on every pass: no registry entry is
+    /// ever created for a container.</summary>
+    private static bool IsArchiveContainer(BaseItem item) => item is Series or Season;
+
+    /// <summary>True when the container holds at least one episode and EVERY episode of
+    /// it has a live "stubbed" registry entry. Partially archived, empty and
+    /// unresolvable containers are all false - only FULLY archived ones get marked.</summary>
+    private bool ContainerFullyArchived(BaseItem container)
+    {
+        if (!IsArchiveContainer(container)) return false;
+        try
+        {
+            var q = new InternalItemsQuery { Recursive = true, IncludeItemTypes = new[] { BaseItemKind.Episode }, AncestorIds = new[] { container.Id } };
+            var eps = _library.GetItemList(q);
+            if (eps == null) return false;
+            var count = 0;
+            foreach (var ep in eps.OfType<Episode>())
+            {
+                count++;
+                var ent = _registry.FindByItem(ep.Id.ToString());
+                if (ent == null || ent.State != "stubbed") return false;
+            }
+            return count > 0; // an empty container is never "fully archived"
+        }
+        catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: container episode lookup failed for {Id} - treated as not fully archived", container.Id); return false; }
+    }
+
+    /// <summary>Recompute one container's derived indicators: FULLY archived -> apply the
+    /// leaf markers (and the badge, same throttle/gates); otherwise strip them. Idempotent:
+    /// the per-item gates + persist-only-on-change make the inline ItemUpdated bounce a
+    /// no-op. Driven by the existing Jellyfin events only - no scheduled task.
+    /// allowApply=false (ancestor walks from a STRIP or an ITEM-ADD) can never complete a
+    /// container, so it skips the episode query entirely for containers that look unmarked
+    /// - a plain library scan of an unarchived TV library costs no queries per event.</summary>
+    private void RecomputeContainer(BaseItem container, bool allowApply = true)
+    {
+        if (!IsArchiveContainer(container)) return;
+        if (allowApply && ContainerFullyArchived(container))
+        {
+            ApplyMarkers(container);
+            if (!Cfg.BadgeEnabled) return;
+            var id = container.Id.ToString();
+            if (_badgeLastApply.TryGetValue(id, out var last) && (DateTime.UtcNow - last).TotalSeconds < 5) return;
+            var df = BadgeDataFolder();
+            if (string.IsNullOrEmpty(df)) return;
+            if (!(container.ImageInfos ?? Array.Empty<ItemImageInfo>()).Any(x => IsBadgeableImage(x) && File.Exists(x.Path))) return;
+            ApplyBadgeContainerGated(container);
+            return;
+        }
+        if (!allowApply && !ContainerLooksMarked(container)) return; // nothing marked -> nothing to strip, no episode query
+        StripMarkers(container);
+    }
+
+    /// <summary>Cheap in-memory check: does this container look marked by the plugin at
+    /// all? Guards the strip-only recompute paths so an unmarked container never pays an
+    /// episode query per event.</summary>
+    private bool ContainerLooksMarked(BaseItem container)
+    {
+        if ((container.Name ?? "").EndsWith(TitleMarker, StringComparison.Ordinal)) return true;
+        var ov = container.Overview ?? "";
+        if (ov.StartsWith(OverviewNotice, StringComparison.Ordinal) || ov.StartsWith(LegacyOverviewNotice, StringComparison.Ordinal)) return true;
+        if (HasArchiveTag(container) && HasContainerTagMarker(container.Id.ToString())) return true;
+        var df = BadgeDataFolder();
+        return !string.IsNullOrEmpty(df) && File.Exists(StubBadge.ManifestPath(df, container.Id.ToString()));
+    }
+
+    /// <summary>Walk up from a leaf and recompute every Series/Season ancestor (bounded:
+    /// episode -&gt; season -&gt; series; a broken/unresolvable chain fails open - the
+    /// container indicators are cosmetic and the next event/pass corrects them).</summary>
+    private void RecomputeAncestors(BaseItem item, bool allowApply = true)
+    {
+        var cur = item;
+        for (var i = 0; cur != null && i < 6; i++)
+        {
+            if (cur.ParentId == Guid.Empty) break;
+            BaseItem parent;
+            try { parent = _library.GetItemById(cur.ParentId); }
+            catch { return; }
+            if (parent == null) break;
+            if (IsArchiveContainer(parent)) RecomputeContainer(parent, allowApply);
+            cur = parent;
+        }
+    }
+
+    /// <summary>Badge gate for containers: the SAME per-item gate as every other badge
+    /// application, with the DERIVED fully-archived status as the revalidation.</summary>
+    private void ApplyBadgeContainerGated(BaseItem item)
+    {
+        var id = item.Id.ToString();
+        var gate = _markerGates.GetOrAdd(id, _ => new object());
+        lock (gate)
+        {
+            if (!ContainerFullyArchived(item)) return;
+            ApplyBadgeIfPossible(item);
+        }
+    }
+
+    // Container tag sidecar: leaves record "our tag is on the item" in the registry
+    // entry (TagAdded); containers have no entry, so a tiny best-effort file in the
+    // plugin data folder carries the same fact. Written ONLY when the plugin added the
+    // tag (a pre-existing user tag never gets one), deleted when the tag is removed.
+    // A failed write just means a later strip leaves the tag alone - the safe direction.
+    private string ContainerTagMarkerPath(string id)
+    {
+        var df = BadgeDataFolder();
+        return string.IsNullOrEmpty(df) ? null : Path.Combine(df, "container-tag-" + id);
+    }
+
+    private void WriteContainerTagMarker(string id)
+    {
+        try { var p = ContainerTagMarkerPath(id); if (p != null) File.WriteAllBytes(p, Array.Empty<byte>()); }
+        catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: container tag sidecar write failed for {Id} - a later strip may leave the tag in place", id); }
+    }
+
+    private bool HasContainerTagMarker(string id)
+    {
+        try { var p = ContainerTagMarkerPath(id); return p != null && File.Exists(p); }
+        catch { return false; }
+    }
+
+    private void DeleteContainerTagMarker(string id)
+    {
+        try { var p = ContainerTagMarkerPath(id); if (p != null && File.Exists(p)) File.Delete(p); }
+        catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: container tag sidecar cleanup failed for {Id} - kept", id); }
     }
 
     // ---------- optional Seerr integration ----------
@@ -1674,6 +1855,10 @@ public class StubService
             }
             try { ApplyBadgeGated(item); }
             catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: badge stamp failed after archiving {Path} (cosmetic)", path); }
+            // An archived episode can COMPLETE its container (fully archived -> markers):
+            // recompute the Series/Season ancestors. Cosmetic - never fails the archive.
+            try { if (item is Episode or Video) RecomputeAncestors(item); }
+            catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: container ancestor recompute after archiving {Path} skipped (cosmetic)", path); }
             return (true, "Archived (" + FormatBytes(size) + " freed) - item and history stay");
         }
     }

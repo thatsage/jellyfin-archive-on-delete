@@ -51,7 +51,7 @@ handles this for you).
 Cleared directories are intentionally retained: the plugin does not remove directories or unrelated
 files. In testing, empty or leftover directories were not re-indexed by normal library scans.
 
-Archived titles keep their metadata and watch history. The item page shows a fixed notice above the original description, an `Archived` tag, a ` [Archived]` title suffix, and an optional poster badge; indicators are re-applied after refreshes and removed on verified restore. Changes use Jellyfin's native library notifications (no rescan, no client changes).
+Archived titles keep their metadata and watch history. The item page shows a fixed notice above the original description, an `Archived` tag, a ` [Archived]` title suffix, and an optional poster badge; indicators are re-applied after refreshes and removed on verified restore. Changes use Jellyfin's native library notifications (no rescan, no client changes). When EVERY episode of a season or series is archived, the season/series itself carries the same indicators (poster badge included) - status is derived from its episodes, and the container indicators come off as soon as any episode is restored or new media is added.
 
 ![Item details: the ARCHIVED notice above the original description, the Archived tag and the Play button](docs/images/item-details.png)
 

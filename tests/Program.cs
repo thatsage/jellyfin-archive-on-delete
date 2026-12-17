@@ -6670,6 +6670,246 @@ Test("ET6 verified-missing stubbed entry flips to missing on the event (never ca
     Check("ET6 markers not re-applied on the missing flip", it.Name == "T", it.Name);
 });
 
+// ================= container (series/season) derived indicators =================
+
+bool CTHasTag(BaseItem i) => (i.Tags ?? Array.Empty<string>()).Any(t => string.Equals(t, StubService.ArchiveTag, StringComparison.OrdinalIgnoreCase));
+string CTSidecar(string data, BaseItem i) => Path.Combine(data, "container-tag-" + i.Id);
+
+Test("CONT1 fully archived season+series carry the leaf indicators; episode markers untouched; no container registry entries", () =>
+{
+    var data = Path.Combine(tmpRoot, "cont1-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var series = new FakeSeries(); series.Id = Guid.NewGuid(); series.Name = "Show";
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.ParentId = series.Id; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id; e1.SeriesId = series.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E2"; e2.ParentId = season.Id; e2.SeriesId = series.Id;
+    e2.Path = BigFile(Path.Combine(showDir, "S01E02.mkv"), 400000);
+    var children = new List<BaseItem> { e1, e2 };
+    var env = MakeEnv(item: e1, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (object)new List<BaseItem> { series, season, e1, e2 }.FirstOrDefault(x => x.Id == g) : null;
+        return null;
+    });
+    Check("CONT1 E1 archived", env.Svc.StubItemCore(e1).ok);
+    Check("CONT1 partial: containers stay unmarked", season.Name == "Season 1" && series.Name == "Show" && !CTHasTag(season) && !CTHasTag(series), season.Name + " / " + series.Name);
+    Check("CONT1 E2 archived", env.Svc.StubItemCore(e2).ok);
+    Check("CONT1 season fully archived -> indicators", season.Name == "Season 1 [Archived]" && season.Overview.StartsWith(StubService.OverviewNotice, StringComparison.Ordinal) && CTHasTag(season), season.Name);
+    Check("CONT1 series fully archived -> indicators", series.Name == "Show [Archived]" && series.Overview.StartsWith(StubService.OverviewNotice, StringComparison.Ordinal) && CTHasTag(series), series.Name);
+    Check("CONT1 episode markers untouched", e1.Name == "E1 [Archived]" && e2.Name == "E2 [Archived]" && CTHasTag(e1) && CTHasTag(e2));
+    Check("CONT1 no container registry entries (episodes only)", env.Reg.Snapshot().Count == 2, "count=" + env.Reg.Snapshot().Count);
+    Check("CONT1 tag sidecars written for the containers", File.Exists(CTSidecar(data, season)) && File.Exists(CTSidecar(data, series)));
+});
+
+Test("CONT2 a newly added episode strips the container indicators again (episode markers kept)", () =>
+{
+    var data = Path.Combine(tmpRoot, "cont2-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var series = new FakeSeries(); series.Id = Guid.NewGuid(); series.Name = "Show";
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.ParentId = series.Id; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id; e1.SeriesId = series.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E2"; e2.ParentId = season.Id; e2.SeriesId = series.Id;
+    e2.Path = BigFile(Path.Combine(showDir, "S01E02.mkv"), 400000);
+    var children = new List<BaseItem> { e1, e2 };
+    EventHandler<ItemChangeEventArgs> added = null;
+    var env = MakeEnv(item: e1, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "add_ItemAdded") { added = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (object)new List<BaseItem> { series, season, e1, e2 }.FirstOrDefault(x => x.Id == g) : null;
+        return null;
+    });
+    Check("CONT2 both archived", env.Svc.StubItemCore(e1).ok && env.Svc.StubItemCore(e2).ok);
+    Check("CONT2 season marked", season.Name == "Season 1 [Archived]");
+    var e3 = new FakeEpisode(); e3.Id = Guid.NewGuid(); e3.Name = "E3"; e3.ParentId = season.Id; e3.SeriesId = series.Id;
+    children.Add(e3);
+    added?.Invoke(null, new ItemChangeEventArgs { Item = e3 });
+    Check("CONT2 season stripped", season.Name == "Season 1" && !CTHasTag(season) && season.Overview == "", season.Name);
+    Check("CONT2 series stripped", series.Name == "Show" && !CTHasTag(series) && series.Overview == "", series.Name);
+    Check("CONT2 sidecars gone", !File.Exists(CTSidecar(data, season)) && !File.Exists(CTSidecar(data, series)));
+    Check("CONT2 episode markers kept", e1.Name == "E1 [Archived]" && e2.Name == "E2 [Archived]");
+});
+
+Test("CONT3 a restored episode strips the container indicators (containers unmarked, others kept)", () =>
+{
+    var data = Path.Combine(tmpRoot, "cont3-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var series = new FakeSeries(); series.Id = Guid.NewGuid(); series.Name = "Show";
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.ParentId = series.Id; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id; e1.SeriesId = series.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E2"; e2.ParentId = season.Id; e2.SeriesId = series.Id;
+    e2.Path = BigFile(Path.Combine(showDir, "S01E02.mkv"), 400000);
+    var children = new List<BaseItem> { e1, e2 };
+    EventHandler<ItemChangeEventArgs> upd = null;
+    var env = MakeEnv(item: e1, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "add_ItemUpdated") { upd = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (object)new List<BaseItem> { series, season, e1, e2 }.FirstOrDefault(x => x.Id == g) : null;
+        return null;
+    });
+    Check("CONT3 both archived", env.Svc.StubItemCore(e1).ok && env.Svc.StubItemCore(e2).ok);
+    Check("CONT3 season marked", season.Name == "Season 1 [Archived]" && series.Name == "Show [Archived]");
+    BigFile(e1.Path); // the real file lands at E1's path
+    upd?.Invoke(null, new ItemChangeEventArgs { Item = e1 }); // restore detection on the episode
+    Check("CONT3 E1 restored + unmarked", EntryState(env.Reg, e1.Path) == "restored" && e1.Name == "E1" && !CTHasTag(e1), e1.Name);
+    Check("CONT3 season stripped", season.Name == "Season 1" && !CTHasTag(season) && season.Overview == "", season.Name);
+    Check("CONT3 series stripped", series.Name == "Show" && !CTHasTag(series), series.Name);
+    Check("CONT3 sidecars gone", !File.Exists(CTSidecar(data, season)) && !File.Exists(CTSidecar(data, series)));
+    Check("CONT3 E2 still archived + marked", e2.Name == "E2 [Archived]" && CTHasTag(e2) && EntryState(env.Reg, e2.Path) == "stubbed");
+});
+
+Test("CONT4 container re-apply is idempotent (refresh events never duplicate markers)", () =>
+{
+    var data = Path.Combine(tmpRoot, "cont4-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var series = new FakeSeries(); series.Id = Guid.NewGuid(); series.Name = "Show";
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.ParentId = series.Id; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id; e1.SeriesId = series.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var children = new List<BaseItem> { e1 };
+    EventHandler<ItemChangeEventArgs> upd = null;
+    var env = MakeEnv(item: e1, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "add_ItemUpdated") { upd = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (object)new List<BaseItem> { series, season, e1 }.FirstOrDefault(x => x.Id == g) : null;
+        return null;
+    });
+    Check("CONT4 archived", env.Svc.StubItemCore(e1).ok);
+    Check("CONT4 season marked", season.Name == "Season 1 [Archived]");
+    upd?.Invoke(null, new ItemChangeEventArgs { Item = series });
+    upd?.Invoke(null, new ItemChangeEventArgs { Item = series });
+    Check("CONT4 single suffix + single tag after refresh bounces", series.Name == "Show [Archived]" && series.Tags.Count(t => t == StubService.ArchiveTag) == 1, series.Name);
+    Check("CONT4 single season suffix", season.Name.Split("[Archived]").Length == 2, season.Name);
+});
+
+Test("CONT5 a pre-existing user tag on a container is NEVER removed (sidecar proof required)", () =>
+{
+    var data = Path.Combine(tmpRoot, "cont5-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var series = new FakeSeries(); series.Id = Guid.NewGuid(); series.Name = "Show";
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.ParentId = series.Id; season.Path = showDir;
+    season.Tags = new[] { "Archived" }; // the user tagged it long before the plugin ever did
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id; e1.SeriesId = series.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var children = new List<BaseItem> { e1 };
+    var env = MakeEnv(item: e1, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (object)new List<BaseItem> { series, season, e1 }.FirstOrDefault(x => x.Id == g) : null;
+        return null;
+    });
+    Check("CONT5 archived", env.Svc.StubItemCore(e1).ok);
+    Check("CONT5 season marked, user tag kept once", season.Name == "Season 1 [Archived]" && season.Tags.Count(t => t == StubService.ArchiveTag) == 1, string.Join(",", season.Tags ?? Array.Empty<string>()));
+    Check("CONT5 no sidecar for a tag the plugin did not add", !File.Exists(CTSidecar(data, season)));
+    Check("CONT5 sidecar exists for the series (plugin added its tag)", File.Exists(CTSidecar(data, series)));
+    // unarchive: the season keeps the USER's tag; the series loses OURS
+    BigFile(e1.Path);
+    var env2 = MakeEnv(item: e1, data: data, reg: env.Reg, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (object)new List<BaseItem> { series, season, e1 }.FirstOrDefault(x => x.Id == g) : null;
+        return null;
+    });
+    _ = env2.Svc; // constructor runs Reconcile = the strip pass
+    Check("CONT5 season: markers off, USER tag stays", season.Name == "Season 1" && CTHasTag(season) && season.Overview == "", season.Name);
+    Check("CONT5 series: markers + our tag off", series.Name == "Show" && !CTHasTag(series) && series.Overview == "", series.Name);
+});
+
+Test("CONT6 fully archived container gets the ARCHIVED badge; strip puts the picture back", () =>
+{
+    var data = Path.Combine(tmpRoot, "cont6-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var art = Path.Combine(data, "series.png");
+    using (var b = new SkiaSharp.SKBitmap(200, 120))
+    {
+        b.Erase(SkiaSharp.SKColors.Blue);
+        using var img = SkiaSharp.SKImage.FromBitmap(b);
+        using var d = img.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+        File.WriteAllBytes(art, d.ToArray());
+    }
+    var series = new FakeSeries(); series.Id = Guid.NewGuid(); series.Name = "Show";
+    series.ImageInfos = new[] { new MediaBrowser.Controller.Entities.ItemImageInfo { Path = art, Type = MediaBrowser.Model.Entities.ImageType.Primary, DateModified = DateTime.UtcNow } };
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.ParentId = series.Id; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id; e1.SeriesId = series.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var children = new List<BaseItem> { e1 };
+    var env = MakeEnv(item: e1, data: data, persistResult: true, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (object)new List<BaseItem> { series, season, e1 }.FirstOrDefault(x => x.Id == g) : null;
+        return null;
+    });
+    Check("CONT6 archived", env.Svc.StubItemCore(e1).ok);
+    Check("CONT6 series badged", StubBadge.IsBadgePath(data, series.ImageInfos[0].Path), series.ImageInfos[0].Path);
+    Check("CONT6 badge stash exists", Directory.Exists(StubBadge.ImagesFolder(data, series.Id.ToString())));
+    BigFile(e1.Path); // restore
+    var env2 = MakeEnv(item: e1, data: data, reg: env.Reg, persistResult: true, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (object)new List<BaseItem> { series, season, e1 }.FirstOrDefault(x => x.Id == g) : null;
+        return null;
+    });
+    _ = env2.Svc; // reconcile strips the episode -> ancestors recomputed
+    Check("CONT6 series picture back to the original", series.ImageInfos[0].Path == art && !StubBadge.IsBadgePath(data, art), series.ImageInfos[0].Path);
+    Check("CONT6 badge stash cleaned", !Directory.Exists(StubBadge.ImagesFolder(data, series.Id.ToString())));
+});
+
+Test("CONT7 an EMPTY series is never marked (fully archived needs at least one episode)", () =>
+{
+    var data = Path.Combine(tmpRoot, "cont7-" + Guid.NewGuid().ToString("N"));
+    var series = new FakeSeries(); series.Id = Guid.NewGuid(); series.Name = "Empty Show";
+    EventHandler<ItemChangeEventArgs> upd = null;
+    var env = MakeEnv(item: series, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "add_ItemUpdated") { upd = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return new List<BaseItem>(); // no episodes at all
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g && g == series.Id ? (object)series : null;
+        return null;
+    });
+    upd?.Invoke(null, new ItemChangeEventArgs { Item = series });
+    Check("CONT7 empty series untouched", series.Name == "Empty Show" && !CTHasTag(series) && (series.Overview ?? "") == "", series.Name);
+});
+
+Test("CONT8 strip-only walks cost no episode queries on unmarked containers (library-scan hot path)", () =>
+{
+    var data = Path.Combine(tmpRoot, "cont8-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var series = new FakeSeries(); series.Id = Guid.NewGuid(); series.Name = "Show";
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.ParentId = series.Id; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id; e1.SeriesId = series.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000); // real file, nothing archived
+    var children = new List<BaseItem> { e1 };
+    var queries = 0;
+    EventHandler<ItemChangeEventArgs> added = null;
+    var env = MakeEnv(item: e1, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "add_ItemAdded") { added = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") { queries++; return children; }
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (object)new List<BaseItem> { series, season, e1 }.FirstOrDefault(x => x.Id == g) : null;
+        return null;
+    });
+    var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E2"; e2.ParentId = season.Id; e2.SeriesId = series.Id;
+    children.Add(e2);
+    added?.Invoke(null, new ItemChangeEventArgs { Item = e2 }); // new episode lands under an UNMARKED container
+    Check("CONT8 no episode queries on the unmarked-container walk", queries == 0, "q=" + queries);
+    Check("CONT8 containers untouched", season.Name == "Season 1" && series.Name == "Show" && !CTHasTag(season) && !CTHasTag(series));
+});
+
 Console.WriteLine($"=== {pass} passed, {fail} failed ===");
 if (failures.Count > 0) Console.WriteLine("failed: " + string.Join(" | ", failures));
 return fail == 0 ? 0 : 1;
