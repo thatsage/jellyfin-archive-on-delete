@@ -2,7 +2,6 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
-using System.Reflection;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Jellyfin.Data.Enums;
@@ -26,7 +25,10 @@ namespace Jellyfin.Plugin.ArchiveOnDelete;
 ///   GET /Movies/Recommendations       (per-category Items lists)
 ///   GET /Items/Latest                 (legacy /Users/{id}/Items/Latest)
 ///   GET /UserItems/Resume             (legacy /Users/{id}/Items/Resume)
-///   GET /Shows/NextUp                 (series-scoped via ?seriesId=)
+///   GET /Shows/NextUp                 (GLOBAL rows only - a series-scoped
+///                                      request (?seriesId=...) is intentional in-series
+///                                      browsing, never home-screen promotion, and is
+///                                      exempt from filtering)
 /// There is deliberately NO Similar endpoint in scope: Jellyfin has no server-side
 /// /Items/{id}/Similar route (the similar-items manager only feeds movie
 /// Recommendations), and Similar-style discovery stays visible by design.
@@ -62,6 +64,8 @@ public class DiscoveryFilter : IAsyncActionFilter
         Route(@"Shows/NextUp"),
     };
 
+    private static readonly Regex NextUpRoute = Route(@"Shows/NextUp");
+
     public async Task OnActionExecutionAsync(ActionExecutingContext context, ActionExecutionDelegate next)
     {
         var http = context.HttpContext;
@@ -69,6 +73,10 @@ public class DiscoveryFilter : IAsyncActionFilter
         if (!Plugin.Config.HideArchivedFromSuggestions) { await next(); return; }
         var path = http.Request.Path.Value ?? "";
         if (!SuggestionRoutes.Any(r => r.IsMatch(path))) { await next(); return; }
+        // Series-scoped Next Up (?seriesId=...) is intentional in-series browsing
+        // (the series page's own row), not automatic home-screen promotion - exempt.
+        if (NextUpRoute.IsMatch(path) &&
+            http.Request.Query["seriesId"].Any(v => !string.IsNullOrWhiteSpace(v))) { await next(); return; }
         // The action's result lives on the EXECUTED context (what next() returns),
         // not on the executing context - reading context.Result here would always be null.
         var executed = await next();
@@ -92,20 +100,22 @@ public class DiscoveryFilter : IAsyncActionFilter
                 var kept = direct.Where(i => !Hidden(i, svc)).ToList();
                 if (kept.Count != direct.Count) obj.Value = kept;
                 break;
-            case IEnumerable seq:
-                // Movies/Recommendations answers RecommendationDto categories; the DTO
-                // type lives in Jellyfin.Api (not referenced by plugins), so each
-                // category's Items list is filtered through its public property.
-                foreach (var el in seq)
+            case IEnumerable<MediaBrowser.Model.Dto.RecommendationDto> recs:
+                // Movies/Recommendations answers Ok(lazy Select(...)) of categories whose
+                // Items are lazy DTO-service enumerations: MATERIALIZE before filtering -
+                // serializing the original lazy sequence would re-enumerate and drop every
+                // in-place change. The DTO type is public in MediaBrowser.Model.
+                var cats = recs.ToList();
+                var recChanged = false;
+                foreach (var rec in cats)
                 {
-                    var prop = el?.GetType().GetProperty("Items", BindingFlags.Public | BindingFlags.Instance);
-                    if (prop == null || prop.PropertyType != typeof(List<BaseItemDto>)) return;
-                    if (prop.GetValue(el) is List<BaseItemDto> list)
+                    if (rec.Items is IReadOnlyCollection<BaseItemDto> catItems)
                     {
-                        var keptCat = list.Where(i => !Hidden(i, svc)).ToList();
-                        if (keptCat.Count != list.Count) prop.SetValue(el, keptCat);
+                        var keptCat = catItems.Where(i => !Hidden(i, svc)).ToList();
+                        if (keptCat.Count != catItems.Count) { rec.Items = keptCat; recChanged = true; }
                     }
                 }
+                if (recChanged) obj.Value = cats;
                 break;
         }
     }

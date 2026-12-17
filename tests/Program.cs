@@ -6910,16 +6910,52 @@ Test("CONT8 strip-only walks cost no episode queries on unmarked containers (lib
     Check("CONT8 containers untouched", season.Name == "Season 1" && series.Name == "Show" && !CTHasTag(season) && !CTHasTag(series));
 });
 
+Test("CONT9 an ordinary never-archived container is NEVER modified by the recompute paths (user tags, name, overview, no persist)", () =>
+{
+    var data = Path.Combine(tmpRoot, "cont9-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var series = new FakeSeries(); series.Id = Guid.NewGuid(); series.Name = "Ordinary Show";
+    series.Tags = new[] { "drama", "Archived" }; // user tags - "Archived" is the USER's, no sidecar proof
+    series.Overview = "A perfectly normal description.";
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.ParentId = series.Id; season.Path = showDir;
+    season.Tags = new[] { "favorite" };
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id; e1.SeriesId = series.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000); // real file: nothing was EVER archived
+    var children = new List<BaseItem> { e1 };
+    var persists = 0;
+    EventHandler<ItemChangeEventArgs> upd = null;
+    var env = MakeEnv(item: e1, data: data, persistResult: true, libOverride: (m, a) =>
+    {
+        if (m.Name == "add_ItemUpdated") { upd = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (object)new List<BaseItem> { series, season, e1 }.FirstOrDefault(x => x.Id == g) : null;
+        if (m.Name == "UpdateItemAsync") { persists++; return null; }
+        return null;
+    });
+    upd?.Invoke(null, new ItemChangeEventArgs { Item = series }); // container update event -> RecomputeContainer
+    upd?.Invoke(null, new ItemChangeEventArgs { Item = e1 });     // episode event -> strip-only ancestor walk
+    Check("CONT9 series byte-identical: name, overview, user tags (incl. user 'Archived')",
+        series.Name == "Ordinary Show" && series.Overview == "A perfectly normal description."
+        && series.Tags.SequenceEqual(new[] { "drama", "Archived" }), series.Name + " / " + string.Join(",", series.Tags ?? Array.Empty<string>()));
+    Check("CONT9 season byte-identical", season.Name == "Season 1" && season.Tags.SequenceEqual(new[] { "favorite" }), season.Name);
+    Check("CONT9 no persist, no sidecars", persists == 0 && !File.Exists(CTSidecar(data, series)) && !File.Exists(CTSidecar(data, season)), "p=" + persists);
+});
+
 // ================= discovery filtering (recommendations / home-screen rows) =================
 
 // Runs the real filter end to end and answers the (possibly REASSIGNED) response
 // value - arrays cannot be mutated in place, so the filter swaps ObjectResult.Value.
+// path may carry a query string ("/Shows/NextUp?seriesId=...") - it is split onto
+// the request exactly like the real pipeline.
 async System.Threading.Tasks.Task<object> RunDiscovery(StubService svc, string method, string path, object resultValue, Action<PluginConfiguration> cfg = null)
 {
     UseConfig(cfg);
     var ctx = new DefaultHttpContext();
     ctx.Request.Method = method;
-    ctx.Request.Path = path;
+    var q = path.IndexOf('?');
+    ctx.Request.Path = q >= 0 ? path.Substring(0, q) : path;
+    if (q >= 0) ctx.Request.QueryString = new Microsoft.AspNetCore.Http.QueryString(path.Substring(q));
     var prov = new MapProvider();
     prov.Map(typeof(StubService), svc);
     ctx.RequestServices = prov;
@@ -7037,19 +7073,43 @@ Test("DIS4 setting off = native passthrough; non-suggestion routes and non-GET u
     Check("DIS4 legacy Suggestions route filtered", q3.Items.Count == 0);
 });
 
-Test("DIS5 movie Recommendations categories filter their Items (shorter rows, categories kept)", () =>
+Test("DIS5 movie Recommendations: REAL RecommendationDto, lazy outer sequence + lazy Items materialized and filtered", () =>
 {
     var data = Path.Combine(tmpRoot, "dis5-" + Guid.NewGuid().ToString("N"));
     var env = MakeEnv(item: null, data: data);
     var a = Guid.NewGuid(); var b = Guid.NewGuid();
     PutEntry(env.Reg, a.ToString(), Path.Combine(data, "a.mkv"), "stubbed", "opDIS5");
-    var cats = new List<FakeRec>
+    // Mirror the real controller: Ok(recommendations.Select(r => new RecommendationDto { Items = ... }))
+    // - a LAZY outer sequence (re-enumerated by the serializer; mutating the categories
+    // in place would be dropped). Items is IReadOnlyCollection<BaseItemDto> on the real DTO.
+    static IEnumerable<MediaBrowser.Model.Dto.RecommendationDto> LazyCats(params MediaBrowser.Model.Dto.RecommendationDto[] xs)
     {
-        new FakeRec { Items = new List<MediaBrowser.Model.Dto.BaseItemDto> { Dto(a, Jellyfin.Data.Enums.BaseItemKind.Movie, "A"), Dto(b, Jellyfin.Data.Enums.BaseItemKind.Movie, "B") } },
-        new FakeRec { Items = new List<MediaBrowser.Model.Dto.BaseItemDto>() },
-    };
-    RunDiscovery(env.Svc, "GET", "/Movies/Recommendations", cats).GetAwaiter().GetResult();
-    Check("DIS5 archived recommendation dropped, sibling kept, category count kept", cats.Count == 2 && cats[0].Items.Count == 1 && cats[0].Items[0].Id == b);
+        foreach (var x in xs) yield return x; // lazy outer sequence, like the controller's Select
+    }
+    var lazyOuter = LazyCats(
+        new MediaBrowser.Model.Dto.RecommendationDto { CategoryId = Guid.NewGuid(), Items = new List<MediaBrowser.Model.Dto.BaseItemDto> { Dto(a, Jellyfin.Data.Enums.BaseItemKind.Movie, "A"), Dto(b, Jellyfin.Data.Enums.BaseItemKind.Movie, "B") } },
+        new MediaBrowser.Model.Dto.RecommendationDto { CategoryId = Guid.NewGuid(), Items = new List<MediaBrowser.Model.Dto.BaseItemDto>() });
+    var result = RunDiscovery(env.Svc, "GET", "/Movies/Recommendations", lazyOuter).GetAwaiter().GetResult();
+    // The filter must MATERIALIZE the outer sequence (assign a List) - a re-enumerated
+    // lazy sequence would discard the per-category Items replacements.
+    var outCats = result as List<MediaBrowser.Model.Dto.RecommendationDto>;
+    Check("DIS5 outer sequence materialized + archived recommendation dropped, sibling kept, category count kept",
+        outCats != null && outCats.Count == 2 && outCats[0].Items is List<MediaBrowser.Model.Dto.BaseItemDto> && outCats[0].Items.Count == 1 && ((System.Collections.IEnumerable)outCats[0].Items).Cast<MediaBrowser.Model.Dto.BaseItemDto>().First().Id == b);
+});
+
+Test("DIS7 series-scoped NextUp (?seriesId=) is exempt; global NextUp still filtered", () =>
+{
+    var data = Path.Combine(tmpRoot, "dis7-" + Guid.NewGuid().ToString("N"));
+    var env = MakeEnv(item: null, data: data);
+    var a = Guid.NewGuid();
+    PutEntry(env.Reg, a.ToString(), Path.Combine(data, "a.mkv"), "stubbed", "opDIS7");
+    var dto = Dto(a, Jellyfin.Data.Enums.BaseItemKind.Episode, "A");
+    var scoped = QR(dto);
+    RunDiscovery(env.Svc, "GET", "/Shows/NextUp?seriesId=" + Guid.NewGuid(), scoped).GetAwaiter().GetResult();
+    Check("DIS7 series-scoped NextUp untouched (intentional in-series browsing)", scoped.Items.Count == 1);
+    var global = QR(dto);
+    RunDiscovery(env.Svc, "GET", "/Shows/NextUp", global).GetAwaiter().GetResult();
+    Check("DIS7 global NextUp still filtered", global.Items.Count == 0);
 });
 
 Test("DIS6 settings page exposes the new option", () =>
@@ -7146,10 +7206,6 @@ static class WinPaths
 {
     [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
     public static extern uint GetShortPathName(string lpszLongPath, System.Text.StringBuilder lpszShortPath, uint cchBuffer);
-}
-class FakeRec
-{
-    public List<MediaBrowser.Model.Dto.BaseItemDto> Items { get; set; }
 }
 class FakeVideo : MediaBrowser.Controller.Entities.Video
 {
