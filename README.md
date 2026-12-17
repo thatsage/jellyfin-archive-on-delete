@@ -73,6 +73,7 @@ Dashboard → Plugins → **Archive on Delete**. Settings persist across restart
 | Only archive watched titles | Off |
 | Request restoration when playing archived videos | On |
 | Show an ARCHIVED badge on pictures | On (cosmetic; tag and notice still apply) |
+| Hide archived content from recommendations and home-screen suggestions | On (browsing, search, favorites and collections untouched; rows may come back shorter) |
 | Radarr / Sonarr / Seerr (URL + API key) | Off until configured |
 | Advanced: stub size, auto-stub age, path exclusions, marker text, re-monitor/search on unarchive | Conservative defaults |
 

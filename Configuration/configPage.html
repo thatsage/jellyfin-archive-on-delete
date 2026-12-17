@@ -108,6 +108,9 @@
                     <div class="checkboxContainer">
                         <label><input is="emby-checkbox" type="checkbox" id="BadgeEnabled" name="BadgeEnabled" /> <span><b>Show an "ARCHIVED" badge on pictures</b> (on by default) - a centered badge on a darkened poster/thumbnail so grids and lists show what is archived; untouched originals return on verified restore. Archived items also carry an "Archived" tag and a description notice (standard Jellyfin metadata, removed on verified restore).</span></label>
                     </div>
+                    <div class="checkboxContainer">
+                        <label><input is="emby-checkbox" type="checkbox" id="HideArchivedFromSuggestions" name="HideArchivedFromSuggestions" /> <span><b>Hide archived content from recommendations and home-screen suggestions</b> (on by default) - archived titles stay fully browsable (library, item pages, search, favorites, collections untouched) but stop appearing in the native suggestion rows (Suggestions, movie Recommendations, Latest, Resume, Next Up) until they are restored. Fully archived series/seasons are hidden the same way; an archived Next Up episode drops its row instead of being replaced by a later episode. Rows may come back shorter - they are never refilled.</span></label>
+                    </div>
                     <p style="opacity:.7;margin:4px 0"><i>Episodes are matched by file path at archive time; a file shared by several episodes is never unmonitored automatically. Titles you archived before a provider existed simply stay manual until you connect one.</i></p>
 
                     <div id="aod-save-msg" style="margin:8px 0"></div>

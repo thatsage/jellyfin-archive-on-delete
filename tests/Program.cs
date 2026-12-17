@@ -6910,6 +6910,157 @@ Test("CONT8 strip-only walks cost no episode queries on unmarked containers (lib
     Check("CONT8 containers untouched", season.Name == "Season 1" && series.Name == "Show" && !CTHasTag(season) && !CTHasTag(series));
 });
 
+// ================= discovery filtering (recommendations / home-screen rows) =================
+
+// Runs the real filter end to end and answers the (possibly REASSIGNED) response
+// value - arrays cannot be mutated in place, so the filter swaps ObjectResult.Value.
+async System.Threading.Tasks.Task<object> RunDiscovery(StubService svc, string method, string path, object resultValue, Action<PluginConfiguration> cfg = null)
+{
+    UseConfig(cfg);
+    var ctx = new DefaultHttpContext();
+    ctx.Request.Method = method;
+    ctx.Request.Path = path;
+    var prov = new MapProvider();
+    prov.Map(typeof(StubService), svc);
+    ctx.RequestServices = prov;
+    var actionContext = new Microsoft.AspNetCore.Mvc.ActionContext(ctx, new Microsoft.AspNetCore.Routing.RouteData(), new TestActionDescriptor());
+    var execCtx = new Microsoft.AspNetCore.Mvc.Filters.ActionExecutingContext(actionContext, new List<Microsoft.AspNetCore.Mvc.Filters.IFilterMetadata>(), new Dictionary<string, object>(), new TestActionDescriptor());
+    // The real pipeline hands the action result back on the EXECUTED context (what
+    // next() returns) - mirror that exactly instead of setting execCtx.Result.
+    var okResult = new Microsoft.AspNetCore.Mvc.OkObjectResult(resultValue);
+    // ctor arg 3 is the CONTROLLER (not the result); Result is a settable property.
+    var aec = new Microsoft.AspNetCore.Mvc.Filters.ActionExecutedContext(actionContext, new List<Microsoft.AspNetCore.Mvc.Filters.IFilterMetadata>(), null) { Canceled = false, Result = okResult };
+    await new DiscoveryFilter().OnActionExecutionAsync(execCtx, () => System.Threading.Tasks.Task.FromResult(aec));
+    return okResult.Value;
+}
+MediaBrowser.Model.Dto.BaseItemDto Dto(Guid id, Jellyfin.Data.Enums.BaseItemKind type, string name = "X") =>
+    new MediaBrowser.Model.Dto.BaseItemDto { Id = id, Type = type, Name = name };
+MediaBrowser.Model.Querying.QueryResult<MediaBrowser.Model.Dto.BaseItemDto> QR(params MediaBrowser.Model.Dto.BaseItemDto[] items) =>
+    new MediaBrowser.Model.Querying.QueryResult<MediaBrowser.Model.Dto.BaseItemDto>(0, items.Length, items.ToList());
+
+Test("DIS1 NextUp/Suggestions rows drop archived episodes (registry source of truth; never refilled)", () =>
+{
+    var data = Path.Combine(tmpRoot, "dis1-" + Guid.NewGuid().ToString("N"));
+    var env = MakeEnv(item: null, data: data);
+    var a = Guid.NewGuid(); var b = Guid.NewGuid(); var c = Guid.NewGuid();
+    PutEntry(env.Reg, a.ToString(), Path.Combine(data, "a.mkv"), "stubbed", "opDIS1a");
+    PutEntry(env.Reg, c.ToString(), Path.Combine(data, "c.mkv"), "restored", "opDIS1c"); // restored = eligible again
+    var dtoA = Dto(a, Jellyfin.Data.Enums.BaseItemKind.Episode, "A"); var dtoB = Dto(b, Jellyfin.Data.Enums.BaseItemKind.Episode, "B"); var dtoC = Dto(c, Jellyfin.Data.Enums.BaseItemKind.Episode, "C");
+    var qr = QR(dtoA, dtoB, dtoC);
+    RunDiscovery(env.Svc, "GET", "/Shows/NextUp", qr).GetAwaiter().GetResult();
+    Check("DIS1 archived dropped, playable kept, order preserved", qr.Items.Count == 2 && qr.Items[0].Id == b && qr.Items[1].Id == c, string.Join(",", qr.Items.Select(i => i.Name)));
+});
+
+Test("DIS2 Latest list: stubbed + fully-archived series hidden; clean series and restored titles kept", () =>
+{
+    var data = Path.Combine(tmpRoot, "dis2-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var series = new FakeSeries(); series.Id = Guid.NewGuid(); series.Name = "Show";
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.ParentId = series.Id; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id; e1.SeriesId = series.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E2"; e2.ParentId = season.Id; e2.SeriesId = series.Id;
+    e2.Path = BigFile(Path.Combine(showDir, "S01E02.mkv"), 400000);
+    var children = new List<BaseItem> { e1, e2 };
+    var mv = MovieFile(BigFile(Path.Combine(data, "mv.mkv"), 400000), "MV");
+    var env = MakeEnv(item: e1, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (object)new List<BaseItem> { series, season, e1, e2, mv }.FirstOrDefault(x => x.Id == g) : null;
+        return null;
+    });
+    Check("DIS2 both episodes archived (series fully archived)", env.Svc.StubItemCore(e1).ok && env.Svc.StubItemCore(e2).ok);
+    var mv2 = MovieFile(BigFile(Path.Combine(data, "mv2.mkv"), 400000), "MV2"); // restored entry
+    PutEntry(env.Reg, mv2.Id.ToString(), mv2.Path, "restored", "opDIS2");
+    // Real /Items/Latest answers BaseItemDto[] (arrays throw on RemoveAt - the filter
+    // must swap ObjectResult.Value, so inspect the RETURNED value)
+    var listIn = new MediaBrowser.Model.Dto.BaseItemDto[]
+    {
+        Dto(series.Id, Jellyfin.Data.Enums.BaseItemKind.Series, "Show"),
+        Dto(e1.Id, Jellyfin.Data.Enums.BaseItemKind.Episode, "E1"),
+        Dto(mv.Id, Jellyfin.Data.Enums.BaseItemKind.Movie, "MV"),   // no registry entry (never archived) -> kept
+        Dto(mv2.Id, Jellyfin.Data.Enums.BaseItemKind.Movie, "MV2"), // restored -> kept
+    };
+    var list = (System.Collections.IEnumerable)RunDiscovery(env.Svc, "GET", "/Items/Latest", listIn).GetAwaiter().GetResult();
+    var keptList = list.Cast<MediaBrowser.Model.Dto.BaseItemDto>().ToList();
+    Check("DIS2 fully-archived series + stubbed episode hidden; clean + restored kept",
+        keptList.Count == 2 && keptList.Any(x => x.Id == mv.Id) && keptList.Any(x => x.Id == mv2.Id), string.Join(",", keptList.Select(i => i.Name)));
+});
+
+Test("DIS3 partially archived series/season rows stay visible (conservative: never hide on doubt)", () =>
+{
+    var data = Path.Combine(tmpRoot, "dis3-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var series = new FakeSeries(); series.Id = Guid.NewGuid(); series.Name = "Show";
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.ParentId = series.Id; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id; e1.SeriesId = series.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E2"; e2.ParentId = season.Id; e2.SeriesId = series.Id;
+    e2.Path = BigFile(Path.Combine(showDir, "S01E02.mkv"), 400000); // real file: partial archive
+    var children = new List<BaseItem> { e1, e2 };
+    var env = MakeEnv(item: e1, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (object)new List<BaseItem> { series, season, e1, e2 }.FirstOrDefault(x => x.Id == g) : null;
+        return null;
+    });
+    Check("DIS3 E1 archived (series partial)", env.Svc.StubItemCore(e1).ok);
+    var rows = new List<MediaBrowser.Model.Dto.BaseItemDto>
+    {
+        Dto(series.Id, Jellyfin.Data.Enums.BaseItemKind.Series, "Show"),
+        Dto(season.Id, Jellyfin.Data.Enums.BaseItemKind.Season, "Season 1"),
+    };
+    RunDiscovery(env.Svc, "GET", "/Items/Latest", rows).GetAwaiter().GetResult();
+    Check("DIS3 partial series + season rows kept", rows.Count == 2, string.Join(",", rows.Select(i => i.Name)));
+});
+
+Test("DIS4 setting off = native passthrough; non-suggestion routes and non-GET untouched; legacy routes filtered", () =>
+{
+    var data = Path.Combine(tmpRoot, "dis4-" + Guid.NewGuid().ToString("N"));
+    var env = MakeEnv(item: null, data: data);
+    var a = Guid.NewGuid();
+    PutEntry(env.Reg, a.ToString(), Path.Combine(data, "a.mkv"), "stubbed", "opDIS4");
+    var dto = Dto(a, Jellyfin.Data.Enums.BaseItemKind.Episode, "A");
+    var q1 = QR(dto);
+    RunDiscovery(env.Svc, "GET", "/Shows/NextUp", q1, c => c.HideArchivedFromSuggestions = false).GetAwaiter().GetResult();
+    Check("DIS4 setting off: archived row untouched", q1.Items.Count == 1);
+    var q2 = QR(dto);
+    RunDiscovery(env.Svc, "POST", "/Shows/NextUp", q2).GetAwaiter().GetResult();
+    Check("DIS4 non-GET untouched", q2.Items.Count == 1);
+    var l1 = new List<MediaBrowser.Model.Dto.BaseItemDto> { dto };
+    RunDiscovery(env.Svc, "GET", "/Items", l1).GetAwaiter().GetResult();
+    Check("DIS4 library browsing route untouched", l1.Count == 1);
+    var q3 = QR(dto);
+    RunDiscovery(env.Svc, "GET", "/Users/some-user/Suggestions", q3).GetAwaiter().GetResult();
+    Check("DIS4 legacy Suggestions route filtered", q3.Items.Count == 0);
+});
+
+Test("DIS5 movie Recommendations categories filter their Items (shorter rows, categories kept)", () =>
+{
+    var data = Path.Combine(tmpRoot, "dis5-" + Guid.NewGuid().ToString("N"));
+    var env = MakeEnv(item: null, data: data);
+    var a = Guid.NewGuid(); var b = Guid.NewGuid();
+    PutEntry(env.Reg, a.ToString(), Path.Combine(data, "a.mkv"), "stubbed", "opDIS5");
+    var cats = new List<FakeRec>
+    {
+        new FakeRec { Items = new List<MediaBrowser.Model.Dto.BaseItemDto> { Dto(a, Jellyfin.Data.Enums.BaseItemKind.Movie, "A"), Dto(b, Jellyfin.Data.Enums.BaseItemKind.Movie, "B") } },
+        new FakeRec { Items = new List<MediaBrowser.Model.Dto.BaseItemDto>() },
+    };
+    RunDiscovery(env.Svc, "GET", "/Movies/Recommendations", cats).GetAwaiter().GetResult();
+    Check("DIS5 archived recommendation dropped, sibling kept, category count kept", cats.Count == 2 && cats[0].Items.Count == 1 && cats[0].Items[0].Id == b);
+});
+
+Test("DIS6 settings page exposes the new option", () =>
+{
+    var d = AppContext.BaseDirectory; string html = null;
+    for (var i = 0; i < 6 && d != null; i++) { var c = Path.Combine(d, "Configuration", "configPage.html"); if (File.Exists(c)) { html = File.ReadAllText(c); break; } d = Path.GetDirectoryName(d); }
+    html ??= "";
+    Check("DIS6 HideArchivedFromSuggestions field present", html.Contains("name=\"HideArchivedFromSuggestions\""));
+    Check("DIS6 default-on wording present", html.Contains("Hide archived content from recommendations and home-screen suggestions"));
+});
+
 Console.WriteLine($"=== {pass} passed, {fail} failed ===");
 if (failures.Count > 0) Console.WriteLine("failed: " + string.Join(" | ", failures));
 return fail == 0 ? 0 : 1;
@@ -6995,6 +7146,10 @@ static class WinPaths
 {
     [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
     public static extern uint GetShortPathName(string lpszLongPath, System.Text.StringBuilder lpszShortPath, uint cchBuffer);
+}
+class FakeRec
+{
+    public List<MediaBrowser.Model.Dto.BaseItemDto> Items { get; set; }
 }
 class FakeVideo : MediaBrowser.Controller.Entities.Video
 {

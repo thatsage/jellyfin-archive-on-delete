@@ -97,6 +97,19 @@ public class PluginConfiguration : BasePluginConfiguration
     /// <summary>Stamp a visible "ARCHIVED" badge onto the item's Primary/Thumb pictures at archive time; originals are stashed in the plugin data folder and put back untouched on verified restore.</summary>
     public bool BadgeEnabled { get; set; } = true;
 
+    /// <summary>Hide archived content from automatic recommendations and home-screen
+    /// suggestions (on by default): archived titles stay fully browsable - library
+    /// browsing, item pages, search, favorites and collections are untouched - but they
+    /// stop appearing in the native suggestion rows (Items/Suggestions, movie
+    /// Recommendations, Items/Latest, UserItems/Resume, Shows/NextUp) until restoration
+    /// is detected. A fully archived series/season is hidden the same way (its episodes
+    /// keep their own indicators). An archived Next Up episode drops its row instead of
+    /// being replaced by a later episode. Filtering is response-side only: Jellyfin's
+    /// recommendation settings and user data are never modified, rows may come back
+    /// shorter (never refilled), and turning the option off restores native behavior
+    /// immediately.</summary>
+    public bool HideArchivedFromSuggestions { get; set; } = true;
+
     public string MarkerTemplate { get; set; } =
         "ARCHIVED-BY-JELLYFIN-ARCHIVE-ON-DELETE\n" +
         "Title: {title}\n" +

@@ -2745,6 +2745,16 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
     /// filter to vouch a placeholder (stubbed state + op-id) before a delete may purge it.</summary>
     public StubEntry FindEntry(string itemId) => _registry.FindByItem(itemId);
 
+    /// <summary>Discovery-filter support: is this container (series/season) FULLY
+    /// archived? Shares the exact derived status the container indicators use - one
+    /// source of truth for both features. Never creates registry entries; uncertain
+    /// child states answer false (the item stays visible - never hide on doubt).</summary>
+    public bool IsFullyArchivedContainer(Guid itemId)
+    {
+        var item = GetItemById(itemId.ToString());
+        return item != null && ContainerFullyArchived(item);
+    }
+
     /// <summary>Delete-filter purge entry point: a SECOND delete of a verified archive. The
     /// filter verified the caller's native delete permissions - but the purge NEVER relies
     /// solely on that: a batch/bulk verdict is not this item's verdict,

@@ -41,6 +41,9 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<IHostedService>(sp => new StubServiceWarmup(sp.GetRequiredService<StubService>()));
         // Archive-on-delete: global MVC filter (runs after Jellyfin auth, sees the admin role claim).
         serviceCollection.Configure<MvcOptions>(o => o.Filters.Add(new StubOnDeleteFilter()));
+        // Discovery filtering: response-side filter for the native suggestion rows
+        // (GET-only, exact routes; archived titles stay browsable everywhere else).
+        serviceCollection.Configure<MvcOptions>(o => o.Filters.Add(new DiscoveryFilter()));
     }
 
     /// <summary>Resolve the registry/journal folder. Preferred: the plugin's own data folder
