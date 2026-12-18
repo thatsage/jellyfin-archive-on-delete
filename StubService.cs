@@ -762,12 +762,35 @@ public class StubService
                     await Task.Delay(400 * (round + 1));
                     var live = GetItemById(id);
                     if (live == null) break; // item left the library: nothing to hold
-                    stable = RebadgeIfOverwritten(live) ? stable + 1 : 0;
+                    var outcome = VerifyBadgeRound(id, live);
+                    if (outcome == BadgeVerifyOutcome.NotArchived) return; // a restore landed between rounds: the strip path owns the cleanup, never re-badge
+                    stable = outcome == BadgeVerifyOutcome.Holds ? stable + 1 : 0;
                 }
             }
             catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: badge verify loop ended early for {Id}", id); }
             finally { _badgeVerifyScheduled.TryRemove(id, out _); }
         });
+    }
+
+    internal enum BadgeVerifyOutcome { NotArchived, Holds, Restamped }
+
+    /// <summary>One verify-convergence round UNDER THE PER-ITEM GATE: a FRESH archive
+    /// revalidation first (the same gate and the same checks as every other badge entry
+    /// point: container -> ContainerFullyArchived, leaf -> a live "stubbed" registry
+    /// entry; StripMarkers takes this same gate, so a restore's cleanup can never
+    /// interleave with the check-then-restamp), then the repoint check. NotArchived =
+    /// the item was restored between rounds: stop, the strip path owns the cleanup.</summary>
+    internal BadgeVerifyOutcome VerifyBadgeRound(string id, BaseItem live)
+    {
+        var gate = _markerGates.GetOrAdd(id, _ => new object());
+        lock (gate)
+        {
+            bool archived;
+            if (live is Series or Season) archived = ContainerFullyArchived(live);
+            else { var ent = _registry.FindByItem(id); archived = ent != null && ent.State == "stubbed"; }
+            if (!archived) return BadgeVerifyOutcome.NotArchived;
+            return RebadgeIfOverwritten(live) ? BadgeVerifyOutcome.Holds : BadgeVerifyOutcome.Restamped;
+        }
     }
 
     /// <summary>True when every manifest badge path is still what the item references.

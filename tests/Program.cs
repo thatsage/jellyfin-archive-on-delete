@@ -7087,6 +7087,39 @@ Test("M26 startup self-heal: fully-archived containers get markers + badge repoi
     Check("M26 series repointed to badge at startup", rPrimary == StubBadge.BadgePathFor(data, series.Id.ToString(), "Primary", false), rPrimary);
     Check("M26 container markers re-derived", File.Exists(CTSidecar(data, season)) && CTHasTag(series));
 });
+Test("M27 verify round: a restore landing between rounds is never re-badged (gate + fresh revalidation, same as every other badge entry)", () =>
+{
+    var data = Path.Combine(tmpRoot, "m27-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T.mkv"), 400000);
+    var item = MovieFile(pth);
+    byte[] orig;
+    using (var b = new SkiaSharp.SKBitmap(120, 180))
+    {
+        b.Erase(SkiaSharp.SKColors.Blue);
+        using var img = SkiaSharp.SKImage.FromBitmap(b);
+        orig = img.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100).ToArray();
+    }
+    var providerPath = Path.Combine(data, "poster.png");
+    File.WriteAllBytes(providerPath, orig);
+    item.ImageInfos = new[] { new MediaBrowser.Controller.Entities.ItemImageInfo { Path = providerPath, Type = MediaBrowser.Model.Entities.ImageType.Primary, DateModified = DateTime.UtcNow } };
+    var env = MakeEnv(item: item, data: data);
+    Check("M27 archived", env.Svc.StubItemCore(item).ok);
+    var ii = item.ImageInfos.First(x => x.Type.ToString() == "Primary");
+    var bp = StubBadge.BadgePathFor(data, item.Id.ToString(), "Primary", false);
+    Check("M27 repointed to badge", ii.Path == bp, ii.Path);
+    // A restore lands between rounds: state flips to restored (internal restore flows flip
+    // BEFORE StripMarkers), the manifest still claims the badge, and an outer overwrite put
+    // the row back at the provider path. The verify round must STOP - never re-badge.
+    ii.Path = providerPath;
+    env.Reg.Mutate(item.Id.ToString(), x => x.State = "restored");
+    var outcome = env.Svc.VerifyBadgeRound(item.Id.ToString(), item);
+    Check("M27 restored between rounds: verify round stops without re-stamping",
+        outcome == StubService.BadgeVerifyOutcome.NotArchived && ii.Path == providerPath, outcome + " " + ii.Path);
+    // Flip back to stubbed: the same round now converges again (repoints, next round confirms)
+    env.Reg.Mutate(item.Id.ToString(), x => x.State = "stubbed");
+    Check("M27 stubbed again: round re-stamps", env.Svc.VerifyBadgeRound(item.Id.ToString(), item) == StubService.BadgeVerifyOutcome.Restamped && ii.Path == bp, ii.Path);
+    Check("M27 stubbed again: confirming round holds", env.Svc.VerifyBadgeRound(item.Id.ToString(), item) == StubService.BadgeVerifyOutcome.Holds);
+});
 Test("DIS1 NextUp/Suggestions rows drop archived episodes (registry source of truth; never refilled)", () =>
 {
     var data = Path.Combine(tmpRoot, "dis1-" + Guid.NewGuid().ToString("N"));
