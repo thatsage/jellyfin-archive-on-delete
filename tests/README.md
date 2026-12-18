@@ -24,7 +24,7 @@ dotnet run --project tests -v q -p:JfDir="<Jellyfin server dir>"   # server asse
 Expected output ends with:
 
 ```
-=== 1012 passed, 0 failed ===    (Linux differs slightly - platform checks exercise the real host filesystem)
+=== 1025 passed, 0 failed ===    (Linux differs slightly - platform checks exercise the real host filesystem)
 ```
 
 Exit code is 0 only when everything passes (usable in CI — `.github/workflows/ci.yml`
@@ -47,8 +47,8 @@ runs this on ubuntu-latest and windows-latest).
   legacy migration, proxy-safe settings page + 12.x web-client credential lookup,
   host-derived provider hints, no machine-specific literals anywhere.
 - **Badges:** ARCHIVED pill compositing, stash/restore safety, cleanup honesty.
-- **Container indicators:** fully archived series/seasons carry the leaf indicators (derived from episodes, no container registry entries); strip on restore/new child; user tags never removed.
-- **Discovery filtering:** native suggestion rows (Suggestions, movie Recommendations, Latest, Resume, NextUp + legacy variants) drop archived titles / fully archived containers; setting-off passthrough; browsing/search routes untouched.
+- **Container indicators:** fully archived series/seasons carry the leaf indicators (derived from episodes, no container registry entries); strip on restore/new child; user-authored markers (tags, suffix, notice) are never claimed or removed - a sidecar claim list proves per-marker ownership, and never-archived containers are left byte-identical.
+- **Discovery filtering:** native suggestion rows (Suggestions, movie Recommendations, Latest, Resume, global NextUp + legacy variants) drop archived titles / fully archived containers; series-scoped NextUp is exempt; setting-off passthrough; browsing/search routes untouched.
 - **Dashboard:** settings page behavior (prefill, Save gating, library discovery),
   status endpoints, honest standalone wording.
 
