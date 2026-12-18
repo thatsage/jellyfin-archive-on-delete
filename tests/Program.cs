@@ -6894,11 +6894,12 @@ Test("CONT10 user-authored container markers SURVIVE a full archive/restore cycl
     var data = Path.Combine(tmpRoot, "cont10-" + Guid.NewGuid().ToString("N"));
     var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
     var series = new FakeSeries(); series.Id = Guid.NewGuid();
-    // The user authored the suffix, the notice AND an "Archived" tag themselves, long
-    // before anything was archived. The plugin may only ever claim what IT added -
-    // here nothing on the series at all, so no sidecar is ever written.
+    // The user authored the suffix, a healable bare-form notice AND an "Archived" tag
+    // themselves, long before anything was archived. The plugin may only ever claim
+    // what IT added - here nothing on the series at all, so no sidecar is ever
+    // written, and self-heal never touches the user's notice.
     series.Name = "Show" + StubService.TitleMarker;
-    series.Overview = StubService.OverviewNotice + "My own description.";
+    series.Overview = StubService.OverviewNotice + "\n\nMy own description.";
     series.Tags = new[] { "Archived" };
     var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.ParentId = series.Id; season.Path = showDir;
     var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id; e1.SeriesId = series.Id;
@@ -6914,19 +6915,19 @@ Test("CONT10 user-authored container markers SURVIVE a full archive/restore cycl
         return null;
     });
     Check("CONT10 archived", env.Svc.StubItemCore(e1).ok);
-    Check("CONT10 user suffix+notice+tag intact while marked",
-        series.Name == "Show" + StubService.TitleMarker && series.Overview == StubService.OverviewNotice + "My own description." && CTHasTag(series), series.Name);
+    Check("CONT10 user suffix+notice+tag intact while marked (self-heal gated on ownership)",
+        series.Name == "Show" + StubService.TitleMarker && series.Overview == StubService.OverviewNotice + "\n\nMy own description." && CTHasTag(series), series.Name + " | " + series.Overview);
     Check("CONT10 series sidecar NEVER written (the plugin claimed nothing)", !File.Exists(CTSidecar(data, series)));
     Check("CONT10 season sidecar claims all three (plugin added them all)", File.ReadAllText(CTSidecar(data, season)) == "name notice tag");
     BigFile(e1.Path); // restore: the real file lands back at E1's path
     upd?.Invoke(null, new ItemChangeEventArgs { Item = e1 }); // -> strip-only ancestor walk
     Check("CONT10 user suffix SURVIVES the restore", series.Name == "Show" + StubService.TitleMarker, series.Name);
-    Check("CONT10 user notice SURVIVES the restore", series.Overview == StubService.OverviewNotice + "My own description.", series.Overview);
+    Check("CONT10 user notice SURVIVES the restore", series.Overview == StubService.OverviewNotice + "\n\nMy own description.", series.Overview);
     Check("CONT10 user tag SURVIVES the restore + no sidecar ever", CTHasTag(series) && !File.Exists(CTSidecar(data, series)));
     Check("CONT10 season fully stripped", season.Name == "Season 1" && !CTHasTag(season) && season.Overview == "" && !File.Exists(CTSidecar(data, season)), season.Name);
 });
 
-Test("CONT11 a failed sidecar write RETRIES on the next pass - ownership claims are never lost to a transient failure", () =>
+Test("CONT11 failed sidecar writes RETRY on the next pass; a restore BEFORE the retry still strips on pending claims (no stale markers, no resurrection)", () =>
 {
     var data = Path.Combine(tmpRoot, "cont11-" + Guid.NewGuid().ToString("N"));
     var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
@@ -6958,6 +6959,33 @@ Test("CONT11 a failed sidecar write RETRIES on the next pass - ownership claims 
     Check("CONT11 restore strips on the retried proof (ownership was not lost)",
         season.Name == "Season 1" && !CTHasTag(season) && season.Overview == "" && !File.Exists(CTSidecar(data, season)), season.Name);
     Check("CONT11 series stripped too, both sidecars gone", series.Name == "Show" && !CTHasTag(series) && !File.Exists(CTSidecar(data, series)), series.Name);
+    // ---- phase 2: restore BEFORE the retry succeeds - pending claims must still strip ----
+    var data2 = Path.Combine(tmpRoot, "cont11b-" + Guid.NewGuid().ToString("N"));
+    var showDir2 = Path.Combine(data2, "Show"); Directory.CreateDirectory(showDir2);
+    var series2 = new FakeSeries(); series2.Id = Guid.NewGuid(); series2.Name = "Show"; series2.Path = showDir2;
+    var season2 = new FakeSeason(); season2.Id = Guid.NewGuid(); season2.Name = "Season 1"; season2.ParentId = series2.Id; season2.Path = showDir2;
+    var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E1"; e2.ParentId = season2.Id; e2.SeriesId = series2.Id;
+    e2.Path = BigFile(Path.Combine(showDir2, "S01E01.mkv"), 400000);
+    var children2 = new List<BaseItem> { e2 };
+    EventHandler<ItemChangeEventArgs> upd2 = null;
+    var env2 = MakeEnv(item: e2, data: data2, libOverride: (m, a) =>
+    {
+        if (m.Name == "add_ItemUpdated") { upd2 = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+        if (m.Name == "GetVirtualFolders") return VFs(data2);
+        if (m.Name == "GetItemList") return children2;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (object)new List<BaseItem> { series2, season2, e2 }.FirstOrDefault(x => x.Id == g) : null;
+        return null;
+    });
+    Directory.CreateDirectory(CTSidecar(data2, season2)); // season proof stays PENDING (write fails)
+    Check("CONT11b archived; season sidecar write failed (claims pending in memory)",
+        env2.Svc.StubItemCore(e2).ok && !File.Exists(CTSidecar(data2, season2)));
+    BigFile(e2.Path); // restore IMMEDIATELY - no marking pass lets the retry land
+    upd2?.Invoke(null, new ItemChangeEventArgs { Item = e2 }); // -> strip-only ancestor walk
+    Check("CONT11b restore strips the season on its PENDING claims - no stale markers",
+        season2.Name == "Season 1" && !CTHasTag(season2) && season2.Overview == "", season2.Name + " | " + season2.Overview);
+    upd2?.Invoke(null, new ItemChangeEventArgs { Item = season2 }); // container recompute after the strip
+    Check("CONT11b no resurrection: pending claims cleared, sidecar never written",
+        !File.Exists(CTSidecar(data2, season2)) && season2.Name == "Season 1" && !CTHasTag(season2));
 });
 
 // ================= discovery filtering (recommendations / home-screen rows) =================

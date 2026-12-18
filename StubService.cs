@@ -167,8 +167,15 @@ public class StubService
                 // raise ConfigurationUpdated for plugin-config saves, so
                 // a live flag toggle is corrected here on the next item update / startup
                 // pass; the ConfigurationUpdated resweep stays as the fast path.
-                var healed = RebuildSentence(ov);
-                if (healed != null) { item.Overview = healed; changed = true; }
+                // Containers: heal ONLY our own notice - a user-authored notice wearing
+                // our prefix belongs to the user (the sidecar "notice" claim is the
+                // proof). Leaves carry a registry entry proving the plugin archived them.
+                var healable = !container || ParseContainerClaims(ReadContainerClaimsText(id)).Contains("notice");
+                if (healable)
+                {
+                    var healed = RebuildSentence(ov);
+                    if (healed != null) { item.Overview = healed; changed = true; }
+                }
             }
             var tagOurs = false;
             if (!HasArchiveTag(item))
@@ -398,6 +405,12 @@ public class StubService
         // container has no sidecar at all.
         var container = IsArchiveContainer(item);
         var claims = container ? ParseContainerClaims(ReadContainerClaimsText(item.Id.ToString())) : null;
+        // Pending in-memory claims from a FAILED sidecar write count as ownership too:
+        // a restore before the retry succeeded must still strip the plugin's markers
+        // (no stale markers) - the strip's DeleteContainerTagMarker then clears the
+        // memory, so old claims can never resurrect.
+        if (container && _containerClaimRetry.TryGetValue(item.Id.ToString(), out var pendingClaims))
+            foreach (var c in ParseContainerClaims(pendingClaims)) claims.Add(c);
         var ownsName = !container || claims.Contains("name");
         var ownsNotice = !container || claims.Contains("notice");
         var changed = false;
@@ -857,6 +870,7 @@ public class StubService
     private bool ContainerLooksMarked(BaseItem container)
     {
         if (HasContainerTagMarker(container.Id.ToString())) return true;
+        if (_containerClaimRetry.ContainsKey(container.Id.ToString())) return true; // pending claims = marked; the strip-only walk must consider them
         var df = BadgeDataFolder();
         return !string.IsNullOrEmpty(df) && File.Exists(StubBadge.ManifestPath(df, container.Id.ToString()));
     }
