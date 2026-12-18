@@ -1,14 +1,14 @@
 {
   "category": "General",
-  "changelog": "Manually restored titles are now detected automatically: dropping the real file back at its recorded path is recognized during Jellyfin's library scans (item events - no polling, no background task), clearing the archive markers and rebuilding the poster badge; a purged title whose file comes back is likewise recognized on the next scan. Pressing Play restores from the same file evidence - no provider integration needed - when play-to-restore is enabled. Automatic detection depends on Jellyfin emitting item events during library scans; the dashboard and Play remain immediate.",
+  "changelog": "Fully archived seasons and series now carry the same indicators as archived titles - poster badge, [Archived] title suffix, description notice and Archived tag - derived from their episodes, so the container's display always reflects its real contents and comes off as soon as any episode is restored or new media is added. User-authored markers (tags, suffix, notice) are never claimed or removed, and never-archived containers are left untouched. New default-on setting \"Hide archived content from recommendations and home-screen suggestions\": archived titles and fully archived containers are dropped from Jellyfin's automatic discovery rows (suggestions, movie recommendations, latest, resume, global Next Up) - rows may come back shorter and are never refilled; series-scoped Next Up and all browsing, search, favorites and collections stay untouched, and restored titles become eligible again immediately.",
   "description": "Free up disk space without losing your Jellyfin collection: deleting a title replaces its media file with a tiny stub, keeping the library item, metadata and watch history. Delete again to remove the archived entry; press Play to request the title back through Radarr, Sonarr or Seerr (all optional). Supports movies, TV, anime, seasons and series with standard Jellyfin clients. Not a backup - the original file is removed. Requires Jellyfin 12.4+.",
   "guid": "7c9f2a1e-9b3d-4f6a-b8e1-2d5a8c4e9f17",
   "name": "Archive on Delete",
   "overview": "Free up disk space without losing your Jellyfin collection.",
   "owner": "thatsage",
   "targetAbi": "12.4.0.0",
-  "timestamp": "2026-12-16T08:23:18Z",
-  "version": "1.1.1.0",
+  "timestamp": "2026-12-18T03:35:00Z",
+  "version": "1.2.0.0",
   "status": "Active",
   "autoUpdate": false,
   "assemblies": []
