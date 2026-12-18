@@ -782,6 +782,7 @@ public class StubService
     /// the item was restored between rounds: stop, the strip path owns the cleanup.</summary>
     internal BadgeVerifyOutcome VerifyBadgeRound(string id, BaseItem live)
     {
+        if (!Cfg.BadgeEnabled) return BadgeVerifyOutcome.NotArchived; // toggled off mid-loop: the loop was scheduled by an enabled apply; a disabled badge never converges
         var gate = _markerGates.GetOrAdd(id, _ => new object());
         lock (gate)
         {

@@ -7119,6 +7119,12 @@ Test("M27 verify round: a restore landing between rounds is never re-badged (gat
     env.Reg.Mutate(item.Id.ToString(), x => x.State = "stubbed");
     Check("M27 stubbed again: round re-stamps", env.Svc.VerifyBadgeRound(item.Id.ToString(), item) == StubService.BadgeVerifyOutcome.Restamped && ii.Path == bp, ii.Path);
     Check("M27 stubbed again: confirming round holds", env.Svc.VerifyBadgeRound(item.Id.ToString(), item) == StubService.BadgeVerifyOutcome.Holds);
+    // Badge toggled OFF mid-loop: the round must respect the setting (the loop only ever
+    // starts from an enabled apply; a disable between rounds stops it - no re-stamp)
+    UseConfig(c => c.BadgeEnabled = false);
+    ii.Path = providerPath; // overwritten again - a disabled round must leave it alone
+    Check("M27 badge disabled: verify round stops without re-stamping",
+        env.Svc.VerifyBadgeRound(item.Id.ToString(), item) == StubService.BadgeVerifyOutcome.NotArchived && ii.Path == providerPath, ii.Path);
 });
 Test("DIS1 NextUp/Suggestions rows drop archived episodes (registry source of truth; never refilled)", () =>
 {
