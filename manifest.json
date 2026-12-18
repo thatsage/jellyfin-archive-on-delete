@@ -12,7 +12,7 @@
         "changelog": "Fully archived seasons and series now carry the same indicators as archived titles - poster badge, [Archived] title suffix, description notice and Archived tag - derived from their episodes, so the container's display always reflects its real contents and comes off as soon as any episode is restored or new media is added. User-authored markers (tags, suffix, notice) are never claimed or removed, and never-archived containers are left untouched. New default-on setting \"Hide archived content from recommendations and home-screen suggestions\": archived titles and fully archived containers are dropped from Jellyfin's automatic discovery rows (suggestions, movie recommendations, latest, resume, global Next Up) - rows may come back shorter and are never refilled; series-scoped Next Up and all browsing, search, favorites and collections stay untouched, and restored titles become eligible again immediately.",
         "targetAbi": "12.4.0.0",
         "sourceUrl": "https://github.com/thatsage/jellyfin-archive-on-delete/releases/download/v1.2.0/ArchiveOnDelete_1.2.0.0.zip",
-        "checksum": "25e8539858bec522fd98aa2a6c5b713d",
+        "checksum": "463497700b0f8a925c873891043382f1",
         "timestamp": "2026-12-18T03:35:00Z"
       },
       {
