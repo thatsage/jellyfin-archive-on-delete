@@ -154,10 +154,12 @@ public class StubService
                 if (ent == null || ent.State != "stubbed") return false;
             }
             var changed = false;
-            if (!(item.Name ?? "").EndsWith(TitleMarker, StringComparison.Ordinal)) { item.Name = (item.Name ?? "") + TitleMarker; changed = true; }
+            var nameAdded = false;
+            if (!(item.Name ?? "").EndsWith(TitleMarker, StringComparison.Ordinal)) { item.Name = (item.Name ?? "") + TitleMarker; changed = true; nameAdded = true; }
             var ov = item.Overview ?? "";
+            var noticeAdded = false;
             if (!ov.StartsWith(OverviewNotice, StringComparison.Ordinal) && !ov.StartsWith(LegacyOverviewNotice, StringComparison.Ordinal))
-            { item.Overview = OverviewNotice + RestoreSentence() + (ov.Length > 0 ? "\n\n" + ov : ""); changed = true; }
+            { item.Overview = OverviewNotice + RestoreSentence() + (ov.Length > 0 ? "\n\n" + ov : ""); changed = true; noticeAdded = true; }
             else
             {
                 // Self-heal on every marker pass: the sentence must match the CURRENT
@@ -177,21 +179,27 @@ public class StubService
                 // Remember that OUR tag is on the item: only this tag is removed on
                 // verified restore; a user-created "Archived" tag is never touched.
                 // Leaves record it in the registry entry; containers carry the fact
-                // in the sidecar (content "tag") written below.
+                // in the sidecar's claim list written below.
                 if (ent != null) { if (!ent.TagAdded) { _registry.Mutate(id, x => x.TagAdded = true); _registry.Save(); } }
             }
             if (container)
             {
                 // The sidecar is the plugin's ownership proof for THIS CONTAINER:
-                // existence = the title suffix / notice are ours; content "tag" =
-                // the Archived tag is ours too. (Re)written whenever markers were
-                // applied or the proof is missing/stale - a never-archived
-                // container has no sidecar, so a strip can never mistake a
-                // user-authored "[Archived]" suffix or matching notice for ours.
-                var had = HasContainerTagMarker(id);
-                var saidTag = had && ContainerTagMarkerSaysTag(id);
-                var nowTag = tagOurs || saidTag;
-                if (changed || !had || nowTag != saidTag) WriteContainerTagMarker(id, nowTag);
+                // a per-marker claim list ("name" / "notice" / "tag"), sticky
+                // across passes - ONLY markers the plugin actually added are
+                // claimed. A user-authored marker that already existed is never
+                // claimed and never removed; a never-archived container has no
+                // sidecar at all.
+                var curText = HasContainerTagMarker(id) ? ReadContainerClaimsText(id) : "";
+                var claims = ParseContainerClaims(curText);
+                if (nameAdded) claims.Add("name");
+                if (noticeAdded) claims.Add("notice");
+                if (tagOurs) claims.Add("tag");
+                if (claims.Count > 0)
+                {
+                    var text = string.Join(" ", new[] { "name", "notice", "tag" }.Where(claims.Contains));
+                    if (text != curText) WriteContainerTagMarker(id, text);
+                }
             }
             // A persist the repository DEFERRED leaves ApplyPending: retry it even when
             // the in-memory metadata already looks right (the markers are there - only
@@ -381,17 +389,20 @@ public class StubService
         // unaffected; only stale event-driven retries are refused here.
         if (ent != null && (ent.State == "stubbed" || ent.State == "stubbing")) return false;
         // OWNERSHIP, not marker presence: a leaf's registry history proves the plugin
-        // archived it; a container's proof is the sidecar (written when the plugin
-        // applied its markers). A NEVER-archived container may wear a user-authored
-        // "[Archived]" suffix or a matching notice - with no proof those are the
-        // USER's and are never touched.
-        var owns = !IsArchiveContainer(item) || HasContainerTagMarker(item.Id.ToString());
+        // archived it; a container's proof is the sidecar's PER-MARKER claims - only
+        // what the plugin actually added is removed. A user-authored suffix, notice
+        // or tag that already existed is never claimed, and a never-archived
+        // container has no sidecar at all.
+        var container = IsArchiveContainer(item);
+        var claims = container ? ParseContainerClaims(ReadContainerClaimsText(item.Id.ToString())) : null;
+        var ownsName = !container || claims.Contains("name");
+        var ownsNotice = !container || claims.Contains("notice");
         var changed = false;
         var n = item.Name ?? "";
-        if (owns && n.EndsWith(TitleMarker, StringComparison.Ordinal)) { item.Name = n.Substring(0, n.Length - TitleMarker.Length); changed = true; }
+        if (ownsName && n.EndsWith(TitleMarker, StringComparison.Ordinal)) { item.Name = n.Substring(0, n.Length - TitleMarker.Length); changed = true; }
         var o = item.Overview ?? "";
         var noticeStripped = false;
-        if (owns)
+        if (ownsNotice)
         {
             if (o.StartsWith(OverviewNotice, StringComparison.Ordinal)) { o = o.Substring(OverviewNotice.Length); changed = true; noticeStripped = true; }
             else if (o.StartsWith(LegacyOverviewNotice, StringComparison.Ordinal)) { o = o.Substring(LegacyOverviewNotice.Length); changed = true; noticeStripped = true; }
@@ -418,9 +429,9 @@ public class StubService
         {
             // Leaves: ONLY the tag the plugin recorded adding (registry TagAdded) goes -
             // a pre-existing user/provider tag stays. Containers have no registry entry;
-            // the sidecar carries the same proof (content "tag" = the tag is ours) -
-            // a user-created tag on a container is never removed.
-            var removeTag = ent != null ? ent.TagAdded : owns && ContainerTagMarkerSaysTag(item.Id.ToString());
+            // the sidecar carries the same proof (a "tag" claim) - a user-created tag
+            // on a container is never removed.
+            var removeTag = ent != null ? ent.TagAdded : claims != null && claims.Contains("tag");
             if (removeTag)
             {
                 item.Tags = tags.Where(t => !string.Equals(t, ArchiveTag, StringComparison.OrdinalIgnoreCase)).ToArray();
@@ -463,7 +474,7 @@ public class StubService
             // markers. A deferred persist just retries the strip on the next event
             // (the in-memory cleanup already stands) - same trust level the tag
             // sidecar always had.
-            if (ent == null && IsArchiveContainer(item) && owns && changed) DeleteContainerTagMarker(item.Id.ToString());
+            if (ent == null && container && changed) DeleteContainerTagMarker(item.Id.ToString());
         }
         return changed;
     }
@@ -880,21 +891,23 @@ public class StubService
 
     // Container marker sidecar: leaves record ownership in the registry entry
     // (TagAdded); containers have no entry, so a tiny best-effort file in the plugin
-    // data folder carries the facts. EXISTENCE = the plugin applied its markers
-    // (title suffix / notice) to this container; CONTENT "tag" = the plugin added
-    // the Archived tag itself (a pre-existing user tag is never claimed). Written
-    // when markers are applied, deleted when a strip cleared them. A failed write
-    // just means a later strip leaves the markers alone - the safe direction.
+    // data folder carries the facts. CONTENT = a space-separated list of the
+    // markers the PLUGIN actually added ("name" / "notice" / "tag", any order,
+    // sticky across passes) - a strip removes only claimed markers, so a
+    // user-authored suffix, notice or tag that already existed is never touched.
+    // No file = nothing claimed = nothing stripped. Written when markers are
+    // applied, deleted when a strip cleared them. A failed write just means a
+    // later strip leaves the markers alone - the safe direction.
     private string ContainerTagMarkerPath(string id)
     {
         var df = BadgeDataFolder();
         return string.IsNullOrEmpty(df) ? null : Path.Combine(df, "container-tag-" + id);
     }
 
-    private void WriteContainerTagMarker(string id, bool tagOurs)
+    private void WriteContainerTagMarker(string id, string claims)
     {
-        try { var p = ContainerTagMarkerPath(id); if (p != null) File.WriteAllText(p, tagOurs ? "tag" : string.Empty); }
-        catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: container tag sidecar write failed for {Id} - a later strip may leave the markers in place", id); }
+        try { var p = ContainerTagMarkerPath(id); if (p != null) File.WriteAllText(p, claims); }
+        catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: container marker sidecar write failed for {Id} - a later strip may leave the markers in place", id); }
     }
 
     private bool HasContainerTagMarker(string id)
@@ -903,16 +916,19 @@ public class StubService
         catch { return false; }
     }
 
-    private bool ContainerTagMarkerSaysTag(string id)
+    private string ReadContainerClaimsText(string id)
     {
-        try { var p = ContainerTagMarkerPath(id); return p != null && File.Exists(p) && File.ReadAllText(p) == "tag"; }
-        catch { return false; }
+        try { var p = ContainerTagMarkerPath(id); return p != null && File.Exists(p) ? File.ReadAllText(p) : ""; }
+        catch { return ""; }
     }
+
+    private static HashSet<string> ParseContainerClaims(string text) =>
+        new(text.Split(' ', StringSplitOptions.RemoveEmptyEntries), StringComparer.Ordinal);
 
     private void DeleteContainerTagMarker(string id)
     {
         try { var p = ContainerTagMarkerPath(id); if (p != null && File.Exists(p)) File.Delete(p); }
-        catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: container tag sidecar cleanup failed for {Id} - kept", id); }
+        catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: container marker sidecar cleanup failed for {Id} - kept", id); }
     }
 
     // ---------- optional Seerr integration ----------

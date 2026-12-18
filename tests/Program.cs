@@ -6810,10 +6810,10 @@ Test("CONT5 a pre-existing user tag on a container is NEVER removed (sidecar pro
     });
     Check("CONT5 archived", env.Svc.StubItemCore(e1).ok);
     Check("CONT5 season marked, user tag kept once", season.Name == "Season 1 [Archived]" && season.Tags.Count(t => t == StubService.ArchiveTag) == 1, string.Join(",", season.Tags ?? Array.Empty<string>()));
-    Check("CONT5 season sidecar proves MARKER ownership but never claims the user's tag",
-        File.Exists(CTSidecar(data, season)) && File.ReadAllText(CTSidecar(data, season)) != "tag");
-    Check("CONT5 series sidecar exists and claims the tag (plugin added it)",
-        File.Exists(CTSidecar(data, series)) && File.ReadAllText(CTSidecar(data, series)) == "tag");
+    Check("CONT5 season sidecar claims name+notice but NEVER the user's tag",
+        File.Exists(CTSidecar(data, season)) && File.ReadAllText(CTSidecar(data, season)) == "name notice", File.Exists(CTSidecar(data, season)) ? File.ReadAllText(CTSidecar(data, season)) : "(none)");
+    Check("CONT5 series sidecar claims all three (the plugin added them all)",
+        File.Exists(CTSidecar(data, series)) && File.ReadAllText(CTSidecar(data, series)) == "name notice tag");
     // unarchive: the season keeps the USER's tag; the series loses OURS
     BigFile(e1.Path);
     var env2 = MakeEnv(item: e1, data: data, reg: env.Reg, libOverride: (m, a) =>
@@ -6946,6 +6946,43 @@ Test("CONT9 a never-archived container is NEVER modified - user tags, a user-aut
         && series.Tags.SequenceEqual(new[] { "drama", "Archived" }), series.Name + " / " + series.Overview);
     Check("CONT9 season byte-identical", season.Name == "Season 1" && season.Tags.SequenceEqual(new[] { "favorite" }), season.Name);
     Check("CONT9 no persist, no sidecars", persists == 0 && !File.Exists(CTSidecar(data, series)) && !File.Exists(CTSidecar(data, season)), "p=" + persists);
+});
+
+Test("CONT10 user-authored container markers SURVIVE a full archive/restore cycle (sidecar claims only what the plugin added)", () =>
+{
+    var data = Path.Combine(tmpRoot, "cont10-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var series = new FakeSeries(); series.Id = Guid.NewGuid();
+    // The user authored the suffix, the notice AND an "Archived" tag themselves, long
+    // before anything was archived. The plugin may only ever claim what IT added -
+    // here nothing on the series at all, so no sidecar is ever written.
+    series.Name = "Show" + StubService.TitleMarker;
+    series.Overview = StubService.OverviewNotice + "My own description.";
+    series.Tags = new[] { "Archived" };
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.ParentId = series.Id; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id; e1.SeriesId = series.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var children = new List<BaseItem> { e1 };
+    EventHandler<ItemChangeEventArgs> upd = null;
+    var env = MakeEnv(item: e1, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "add_ItemUpdated") { upd = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (object)new List<BaseItem> { series, season, e1 }.FirstOrDefault(x => x.Id == g) : null;
+        return null;
+    });
+    Check("CONT10 archived", env.Svc.StubItemCore(e1).ok);
+    Check("CONT10 user suffix+notice+tag intact while marked",
+        series.Name == "Show" + StubService.TitleMarker && series.Overview == StubService.OverviewNotice + "My own description." && CTHasTag(series), series.Name);
+    Check("CONT10 series sidecar NEVER written (the plugin claimed nothing)", !File.Exists(CTSidecar(data, series)));
+    Check("CONT10 season sidecar claims all three (plugin added them all)", File.ReadAllText(CTSidecar(data, season)) == "name notice tag");
+    BigFile(e1.Path); // restore: the real file lands back at E1's path
+    upd?.Invoke(null, new ItemChangeEventArgs { Item = e1 }); // -> strip-only ancestor walk
+    Check("CONT10 user suffix SURVIVES the restore", series.Name == "Show" + StubService.TitleMarker, series.Name);
+    Check("CONT10 user notice SURVIVES the restore", series.Overview == StubService.OverviewNotice + "My own description.", series.Overview);
+    Check("CONT10 user tag SURVIVES the restore + no sidecar ever", CTHasTag(series) && !File.Exists(CTSidecar(data, series)));
+    Check("CONT10 season fully stripped", season.Name == "Season 1" && !CTHasTag(season) && season.Overview == "" && !File.Exists(CTSidecar(data, season)), season.Name);
 });
 
 // ================= discovery filtering (recommendations / home-screen rows) =================
