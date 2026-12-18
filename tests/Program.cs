@@ -6810,8 +6810,10 @@ Test("CONT5 a pre-existing user tag on a container is NEVER removed (sidecar pro
     });
     Check("CONT5 archived", env.Svc.StubItemCore(e1).ok);
     Check("CONT5 season marked, user tag kept once", season.Name == "Season 1 [Archived]" && season.Tags.Count(t => t == StubService.ArchiveTag) == 1, string.Join(",", season.Tags ?? Array.Empty<string>()));
-    Check("CONT5 no sidecar for a tag the plugin did not add", !File.Exists(CTSidecar(data, season)));
-    Check("CONT5 sidecar exists for the series (plugin added its tag)", File.Exists(CTSidecar(data, series)));
+    Check("CONT5 season sidecar proves MARKER ownership but never claims the user's tag",
+        File.Exists(CTSidecar(data, season)) && File.ReadAllText(CTSidecar(data, season)) != "tag");
+    Check("CONT5 series sidecar exists and claims the tag (plugin added it)",
+        File.Exists(CTSidecar(data, series)) && File.ReadAllText(CTSidecar(data, series)) == "tag");
     // unarchive: the season keeps the USER's tag; the series loses OURS
     BigFile(e1.Path);
     var env2 = MakeEnv(item: e1, data: data, reg: env.Reg, libOverride: (m, a) =>
@@ -6910,13 +6912,16 @@ Test("CONT8 strip-only walks cost no episode queries on unmarked containers (lib
     Check("CONT8 containers untouched", season.Name == "Season 1" && series.Name == "Show" && !CTHasTag(season) && !CTHasTag(series));
 });
 
-Test("CONT9 an ordinary never-archived container is NEVER modified by the recompute paths (user tags, name, overview, no persist)", () =>
+Test("CONT9 a never-archived container is NEVER modified - user tags, a user-authored [Archived] suffix and a matching notice all survive (no persist)", () =>
 {
     var data = Path.Combine(tmpRoot, "cont9-" + Guid.NewGuid().ToString("N"));
     var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
-    var series = new FakeSeries(); series.Id = Guid.NewGuid(); series.Name = "Ordinary Show";
-    series.Tags = new[] { "drama", "Archived" }; // user tags - "Archived" is the USER's, no sidecar proof
-    series.Overview = "A perfectly normal description.";
+    var series = new FakeSeries(); series.Id = Guid.NewGuid();
+    // The user authored ALL of this themselves - the container was NEVER archived,
+    // so the plugin has no sidecar proof and must not touch a single byte.
+    series.Name = "Ordinary Show" + StubService.TitleMarker;                              // user-authored suffix
+    series.Tags = new[] { "drama", "Archived" };                                          // "Archived" is the USER's tag
+    series.Overview = StubService.OverviewNotice + "A perfectly normal description.";     // matching notice
     var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.ParentId = series.Id; season.Path = showDir;
     season.Tags = new[] { "favorite" };
     var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id; e1.SeriesId = series.Id;
@@ -6935,9 +6940,10 @@ Test("CONT9 an ordinary never-archived container is NEVER modified by the recomp
     });
     upd?.Invoke(null, new ItemChangeEventArgs { Item = series }); // container update event -> RecomputeContainer
     upd?.Invoke(null, new ItemChangeEventArgs { Item = e1 });     // episode event -> strip-only ancestor walk
-    Check("CONT9 series byte-identical: name, overview, user tags (incl. user 'Archived')",
-        series.Name == "Ordinary Show" && series.Overview == "A perfectly normal description."
-        && series.Tags.SequenceEqual(new[] { "drama", "Archived" }), series.Name + " / " + string.Join(",", series.Tags ?? Array.Empty<string>()));
+    Check("CONT9 series byte-identical: user suffix, user notice, user tags all survive",
+        series.Name == "Ordinary Show" + StubService.TitleMarker
+        && series.Overview == StubService.OverviewNotice + "A perfectly normal description."
+        && series.Tags.SequenceEqual(new[] { "drama", "Archived" }), series.Name + " / " + series.Overview);
     Check("CONT9 season byte-identical", season.Name == "Season 1" && season.Tags.SequenceEqual(new[] { "favorite" }), season.Name);
     Check("CONT9 no persist, no sidecars", persists == 0 && !File.Exists(CTSidecar(data, series)) && !File.Exists(CTSidecar(data, season)), "p=" + persists);
 });

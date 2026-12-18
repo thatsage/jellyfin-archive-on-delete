@@ -168,18 +168,30 @@ public class StubService
                 var healed = RebuildSentence(ov);
                 if (healed != null) { item.Overview = healed; changed = true; }
             }
+            var tagOurs = false;
             if (!HasArchiveTag(item))
             {
                 AddArchiveTag(item);
                 changed = true;
+                tagOurs = true;
                 // Remember that OUR tag is on the item: only this tag is removed on
                 // verified restore; a user-created "Archived" tag is never touched.
-                // Leaves record it in the registry entry; containers have no entry
-                // (derived status only), so a tiny sidecar marker file carries the
-                // same fact - without it a strip could not tell our tag from a
-                // user-created one.
+                // Leaves record it in the registry entry; containers carry the fact
+                // in the sidecar (content "tag") written below.
                 if (ent != null) { if (!ent.TagAdded) { _registry.Mutate(id, x => x.TagAdded = true); _registry.Save(); } }
-                else WriteContainerTagMarker(id);
+            }
+            if (container)
+            {
+                // The sidecar is the plugin's ownership proof for THIS CONTAINER:
+                // existence = the title suffix / notice are ours; content "tag" =
+                // the Archived tag is ours too. (Re)written whenever markers were
+                // applied or the proof is missing/stale - a never-archived
+                // container has no sidecar, so a strip can never mistake a
+                // user-authored "[Archived]" suffix or matching notice for ours.
+                var had = HasContainerTagMarker(id);
+                var saidTag = had && ContainerTagMarkerSaysTag(id);
+                var nowTag = tagOurs || saidTag;
+                if (changed || !had || nowTag != saidTag) WriteContainerTagMarker(id, nowTag);
             }
             // A persist the repository DEFERRED leaves ApplyPending: retry it even when
             // the in-memory metadata already looks right (the markers are there - only
@@ -368,24 +380,33 @@ public class StubService
         // Internal restore flows flip the state BEFORE calling StripMarkers, so they are
         // unaffected; only stale event-driven retries are refused here.
         if (ent != null && (ent.State == "stubbed" || ent.State == "stubbing")) return false;
+        // OWNERSHIP, not marker presence: a leaf's registry history proves the plugin
+        // archived it; a container's proof is the sidecar (written when the plugin
+        // applied its markers). A NEVER-archived container may wear a user-authored
+        // "[Archived]" suffix or a matching notice - with no proof those are the
+        // USER's and are never touched.
+        var owns = !IsArchiveContainer(item) || HasContainerTagMarker(item.Id.ToString());
         var changed = false;
         var n = item.Name ?? "";
-        if (n.EndsWith(TitleMarker, StringComparison.Ordinal)) { item.Name = n.Substring(0, n.Length - TitleMarker.Length); changed = true; }
+        if (owns && n.EndsWith(TitleMarker, StringComparison.Ordinal)) { item.Name = n.Substring(0, n.Length - TitleMarker.Length); changed = true; }
         var o = item.Overview ?? "";
         var noticeStripped = false;
-        if (o.StartsWith(OverviewNotice, StringComparison.Ordinal)) { o = o.Substring(OverviewNotice.Length); changed = true; noticeStripped = true; }
-        else if (o.StartsWith(LegacyOverviewNotice, StringComparison.Ordinal)) { o = o.Substring(LegacyOverviewNotice.Length); changed = true; noticeStripped = true; }
-        // The play-to-restore sentence is stripped in EITHER flag state (current AND legacy
-        // wording): an archive made while the option was on must clean up even if the
-        // option is off by now. Only our notice comes off - the original description below
-        // stays exactly as it was.
-        var legacySentence = false;
-        if (o.StartsWith(PlayRestoreNotice, StringComparison.Ordinal)) { o = o.Substring(PlayRestoreNotice.Length); changed = true; }
-        else if (o.StartsWith(LegacyPlayRestoreNotice, StringComparison.Ordinal)) { o = o.Substring(LegacyPlayRestoreNotice.Length); changed = true; legacySentence = true; }
-        else if (o.StartsWith(LegacyNoProviderRestoreNotice, StringComparison.Ordinal)) { o = o.Substring(LegacyNoProviderRestoreNotice.Length); changed = true; legacySentence = true; }
-        // Legacy applies never added the paragraph break: only strip it when the sentence we
-        // just removed was the current one (a legacy-era leading "\n\n" is the user's text).
-        if (noticeStripped && !legacySentence && o.StartsWith("\n\n", StringComparison.Ordinal)) { o = o.Substring(2); changed = true; } // the paragraph break we added
+        if (owns)
+        {
+            if (o.StartsWith(OverviewNotice, StringComparison.Ordinal)) { o = o.Substring(OverviewNotice.Length); changed = true; noticeStripped = true; }
+            else if (o.StartsWith(LegacyOverviewNotice, StringComparison.Ordinal)) { o = o.Substring(LegacyOverviewNotice.Length); changed = true; noticeStripped = true; }
+            // The play-to-restore sentence is stripped in EITHER flag state (current AND legacy
+            // wording): an archive made while the option was on must clean up even if the
+            // option is off by now. Only our notice comes off - the original description below
+            // stays exactly as it was.
+            var legacySentence = false;
+            if (o.StartsWith(PlayRestoreNotice, StringComparison.Ordinal)) { o = o.Substring(PlayRestoreNotice.Length); changed = true; }
+            else if (o.StartsWith(LegacyPlayRestoreNotice, StringComparison.Ordinal)) { o = o.Substring(LegacyPlayRestoreNotice.Length); changed = true; legacySentence = true; }
+            else if (o.StartsWith(LegacyNoProviderRestoreNotice, StringComparison.Ordinal)) { o = o.Substring(LegacyNoProviderRestoreNotice.Length); changed = true; legacySentence = true; }
+            // Legacy applies never added the paragraph break: only strip it when the sentence we
+            // just removed was the current one (a legacy-era leading "\n\n" is the user's text).
+            if (noticeStripped && !legacySentence && o.StartsWith("\n\n", StringComparison.Ordinal)) { o = o.Substring(2); changed = true; } // the paragraph break we added
+        }
         if (changed) item.Overview = o;
         var badgeChanged = StripBadgeItem(item);
         if (badgeChanged) changed = true;
@@ -397,14 +418,13 @@ public class StubService
         {
             // Leaves: ONLY the tag the plugin recorded adding (registry TagAdded) goes -
             // a pre-existing user/provider tag stays. Containers have no registry entry;
-            // the sidecar marker file (written when the plugin added the tag) carries the
-            // same proof - a user-created tag on a container is never removed.
-            var removeTag = ent != null ? ent.TagAdded : IsArchiveContainer(item) && HasContainerTagMarker(item.Id.ToString());
+            // the sidecar carries the same proof (content "tag" = the tag is ours) -
+            // a user-created tag on a container is never removed.
+            var removeTag = ent != null ? ent.TagAdded : owns && ContainerTagMarkerSaysTag(item.Id.ToString());
             if (removeTag)
             {
                 item.Tags = tags.Where(t => !string.Equals(t, ArchiveTag, StringComparison.OrdinalIgnoreCase)).ToArray();
                 changed = true;
-                if (ent == null) DeleteContainerTagMarker(item.Id.ToString());
             }
         }
         // A deferred persist leaves the cleanup PENDING - the flags
@@ -439,6 +459,11 @@ public class StubService
                 _registry.Mutate(ent.ItemId, x => { x.MarkersPending = !done; if (done) x.ApplyPending = false; });
                 _registry.Save();
             }
+            // The sidecar proof goes once a strip cleared the container's plugin
+            // markers. A deferred persist just retries the strip on the next event
+            // (the in-memory cleanup already stands) - same trust level the tag
+            // sidecar always had.
+            if (ent == null && IsArchiveContainer(item) && owns && changed) DeleteContainerTagMarker(item.Id.ToString());
         }
         return changed;
     }
@@ -809,15 +834,15 @@ public class StubService
         StripMarkers(container);
     }
 
-    /// <summary>Cheap in-memory check: does this container look marked by the plugin at
-    /// all? Guards the strip-only recompute paths so an unmarked container never pays an
-    /// episode query per event.</summary>
+    /// <summary>Cheap in-memory check: did the plugin mark this container at all? Guards
+    /// the strip-only recompute paths so an untouched container never pays an episode
+    /// query per event. OWNERSHIP-based, not marker presence: only the plugin's own
+    /// artifacts (sidecar / badge manifest) count - a user-authored "[Archived]" suffix
+    /// or matching notice on a never-archived container proves nothing and must not
+    /// trigger a strip.</summary>
     private bool ContainerLooksMarked(BaseItem container)
     {
-        if ((container.Name ?? "").EndsWith(TitleMarker, StringComparison.Ordinal)) return true;
-        var ov = container.Overview ?? "";
-        if (ov.StartsWith(OverviewNotice, StringComparison.Ordinal) || ov.StartsWith(LegacyOverviewNotice, StringComparison.Ordinal)) return true;
-        if (HasArchiveTag(container) && HasContainerTagMarker(container.Id.ToString())) return true;
+        if (HasContainerTagMarker(container.Id.ToString())) return true;
         var df = BadgeDataFolder();
         return !string.IsNullOrEmpty(df) && File.Exists(StubBadge.ManifestPath(df, container.Id.ToString()));
     }
@@ -853,26 +878,34 @@ public class StubService
         }
     }
 
-    // Container tag sidecar: leaves record "our tag is on the item" in the registry
-    // entry (TagAdded); containers have no entry, so a tiny best-effort file in the
-    // plugin data folder carries the same fact. Written ONLY when the plugin added the
-    // tag (a pre-existing user tag never gets one), deleted when the tag is removed.
-    // A failed write just means a later strip leaves the tag alone - the safe direction.
+    // Container marker sidecar: leaves record ownership in the registry entry
+    // (TagAdded); containers have no entry, so a tiny best-effort file in the plugin
+    // data folder carries the facts. EXISTENCE = the plugin applied its markers
+    // (title suffix / notice) to this container; CONTENT "tag" = the plugin added
+    // the Archived tag itself (a pre-existing user tag is never claimed). Written
+    // when markers are applied, deleted when a strip cleared them. A failed write
+    // just means a later strip leaves the markers alone - the safe direction.
     private string ContainerTagMarkerPath(string id)
     {
         var df = BadgeDataFolder();
         return string.IsNullOrEmpty(df) ? null : Path.Combine(df, "container-tag-" + id);
     }
 
-    private void WriteContainerTagMarker(string id)
+    private void WriteContainerTagMarker(string id, bool tagOurs)
     {
-        try { var p = ContainerTagMarkerPath(id); if (p != null) File.WriteAllBytes(p, Array.Empty<byte>()); }
-        catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: container tag sidecar write failed for {Id} - a later strip may leave the tag in place", id); }
+        try { var p = ContainerTagMarkerPath(id); if (p != null) File.WriteAllText(p, tagOurs ? "tag" : string.Empty); }
+        catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: container tag sidecar write failed for {Id} - a later strip may leave the markers in place", id); }
     }
 
     private bool HasContainerTagMarker(string id)
     {
         try { var p = ContainerTagMarkerPath(id); return p != null && File.Exists(p); }
+        catch { return false; }
+    }
+
+    private bool ContainerTagMarkerSaysTag(string id)
+    {
+        try { var p = ContainerTagMarkerPath(id); return p != null && File.Exists(p) && File.ReadAllText(p) == "tag"; }
         catch { return false; }
     }
 
