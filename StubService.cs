@@ -190,6 +190,9 @@ public class StubService
                 // claimed. A user-authored marker that already existed is never
                 // claimed and never removed; a never-archived container has no
                 // sidecar at all.
+                // A remembered claims write from a failed pass goes first (the file
+                // is still missing); a successful retry clears the memory itself.
+                if (!HasContainerTagMarker(id) && _containerClaimRetry.TryGetValue(id, out var pending)) WriteContainerTagMarker(id, pending);
                 var curText = HasContainerTagMarker(id) ? ReadContainerClaimsText(id) : "";
                 var claims = ParseContainerClaims(curText);
                 if (nameAdded) claims.Add("name");
@@ -896,18 +899,34 @@ public class StubService
     // sticky across passes) - a strip removes only claimed markers, so a
     // user-authored suffix, notice or tag that already existed is never touched.
     // No file = nothing claimed = nothing stripped. Written when markers are
-    // applied, deleted when a strip cleared them. A failed write just means a
-    // later strip leaves the markers alone - the safe direction.
+    // applied, deleted when a strip cleared them. A failed write REMEMBERS the
+    // claims in _containerClaimRetry and the next marking pass re-attempts them -
+    // ownership is never lost to a transient failure (worst case across a restart:
+    // no file, a later strip leaves the markers alone - the safe direction).
+    private readonly ConcurrentDictionary<string, string> _containerClaimRetry = new();
+
     private string ContainerTagMarkerPath(string id)
     {
         var df = BadgeDataFolder();
         return string.IsNullOrEmpty(df) ? null : Path.Combine(df, "container-tag-" + id);
     }
 
-    private void WriteContainerTagMarker(string id, string claims)
+    private bool WriteContainerTagMarker(string id, string claims)
     {
-        try { var p = ContainerTagMarkerPath(id); if (p != null) File.WriteAllText(p, claims); }
-        catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: container marker sidecar write failed for {Id} - a later strip may leave the markers in place", id); }
+        try
+        {
+            var p = ContainerTagMarkerPath(id);
+            if (p == null) return false;
+            File.WriteAllText(p, claims);
+            _containerClaimRetry.TryRemove(id, out _);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _containerClaimRetry[id] = claims; // retry on the next marking pass
+            _log.LogDebug(ex, "Archive on Delete: container marker sidecar write failed for {Id} - claims remembered, retried on the next pass", id);
+            return false;
+        }
     }
 
     private bool HasContainerTagMarker(string id)
@@ -927,6 +946,7 @@ public class StubService
 
     private void DeleteContainerTagMarker(string id)
     {
+        _containerClaimRetry.TryRemove(id, out _); // the proof is intentionally gone - never resurrect it
         try { var p = ContainerTagMarkerPath(id); if (p != null && File.Exists(p)) File.Delete(p); }
         catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: container marker sidecar cleanup failed for {Id} - kept", id); }
     }

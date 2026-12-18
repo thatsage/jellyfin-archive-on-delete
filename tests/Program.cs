@@ -6926,6 +6926,40 @@ Test("CONT10 user-authored container markers SURVIVE a full archive/restore cycl
     Check("CONT10 season fully stripped", season.Name == "Season 1" && !CTHasTag(season) && season.Overview == "" && !File.Exists(CTSidecar(data, season)), season.Name);
 });
 
+Test("CONT11 a failed sidecar write RETRIES on the next pass - ownership claims are never lost to a transient failure", () =>
+{
+    var data = Path.Combine(tmpRoot, "cont11-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var series = new FakeSeries(); series.Id = Guid.NewGuid(); series.Name = "Show"; series.Path = showDir;
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.ParentId = series.Id; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id; e1.SeriesId = series.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var children = new List<BaseItem> { e1 };
+    EventHandler<ItemChangeEventArgs> upd = null;
+    var env = MakeEnv(item: e1, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "add_ItemUpdated") { upd = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (object)new List<BaseItem> { series, season, e1 }.FirstOrDefault(x => x.Id == g) : null;
+        return null;
+    });
+    // Occupy the SEASON sidecar path so its write fails (the series path stays clean).
+    Directory.CreateDirectory(CTSidecar(data, season));
+    Check("CONT11 archived; season sidecar write FAILED (claims remembered), series proof intact",
+        env.Svc.StubItemCore(e1).ok && !File.Exists(CTSidecar(data, season)) && File.Exists(CTSidecar(data, series)));
+    Directory.Delete(CTSidecar(data, season)); // the path frees up
+    upd?.Invoke(null, new ItemChangeEventArgs { Item = season }); // container recompute -> marking pass retries the remembered claims
+    Check("CONT11 retry lands on the next pass (markers already present, claims still written)",
+        File.Exists(CTSidecar(data, season)) && File.ReadAllText(CTSidecar(data, season)) == "name notice tag",
+        File.Exists(CTSidecar(data, season)) ? File.ReadAllText(CTSidecar(data, season)) : "(none)");
+    BigFile(e1.Path); // restore
+    upd?.Invoke(null, new ItemChangeEventArgs { Item = e1 }); // -> strip on the RETRIED proof
+    Check("CONT11 restore strips on the retried proof (ownership was not lost)",
+        season.Name == "Season 1" && !CTHasTag(season) && season.Overview == "" && !File.Exists(CTSidecar(data, season)), season.Name);
+    Check("CONT11 series stripped too, both sidecars gone", series.Name == "Show" && !CTHasTag(series) && !File.Exists(CTSidecar(data, series)), series.Name);
+});
+
 // ================= discovery filtering (recommendations / home-screen rows) =================
 
 // Runs the real filter end to end and answers the (possibly REASSIGNED) response
