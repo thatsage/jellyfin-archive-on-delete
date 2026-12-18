@@ -53,6 +53,12 @@
     <Reference Include="SkiaSharp"><HintPath>$(JfDirN)SkiaSharp.dll</HintPath></Reference>
   </ItemGroup>
   <ItemGroup>
+    <!-- the regression harness (separate project) pins internal convergence helpers -->
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">
+      <_Parameter1>ArchiveOnDeleteTests</_Parameter1>
+    </AssemblyAttribute>
+  </ItemGroup>
+  <ItemGroup>
     <!-- the regression harness is a separate project; keep its sources out of the plugin build -->
     <Compile Remove="tests/**" />
     <None Remove="Configuration\configPage.html" />

@@ -732,6 +732,80 @@ public class StubService
         _badgeLastApply[id] = DateTime.UtcNow;
         try { item.UpdateToRepositoryAsync(MediaBrowser.Controller.Library.ItemUpdateType.ImageUpdate, CancellationToken.None).GetAwaiter().GetResult(); }
         catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: badge image persistence deferred (in-memory values stand)"); }
+        // The repoint above runs INSIDE Jellyfin's save pipeline whenever the badge is
+        // applied from an ItemUpdated event: the pipeline's own commit can land after us
+        // and restore the pre-badge image row, silently reverting the repoint (observed
+        // live: badges applied from the reconcile thread stick, badges applied from an
+        // event were reverted by the resolver's commit). Verify + re-apply until stable.
+        if (applied.Count > 0) ScheduleBadgeVerify(id);
+    }
+
+    // ---------- badge repoint convergence ----------
+    private const int BadgeVerifyRounds = 6;
+    private readonly ConcurrentDictionary<string, byte> _badgeVerifyScheduled = new();
+
+    /// <summary>Bounded verify loop: after the initial repoint, re-read the item and
+    /// re-stamp until the repoint holds two rounds in a row (or the rounds run out).
+    /// Convergence, not assumption: an outer-save overwrite can land at any point around
+    /// the event, so the loop keeps checking instead of trusting one background retry.
+    /// One loop per item at a time; _badgeVerifyScheduled guards against pile-ups.</summary>
+    private void ScheduleBadgeVerify(string id)
+    {
+        if (!_badgeVerifyScheduled.TryAdd(id, 0)) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var stable = 0;
+                for (var round = 0; round < BadgeVerifyRounds && stable < 2; round++)
+                {
+                    await Task.Delay(400 * (round + 1));
+                    var live = GetItemById(id);
+                    if (live == null) break; // item left the library: nothing to hold
+                    stable = RebadgeIfOverwritten(live) ? stable + 1 : 0;
+                }
+            }
+            catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: badge verify loop ended early for {Id}", id); }
+            finally { _badgeVerifyScheduled.TryRemove(id, out _); }
+        });
+    }
+
+    /// <summary>True when every manifest badge path is still what the item references.
+    /// Re-stamps (one round) and returns false when an outer save reverted the repoint;
+    /// the next round confirms. Pure convergence check - callable from the verify loop
+    /// and from the regression harness.</summary>
+    internal bool RebadgeIfOverwritten(BaseItem item)
+    {
+        var df = BadgeDataFolder();
+        if (string.IsNullOrEmpty(df) || item == null) return false;
+        var man = ReadBadgeManifest(df, item.Id.ToString());
+        if (man == null || man.Count == 0) return true; // nothing claimed: nothing to verify
+        var holds = true;
+        foreach (var e in man)
+        {
+            var ii = (item.ImageInfos ?? Array.Empty<ItemImageInfo>()).FirstOrDefault(x => x.Type.ToString() == e.Type);
+            if (ii == null) { holds = false; continue; }
+            if (!string.Equals(ii.Path, e.BadgePath, StubRegistry.PathCmp))
+            {
+                holds = false;
+                ii.Path = e.BadgePath;
+                ii.DateModified = DateTime.UtcNow;
+            }
+        }
+        if (holds) return true;
+        try { item.UpdateToRepositoryAsync(MediaBrowser.Controller.Library.ItemUpdateType.ImageUpdate, CancellationToken.None).GetAwaiter().GetResult(); }
+        catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: badge repoint re-apply deferred for {Id}", item.Id); return false; }
+        return false; // re-stamped this round: the next round confirms
+    }
+
+    private static List<StubBadgeManifestEntry> ReadBadgeManifest(string df, string id)
+    {
+        try
+        {
+            var p = StubBadge.ManifestPath(df, id);
+            return File.Exists(p) ? Newtonsoft.Json.JsonConvert.DeserializeObject<List<StubBadgeManifestEntry>>(File.ReadAllText(p)) : null;
+        }
+        catch { return null; }
     }
 
     /// <summary>Put the untouched provider pictures back (rebuilding the file from the stash
@@ -1405,6 +1479,31 @@ public class StubService
         try { if (configurationManager != null) configurationManager.ConfigurationUpdated += OnConfigUpdatedResweep; }
         catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: could not subscribe to ConfigurationUpdated - notice corrections stay event/restart-driven"); }
         try { Reconcile(); } catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: startup reconciliation failed"); }
+        try { SelfHealContainers(); } catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: startup container self-heal failed"); }
+    }
+
+    /// <summary>Startup self-heal: containers (series/season) carry no registry entry, so
+    /// the reconcile never revisits them - their derived indicators (and badge repoint) can
+    /// be stale after an upgrade or an overwritten image row, and no item event is
+    /// guaranteed to fire again (an unchanged re-scrape saves nothing). Re-derive every
+    /// container that owns at least one stubbed episode, OUTSIDE any save pipeline so the
+    /// image repoint sticks like every other startup pass.</summary>
+    private void SelfHealContainers()
+    {
+        var ids = new HashSet<string>();
+        foreach (var e in _registry.Snapshot())
+        {
+            if (e.State != "stubbed") continue;
+            var ep = GetItemById(e.ItemId) as Episode;
+            if (ep == null) continue;
+            if (ep.SeriesId != Guid.Empty) ids.Add(ep.SeriesId.ToString());
+            if (ep.ParentId != Guid.Empty) ids.Add(ep.ParentId.ToString());
+        }
+        foreach (var id in ids)
+        {
+            var c = GetItemById(id);
+            if (c != null) RecomputeContainer(c);
+        }
     }
 
     public PluginConfiguration Cfg => Plugin.Config;

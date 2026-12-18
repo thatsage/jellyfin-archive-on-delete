@@ -7020,6 +7020,73 @@ MediaBrowser.Model.Dto.BaseItemDto Dto(Guid id, Jellyfin.Data.Enums.BaseItemKind
 MediaBrowser.Model.Querying.QueryResult<MediaBrowser.Model.Dto.BaseItemDto> QR(params MediaBrowser.Model.Dto.BaseItemDto[] items) =>
     new MediaBrowser.Model.Querying.QueryResult<MediaBrowser.Model.Dto.BaseItemDto>(0, items.Length, items.ToList());
 
+Test("M25 badge repoint converges after an outer save reverts it (verify + re-stamp, bounded)", () =>
+{
+    var data = Path.Combine(tmpRoot, "m25-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T.mkv"), 400000);
+    var item = MovieFile(pth);
+    byte[] orig;
+    using (var b = new SkiaSharp.SKBitmap(120, 180))
+    {
+        b.Erase(SkiaSharp.SKColors.Blue);
+        using var img = SkiaSharp.SKImage.FromBitmap(b);
+        orig = img.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100).ToArray();
+    }
+    var providerPath = Path.Combine(data, "poster.png");
+    File.WriteAllBytes(providerPath, orig);
+    item.ImageInfos = new[] { new MediaBrowser.Controller.Entities.ItemImageInfo { Path = providerPath, Type = MediaBrowser.Model.Entities.ImageType.Primary, DateModified = DateTime.UtcNow } };
+    var env = MakeEnv(item: item, data: data);
+    Check("M25 archived", env.Svc.StubItemCore(item).ok);
+    var iid = item.Id.ToString();
+    var bp = StubBadge.BadgePathFor(data, iid, "Primary", false);
+    var ii = item.ImageInfos.First(x => x.Type.ToString() == "Primary");
+    Check("M25 repointed to badge at stub time", ii.Path == bp, ii.Path);
+    // outer-save commit reverts the repoint (the live overwrite): row back at the provider path
+    ii.Path = providerPath;
+    Check("M25 overwrite re-stamped in one round", !env.Svc.RebadgeIfOverwritten(item));
+    Check("M25 repoint restored", ii.Path == bp, ii.Path);
+    Check("M25 holds on the confirming round", env.Svc.RebadgeIfOverwritten(item));
+});
+Test("M26 startup self-heal: fully-archived containers get markers + badge repoint WITHOUT an item event (no registry entry for them)", () =>
+{
+    var data = Path.Combine(tmpRoot, "m26-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var series = new FakeSeries(); series.Id = Guid.NewGuid(); series.Name = "Show"; series.Path = showDir;
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.ParentId = series.Id; season.Path = showDir;
+    var spath = Path.Combine(showDir, "S01E01.mkv");
+    WriteStub(spath, "op-m26");
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id; e1.SeriesId = series.Id; e1.Path = spath;
+    byte[] poster;
+    using (var b = new SkiaSharp.SKBitmap(120, 180))
+    {
+        b.Erase(SkiaSharp.SKColors.Blue);
+        using var img = SkiaSharp.SKImage.FromBitmap(b);
+        poster = img.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100).ToArray();
+    }
+    var posterPath = Path.Combine(showDir, "poster.png");
+    File.WriteAllBytes(posterPath, poster);
+    series.ImageInfos = new[] { new MediaBrowser.Controller.Entities.ItemImageInfo { Path = posterPath, Type = MediaBrowser.Model.Entities.ImageType.Primary, DateModified = DateTime.UtcNow } };
+    season.ImageInfos = new[] { new MediaBrowser.Controller.Entities.ItemImageInfo { Path = posterPath, Type = MediaBrowser.Model.Entities.ImageType.Primary, DateModified = DateTime.UtcNow } };
+    var reg = new StubRegistry(data);
+    reg.Put(new StubEntry { ItemId = e1.Id.ToString(), Title = "E1", Path = spath, State = "stubbed", OpId = "op-m26", Kind = "episode", StubbedAt = DateTime.UtcNow.ToString("o") });
+    reg.Save();
+    var children = new List<BaseItem> { e1 };
+    // NO add_ItemUpdated replay and NO post-ctor stub call: the containers must heal on the
+    // constructor's startup passes alone (Reconcile never revisits containers - no registry entry).
+    var env = MakeEnv(item: e1, data: data, reg: reg, libOverride: (m, a) =>
+    {
+        if (m.Name == "add_ItemUpdated") return null;
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (object)new List<BaseItem> { series, season, e1 }.FirstOrDefault(x => x.Id == g) : null;
+        return null;
+    });
+    var sPrimary = season.ImageInfos.First(x => x.Type.ToString() == "Primary").Path;
+    var rPrimary = series.ImageInfos.First(x => x.Type.ToString() == "Primary").Path;
+    Check("M26 season repointed to badge at startup", sPrimary == StubBadge.BadgePathFor(data, season.Id.ToString(), "Primary", false), sPrimary);
+    Check("M26 series repointed to badge at startup", rPrimary == StubBadge.BadgePathFor(data, series.Id.ToString(), "Primary", false), rPrimary);
+    Check("M26 container markers re-derived", File.Exists(CTSidecar(data, season)) && CTHasTag(series));
+});
 Test("DIS1 NextUp/Suggestions rows drop archived episodes (registry source of truth; never refilled)", () =>
 {
     var data = Path.Combine(tmpRoot, "dis1-" + Guid.NewGuid().ToString("N"));
