@@ -68,8 +68,7 @@ Env MakeEnv(bool watched = true, Action<PluginConfiguration> cfg = null, BaseIte
     var lib = MakeProxy(typeof(ILibraryManager), libOverride ?? ((m, a) =>
     {
         // default: one fake library covering the whole test tree (items always live under it)
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         if (item == null) return null;
         if (m.Name == "GetItemList") return new List<BaseItem> { item };
         if (m.Name == "GetItemById") return a[0] is Guid g && g == item.Id && env.Sees(item.Id.ToString()) ? item : null;
@@ -166,6 +165,14 @@ string BigFile(string path, int bytes = 400000)
     var rnd = new Random(7); var arr = new byte[bytes]; rnd.NextBytes(arr);
     File.WriteAllBytes(path, arr);
     return path;
+}
+
+// Locate the plugin's configPage.html by walking up from the test binary (CI + dev tree).
+string FindConfigPage()
+{
+    var d = AppContext.BaseDirectory;
+    for (var i = 0; i < 6 && d != null; i++) { var c = Path.Combine(d, "Configuration", "configPage.html"); if (File.Exists(c)) return File.ReadAllText(c); d = Path.GetDirectoryName(d); }
+    return null;
 }
 
 // ================= core service regressions =================
@@ -1172,8 +1179,7 @@ Test("M17 archive indicators SURVIVE a library refresh (ItemUpdated re-applies; 
     Func<MethodInfo, object[], object> libCap = (m, a) =>
     {
         if (m.Name == "add_ItemUpdated") { captured = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         if (m.Name == "GetItemList") return new List<BaseItem> { item };
         if (m.Name == "GetItemById") return a[0] is Guid g && g == item.Id ? item : null;
         return null;
@@ -1299,8 +1305,7 @@ Test("M21 stale refresh events never re-mark a non-stubbed entry; badge-less str
     Func<MethodInfo, object[], object> libCap = (m, a) =>
     {
         if (m.Name == "add_ItemUpdated") { captured = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         if (m.Name == "GetItemList") return new List<BaseItem> { item };
         if (m.Name == "GetItemById") return a[0] is Guid g && g == item.Id ? item : null;
         return null;
@@ -1475,8 +1480,7 @@ Test("M24 the restore sentence is FIXED self-qualifying text - provider config n
 });
 Test("H16 dashboard save keeps the stored selection when library discovery fails", () =>
 {
-    var d = AppContext.BaseDirectory; string html = null;
-    for (var i = 0; i < 6 && d != null; i++) { var c = Path.Combine(d, "Configuration", "configPage.html"); if (File.Exists(c)) { html = File.ReadAllText(c); break; } d = Path.GetDirectoryName(d); }
+    string html = FindConfigPage();
     Check("H16 page found", html != null);
     Check("H16 sync guarded when discovery failed", html != null && html.Contains("if (!aodLibsOk) return false;"));
     Check("H16 ok flag only on rendered checkboxes", html != null && html.Contains("aodLibsOk = true;"));
@@ -1725,8 +1729,7 @@ Test("SW8 verified purge/unstub push Jellyfin's native library-change notificati
             reasons.Add((ItemUpdateType)a[2]);
             return null;
         }
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         if (it == null) return null;
         if (m.Name == "GetItemList") return new List<BaseItem> { it };
         if (m.Name == "GetItemById") return a[0] is Guid g && g == it.Id ? it : null;
@@ -2227,8 +2230,7 @@ Test("PR11 play on a tombstoned (deleted) title re-requests instead of unstubbin
 
 Test("PR12 config page + plugin surface expose the new setting", () =>
 {
-    var d = AppContext.BaseDirectory; string html = null;
-    for (var i = 0; i < 6 && d != null; i++) { var c = Path.Combine(d, "Configuration", "configPage.html"); if (File.Exists(c)) { html = File.ReadAllText(c); break; } d = Path.GetDirectoryName(d); }
+    string html = FindConfigPage();
     Check("PR12 configPage located", html != null);
     html ??= "";
     Check("PR12 checkbox present", html.Contains("id=\"RestoreOnPlayback\"") && html.Contains("name=\"RestoreOnPlayback\""));
@@ -2506,8 +2508,7 @@ Test("PR21 upgrade keeps saved administrator preferences; missing keys take the 
 
 Test("PR22 config page: provider connection is a first-class, plainly explained section", () =>
 {
-    var d = AppContext.BaseDirectory; string html = null;
-    for (var i = 0; i < 6 && d != null; i++) { var c = Path.Combine(d, "Configuration", "configPage.html"); if (File.Exists(c)) { html = File.ReadAllText(c); break; } d = Path.GetDirectoryName(d); }
+    string html = FindConfigPage();
     html ??= "";
     Check("PR22 play-to-restore checkbox wording kept", html.Contains("Request restoration when playing archived videos"));
     Check("PR22 provider section promoted (not buried)", html.Contains("Connect your provider") && !html.Contains("Restoration integration (optional)"));
@@ -2578,8 +2579,7 @@ Test("PR24 upgrade: saved library preferences survive; older configs get the new
 
 Test("PR25 config page: all-library default + exclusion picker + honest delete/backup wording + conditional restore promise", () =>
 {
-    var d = AppContext.BaseDirectory; string html = null;
-    for (var i = 0; i < 6 && d != null; i++) { var c = Path.Combine(d, "Configuration", "configPage.html"); if (File.Exists(c)) { html = File.ReadAllText(c); break; } d = Path.GetDirectoryName(d); }
+    string html = FindConfigPage();
     html ??= "";
     Check("PR25 exclusion field present", html.Contains("name=\"ExcludedLibraryIds\""));
     Check("PR25 auto-include stated", html.Contains("New libraries are included automatically"));
@@ -2607,8 +2607,7 @@ Test("S1 season delete batches eligible episodes; ambiguous/no-file children ski
     {
         if (m.Name == "GetItemList") return children;
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(c => c.Id == g) : null;
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString());
@@ -2642,8 +2641,7 @@ Test("S10 fully archived season second delete purges stubs + removes entries ent
         if (m.Name == "GetItemList") return children;
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season.Id ? (object)season : children.FirstOrDefault(c => c.Id == g)) : null;
         if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); delOpts.Add((DeleteOptions)a[1]); return null; }
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var http1 = MakeHttpContext(env.Svc, "/Items/" + season.Id, "DELETE", userId: env.User.Id);
@@ -2672,8 +2670,7 @@ Test("S11 already-empty container entry-only delete, not 409", () =>
         if (m.Name == "GetItemList") return new List<BaseItem>();
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g && g == season.Id ? (object)season : null;
         if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); delOpts.Add((DeleteOptions)a[1]); return null; }
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var http = MakeHttpContext(env.Svc, "/Items/" + season.Id, "DELETE", userId: env.User.Id);
@@ -2699,8 +2696,7 @@ Test("S12 mixed container (archived + real episode skipped by safety rule) keeps
         if (m.Name == "GetItemList") return children;
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season.Id ? (object)season : children.FirstOrDefault(c => c.Id == g)) : null;
         if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); return null; }
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var (ok1, _) = env.Svc.StubItemCoreForUser(e1, env.User.Id.ToString());
@@ -2725,8 +2721,7 @@ Test("V110a Folder-container with movie child archives then purge+entry-only rem
         if (m.Name == "GetItemList") return children;
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == folder.Id ? (object)folder : children.FirstOrDefault(c => c.Id == g)) : null;
         if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); return null; }
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var http1 = MakeHttpContext(env.Svc, "/Items/" + folder.Id, "DELETE", apiKey: true);
@@ -2755,8 +2750,7 @@ Test("S14 multi-season series - archive all then purge + entry-only removal", ()
         if (m.Name == "GetItemList") return children;
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == series.Id ? (object)series : children.FirstOrDefault(c => c.Id == g)) : null;
         if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); return null; }
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var h1 = MakeHttpContext(env.Svc, "/Items/" + series.Id, "DELETE", userId: env.User.Id);
@@ -2780,8 +2774,7 @@ Test("S15 direct movie delete - archive then purge + entry-only removal (single-
         if (m.Name == "GetItemList") return new List<BaseItem> { mv };
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g && g == mv.Id ? (object)mv : null;
         if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); delOpts.Add((DeleteOptions)a[1]); return null; }
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var h1 = MakeHttpContext(env.Svc, "/Items/" + mv.Id, "DELETE", userId: env.User.Id);
@@ -2808,8 +2801,7 @@ Test("V110b orphan stub file (library lost the item) - container entry removed, 
         if (m.Name == "GetItemList") return children;
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season.Id ? (object)season : children.FirstOrDefault(c => c.Id == g)) : null;
         if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); return null; }
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var h1 = MakeHttpContext(env.Svc, "/Items/" + season.Id, "DELETE", userId: env.User.Id);
@@ -2835,8 +2827,7 @@ Test("V110c unrelated unknown-extension file inside the deletion target survives
     {
         if (m.Name == "GetItemList") return children;
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season.Id ? (object)season : children.FirstOrDefault(c => c.Id == g)) : null;
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var h1 = MakeHttpContext(env.Svc, "/Items/" + season.Id, "DELETE", userId: env.User.Id);
@@ -2863,8 +2854,7 @@ Test("V110d sidecars survive entry-only removal (no allowlist-driven deletion)",
     {
         if (m.Name == "GetItemList") return children;
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season.Id ? (object)season : children.FirstOrDefault(c => c.Id == g)) : null;
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var h1 = MakeHttpContext(env.Svc, "/Items/" + season.Id, "DELETE", userId: env.User.Id);
@@ -2889,8 +2879,7 @@ Test("S16 media reappearing BETWEEN purge and entry removal survives (entry-only
         // RACE: a restore lands exactly between purge and entry removal - the file reappears
         // while the entry-only delete is being executed. Entry-only delete never touches files.
         if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); BigFile(pth, 400000); return null; }
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var h1 = MakeHttpContext(env.Svc, "/Items/" + mv.Id, "DELETE", userId: env.User.Id);
@@ -2930,8 +2919,7 @@ Test("S19 tombstoned/missing-file retry removes the leftover entry entry-only - 
         if (m.Name == "GetItemList") return new List<BaseItem> { mv };
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g && g == mv.Id ? (object)mv : null;
         if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); delOpts.Add((DeleteOptions)a[1]); return null; }
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var h1 = MakeHttpContext(env.Svc, "/Items/" + mv.Id, "DELETE", userId: env.User.Id);
@@ -2956,8 +2944,7 @@ Test("S20 entry removal failure is reported honestly (500, never a false 204, ne
         if (m.Name == "GetItemList") return new List<BaseItem> { mv };
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g && g == mv.Id ? (object)mv : null;
         if (m.Name == "DeleteItem") throw new InvalidOperationException("db unavailable");
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var h1 = MakeHttpContext(env.Svc, "/Items/" + mv.Id, "DELETE", userId: env.User.Id);
@@ -3003,8 +2990,7 @@ Test("S18 nested container media enumerated recursively - real nested video arch
         if (m.Name == "GetItemList") { if (a.Length > 0 && a[0] is InternalItemsQuery q) queries.Add(q); return children; }
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == folder.Id ? (object)folder : children.FirstOrDefault(c => c.Id == g)) : null;
         if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); return null; }
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var (ok1, _) = env.Svc.StubItemCoreForUser(nestedStub, env.User.Id.ToString());
@@ -3042,8 +3028,7 @@ Test("S21 restored-descendant guard - unit level (probe-based) and through the r
         }
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season.Id ? (object)season : children.FirstOrDefault(c => c.Id == g)) : null;
         if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); return null; }
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     // unit level: probe-based (only CONFIRMED absence counts; uncertain fails closed via the seam)
@@ -3085,8 +3070,7 @@ Test("S25 bulk fully-purged container - container entry removed entry-only (reus
         if (m.Name == "GetItemList") return children;
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season.Id ? (object)season : children.FirstOrDefault(c => c.Id == g)) : null;
         if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); delOpts.Add((DeleteOptions)a[1]); return null; }
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var h1 = MakeHttpContext(env.Svc, "/Items/" + season.Id, "DELETE", userId: env.User.Id);
@@ -3111,8 +3095,7 @@ Test("S26 bulk all-archived selection - every purged item's entry removed entry-
         if (m.Name == "GetItemList") return new List<BaseItem> { m1, m2 };
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g && lib.TryGetValue(g, out var it) ? it : null;
         if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); delOpts.Add((DeleteOptions)a[1]); return null; }
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var h1 = MakeHttpContext(env.Svc, "/Items/", "DELETE", m1.Id + "," + m2.Id, userId: env.User.Id);
@@ -3139,8 +3122,7 @@ Test("S22 bulk tombstoned retry - leftover entry removed entry-only, never nativ
         if (m.Name == "GetItemList") return new List<BaseItem> { mv };
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g && g == mv.Id ? (object)mv : null;
         if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); delOpts.Add((DeleteOptions)a[1]); return null; }
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var (ok1, m1) = env.Svc.StubItemCoreForUser(mv, env.User.Id.ToString());
@@ -3169,8 +3151,7 @@ Test("S23 bulk mixed - regular archives while the tombstoned selection member ge
         if (m.Name == "GetItemList") return new List<BaseItem> { mv1, mv2 };
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g && lib.TryGetValue(g, out var it) ? it : null;
         if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); return null; }
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var (ok1, _) = env.Svc.StubItemCoreForUser(mv1, env.User.Id.ToString());
@@ -3194,8 +3175,7 @@ Test("S24 bulk entry-removal failure reported honestly (200 with details, tombst
         if (m.Name == "GetItemList") return new List<BaseItem> { mv };
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g && g == mv.Id ? (object)mv : null;
         if (m.Name == "DeleteItem") throw new InvalidOperationException("db unavailable");
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var (ok1, _) = env.Svc.StubItemCoreForUser(mv, env.User.Id.ToString());
@@ -3223,8 +3203,7 @@ Test("S27 ClsGone is neutral - a tombstoned/file-gone child does not veto purgin
         if (m.Name == "GetItemList") return children;
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season.Id ? (object)season : children.FirstOrDefault(c => c.Id == g)) : null;
         if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); delOpts.Add((DeleteOptions)a[1]); return null; }
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var (ok1, _) = env.Svc.StubItemCoreForUser(e1, env.User.Id.ToString());
@@ -3250,8 +3229,7 @@ Test("S28 bulk already-empty container - entry removed entry-only, consistent wi
         if (m.Name == "GetItemList") return new List<BaseItem>();
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g && g == season.Id ? (object)season : null;
         if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); delOpts.Add((DeleteOptions)a[1]); return null; }
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var http = MakeHttpContext(env.Svc, "/Items/", "DELETE", season.Id.ToString(), userId: env.User.Id);
@@ -3276,8 +3254,7 @@ Test("S29 bulk fully-tombstoned container - entry removed entry-only, consistent
         if (m.Name == "GetItemList") return children;
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season.Id ? (object)season : children.FirstOrDefault(c => c.Id == g)) : null;
         if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); delOpts.Add((DeleteOptions)a[1]); return null; }
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     // both children: stubbed then purged (files gone, registry tombstoned) - no real files ever written
@@ -3305,8 +3282,7 @@ Test("S30 bulk equivalent of S27 - a gone child does not veto purging; stub+gone
         if (m.Name == "GetItemList") return children;
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season.Id ? (object)season : children.FirstOrDefault(c => c.Id == g)) : null;
         if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); delOpts.Add((DeleteOptions)a[1]); return null; }
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var (ok1, _) = env.Svc.StubItemCoreForUser(e1, env.User.Id.ToString());
@@ -3335,8 +3311,7 @@ Test("S34 container inside an excluded path rides native delete - exclusions alw
         if (m.Name == "GetItemList") return children;
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season.Id ? (object)season : (g == e1.Id ? (object)e1 : null)) : null;
         if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); return null; }
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var env = MakeEnv(item: season, data: data, cfg: c => { c.ExcludedPaths = showDir; }, libOverride: libOverride);
@@ -3395,8 +3370,7 @@ Test("S31 mixed container delete reports honestly - kept already-archived childr
         if (m.Name == "GetItemList") return children;
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season.Id ? (object)season : children.FirstOrDefault(c => c.Id == g)) : null;
         if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); return null; }
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     PutEntry(env.Reg, e2.Id.ToString(), e2.Path, "stubbed", "opS31");
@@ -3419,8 +3393,7 @@ Test("S31 mixed container delete reports honestly - kept already-archived childr
         if (m.Name == "GetItemList") return children2;
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season2.Id ? (object)season2 : children2.FirstOrDefault(c => c.Id == g)) : null;
         if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); return null; }
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var http2 = MakeHttpContext(env2.Svc, "/Items/" + season2.Id, "DELETE", userId: env2.User.Id);
@@ -3444,8 +3417,7 @@ Test("S32 bulk container selection with kept already-archived children reports h
     {
         if (m.Name == "GetItemList") return children;
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season.Id ? (object)season : children.FirstOrDefault(c => c.Id == g)) : null;
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     PutEntry(env.Reg, e2.Id.ToString(), e2.Path, "stubbed", "opS32");
@@ -3522,8 +3494,7 @@ Test("S3 series delete batches all seasons: archive + already-archived + shared-
     {
         if (m.Name == "GetItemList") return children;
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(c => c.Id == g) : null;
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var (arc, alr, pu3, sk3, fl3, pp3) = env.Svc.ArchiveContainer(series, env.User.Id.ToString());
@@ -3566,8 +3537,7 @@ Test("S5 every library excluded -> nothing covered (native delete stays normal)"
 
 Test("S6 dashboard picker guards: no-flip empty allow-list, GUID-case-normalized ids, honest legacy wording", () =>
 {
-    var d = AppContext.BaseDirectory; string html = null;
-    for (var i = 0; i < 6 && d != null; i++) { var c = Path.Combine(d, "Configuration", "configPage.html"); if (File.Exists(c)) { html = File.ReadAllText(c); break; } d = Path.GetDirectoryName(d); }
+    string html = FindConfigPage();
     Check("S6 configPage located", html != null);
     if (html == null) return;
     Check("S6 empty allow-list cannot flip to all", html.Contains("aodLibAllowMode && ids.length === 0") && html.Contains("unchecking all keeps nothing covered"));
@@ -3587,8 +3557,7 @@ Test("S7 batch reuses the authenticated user: unresolvable named identity FAILS 
     {
         if (m.Name == "GetItemList") return children;
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(c => c.Id == g) : null;
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var (a0, al0, pu0, sk0, fl0, pp0) = env.Svc.ArchiveContainer(season, Guid.NewGuid().ToString());
@@ -3616,8 +3585,7 @@ Test("S8 per-child user-scoped access: every child goes through the user-scoped 
         if (m.Name == "GetItemList") return children;
         if (m.Name == "GetItemById") // user-scoped lookup: E2 is NOT accessible to the initiating user
             return a.Length > 0 && a[0] is Guid g && g != e2.Id ? children.FirstOrDefault(c => c.Id == g) : null;
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString());
@@ -3641,8 +3609,7 @@ Test("S9 replaced-but-not-persisted stays honest: batch says persistence pending
     {
         if (m.Name == "GetItemList") return children;
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(c => c.Id == g) : null;
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString());
@@ -3837,8 +3804,7 @@ Test("J5 journal Write quarantines a corrupt existing file instead of overwritin
 });
 Test("H17 dashboard exposes unarchive search toggle + retry button", () =>
 {
-    var d = AppContext.BaseDirectory; string html = null;
-    for (var i = 0; i < 6 && d != null; i++) { var c = Path.Combine(d, "Configuration", "configPage.html"); if (File.Exists(c)) { html = File.ReadAllText(c); break; } d = Path.GetDirectoryName(d); }
+    string html = FindConfigPage();
     Check("H17 page found", html != null);
     Check("H17 TriggerSearchOnUnstub checkbox", html != null && html.Contains("name=\"TriggerSearchOnUnstub\""));
     Check("H17 retry button for awaiting-restoration", html != null && html.Contains("Retry unarchive") && html.Contains("awaiting-restoration"));
@@ -3979,8 +3945,7 @@ Test("Seerr: config defaults + settings page surface", () =>
 {
     var sc = new PluginConfiguration();
     Check("seerr: fully off by default", !sc.SeerrEnabled && sc.SeerrUrl == "" && sc.SeerrApiKey == "");
-    var d = AppContext.BaseDirectory; string html = null;
-    for (var i = 0; i < 6 && d != null; i++) { var c = Path.Combine(d, "Configuration", "configPage.html"); if (File.Exists(c)) { html = File.ReadAllText(c); break; } d = Path.GetDirectoryName(d); }
+    string html = FindConfigPage();
     html ??= "";
     Check("seerr: config page has enable/url/key fields", html.Contains("name=\"SeerrEnabled\"") && html.Contains("name=\"SeerrUrl\"") && html.Contains("name=\"SeerrApiKey\""));
     Check("seerr: page labels the fallback + no credential scraping", html.Contains("Optional media restoration fallback") && html.Contains("Never reads credentials"));
@@ -4419,8 +4384,7 @@ Test("badge163c deferred-cleanup retry is re-entrancy guarded (ItemUpdated fires
     Func<MethodInfo, object[], object> libCap = (m, a) =>
     {
         if (m.Name == "add_ItemUpdated") { captured = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         if (m.Name == "GetItemList") return new List<BaseItem> { movie };
         if (m.Name == "GetItemById") return a[0] is Guid g && g == movie.Id ? movie : null;
         return null;
@@ -4774,8 +4738,7 @@ Test("WD165b season batch archives UNWATCHED episodes by default", () =>
     {
         if (m.Name == "GetItemList") return children;
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(c => c.Id == g) : null;
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString());
@@ -4795,8 +4758,7 @@ Test("WD165c series batch archives UNWATCHED episodes by default", () =>
     {
         if (m.Name == "GetItemList") return children;
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(c => c.Id == g) : null;
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(series, env.User.Id.ToString());
@@ -4827,8 +4789,7 @@ Test("WD165e explicit RequireWatched=true still gates season batches (preference
     {
         if (m.Name == "GetItemList") return children;
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(c => c.Id == g) : null;
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString());
@@ -4855,8 +4816,7 @@ Test("BM166a season all-regular -> archive all", () =>
     {
         if (m.Name == "GetItemList") return children;
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(c => c.Id == g) : null;
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString());
@@ -4880,8 +4840,7 @@ Test("BM166b season mixed (regular + archived) -> archive regular, PRESERVE the 
     {
         if (m.Name == "GetItemList") return children;
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(c => c.Id == g) : null;
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     PutEntry(env.Reg, e2.Id.ToString(), e2.Path, "stubbed", "opB166");
@@ -4906,8 +4865,7 @@ Test("BM166c season all-archived -> purge all eligible stubs (single-container s
     {
         if (m.Name == "GetItemList") return children;
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(c => c.Id == g) : null;
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     PutEntry(env.Reg, e1.Id.ToString(), e1.Path, "stubbed", "opC1");
@@ -4929,8 +4887,7 @@ Test("BM166d bulk mixed -> regular archived, stub KEPT (never purged mid-mixed-b
     WriteStub(mv2.Path, "opD166");
     var e2 = MakeEnv(item: mv1, data: data, libOverride: (m, a) =>
         m.Name == "GetItemList" ? (object)new List<BaseItem> { mv1, mv2 }
-        : m.Name == "GetVirtualFolders" ? (object)new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } }
+        : m.Name == "GetVirtualFolders" ? (object)VFs(data)
         : m.Name == "GetItemById" ? (a.Length > 0 && a[0] is Guid g ? (g == mv1.Id ? mv1 : g == mv2.Id ? mv2 : null) : null) : null);
     PutEntry(e2.Reg, mv2.Id.ToString(), mv2.Path, "stubbed", "opD166");
     var h = MakeHttpContext(e2.Svc, "/Items", "DELETE", queryIds: mv1.Id + "," + mv2.Id, userId: e2.User.Id);
@@ -4948,8 +4905,7 @@ Test("BM166e bulk all-archived -> purge all eligible (clean 204)", () =>
     var mv2 = MovieFile(Path.Combine(data, "m2.mkv"), "M2"); WriteStub(mv2.Path, "opE2");
     var e2 = MakeEnv(item: mv1, data: data, libOverride: (m, a) =>
         m.Name == "GetItemList" ? (object)new List<BaseItem> { mv1, mv2 }
-        : m.Name == "GetVirtualFolders" ? (object)new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } }
+        : m.Name == "GetVirtualFolders" ? (object)VFs(data)
         : m.Name == "GetItemById" ? (a.Length > 0 && a[0] is Guid g ? (g == mv1.Id ? mv1 : g == mv2.Id ? mv2 : null) : null) : null);
     PutEntry(e2.Reg, mv1.Id.ToString(), mv1.Path, "stubbed", "opE1");
     PutEntry(e2.Reg, mv2.Id.ToString(), mv2.Path, "stubbed", "opE2");
@@ -4968,8 +4924,7 @@ Test("BM166f bulk all-regular -> archive all (clean 204)", () =>
     var mv2 = MovieFile(BigFile(Path.Combine(data, "m2.mkv"), 400000), "M2");
     var e2 = MakeEnv(item: mv1, data: data, libOverride: (m, a) =>
         m.Name == "GetItemList" ? (object)new List<BaseItem> { mv1, mv2 }
-        : m.Name == "GetVirtualFolders" ? (object)new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } }
+        : m.Name == "GetVirtualFolders" ? (object)VFs(data)
         : m.Name == "GetItemById" ? (a.Length > 0 && a[0] is Guid g ? (g == mv1.Id ? mv1 : g == mv2.Id ? mv2 : null) : null) : null);
     var h = MakeHttpContext(e2.Svc, "/Items", "DELETE", queryIds: mv1.Id + "," + mv2.Id, userId: e2.User.Id);
     var res = RunBulk(e2.Svc, h, new[] { mv1.Id.ToString(), mv2.Id.ToString() });
@@ -4987,8 +4942,7 @@ Test("BM166g all-archived selection + unauthorized item -> eligible purged, unau
     mv2.CanDeleteResult = false; // the caller could NOT natively delete mv2
     var e2 = MakeEnv(item: mv1, data: data, libOverride: (m, a) =>
         m.Name == "GetItemList" ? (object)new List<BaseItem> { mv1, mv2 }
-        : m.Name == "GetVirtualFolders" ? (object)new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } }
+        : m.Name == "GetVirtualFolders" ? (object)VFs(data)
         : m.Name == "GetItemById" ? (a.Length > 0 && a[0] is Guid g ? (g == mv1.Id ? mv1 : g == mv2.Id ? mv2 : null) : null) : null);
     PutEntry(e2.Reg, mv1.Id.ToString(), mv1.Path, "stubbed", "opG1");
     PutEntry(e2.Reg, mv2.Id.ToString(), mv2.Path, "stubbed", "opG2");
@@ -5007,8 +4961,7 @@ Test("BM166h selection with a RESTORED file -> it counts as regular (archive), s
     var mv2 = MovieFile(Path.Combine(data, "m2.mkv"), "M2"); WriteStub(mv2.Path, "opH2");
     var e2 = MakeEnv(item: mv1, data: data, libOverride: (m, a) =>
         m.Name == "GetItemList" ? (object)new List<BaseItem> { mv1, mv2 }
-        : m.Name == "GetVirtualFolders" ? (object)new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } }
+        : m.Name == "GetVirtualFolders" ? (object)VFs(data)
         : m.Name == "GetItemById" ? (a.Length > 0 && a[0] is Guid g ? (g == mv1.Id ? mv1 : g == mv2.Id ? mv2 : null) : null) : null);
     PutEntry(e2.Reg, mv1.Id.ToString(), mv1.Path, "awaiting-restoration", "opH1");
     PutEntry(e2.Reg, mv2.Id.ToString(), mv2.Path, "stubbed", "opH2");
@@ -5092,8 +5045,7 @@ void SeerrEpFactory(StubService svc, string tvJson, Func<System.Net.Http.HttpReq
         {
             if (m.Name == "GetItemList") return new List<BaseItem> { ep }; // the item-type-filtered wrapper (UnstubItem resolves opItem through it)
             if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == ep.Id ? (BaseItem)ep : g == seasonItem.Id ? seasonItem : g == series.Id ? series : null) : null;
-            if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-            { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+            if (m.Name == "GetVirtualFolders") return VFs(data);
             return null;
         });
     return (env, ep, reg, pth);
@@ -5335,8 +5287,7 @@ Test("SR169b Seerr identity persisted before removal - the season retry works af
         {
             if (m.Name == "GetItemList") return gone ? new List<BaseItem>() : new List<BaseItem> { ep };
             if (m.Name == "GetItemById") return (!gone && a.Length > 0 && a[0] is Guid g) ? (g == ep.Id ? (BaseItem)ep : g == seasonItem.Id ? seasonItem : g == series.Id ? series : null) : null;
-            if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-            { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+            if (m.Name == "GetVirtualFolders") return VFs(data);
             return null;
         });
     var bodies = new List<string>(); var posts = new List<string>();
@@ -5362,8 +5313,7 @@ Test("SR169c movie identity persisted before removal - the retry re-requests the
         libOverride: (m, a) =>
         {
             if (m.Name == "GetItemList") return gone ? new List<BaseItem>() : new List<BaseItem> { mv };
-            if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-            { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+            if (m.Name == "GetVirtualFolders") return VFs(data);
             if (m.Name == "GetItemById") return (!gone && a.Length > 0 && a[0] is Guid g && g == mv.Id) ? (BaseItem)mv : null;
             return null;
         });
@@ -5402,8 +5352,7 @@ Test("SR169d tombstone Reacquire uses the agreed Seerr fallback (episode season 
         libOverride: (m, a) =>
         {
             if (m.Name == "GetItemList") return gone2 ? new List<BaseItem>() : new List<BaseItem> { mv };
-            if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-            { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+            if (m.Name == "GetVirtualFolders") return VFs(data);
             if (m.Name == "GetItemById") return (!gone2 && a.Length > 0 && a[0] is Guid g && g == mv.Id) ? (BaseItem)mv : null;
             return null;
         });
@@ -5441,8 +5390,7 @@ Test("SR169e the shared-file verdict is FRESH - a stale 'not shared' copy never 
         {
             if (m.Name == "GetItemList") return new List<BaseItem> { ep, ep2 }; // the library sees TWO items on the file - the registry copy says nothing
             if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == ep.Id ? (BaseItem)ep : g == seasonItem.Id ? seasonItem : g == series.Id ? series : null) : null;
-            if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-            { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+            if (m.Name == "GetVirtualFolders") return VFs(data);
             return null;
         });
     var bodies = new List<string>(); var posts = new List<string>();
@@ -5468,8 +5416,7 @@ Test("SR169f a vouched stub the user cannot delete is never purged by a containe
     {
         if (m.Name == "GetItemList") return children;
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(c => c.Id == g) : null;
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     PutEntry(env.Reg, e1.Id.ToString(), e1.Path, "stubbed", "opAF1");
@@ -5518,8 +5465,7 @@ Test("SR169h protected regular videos veto purge-only mode - container + bulk ke
     {
         if (m.Name == "GetItemList") return children;
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(c => c.Id == g) : null;
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     PutEntry(env.Reg, e1.Id.ToString(), e1.Path, "stubbed", "opMX1");
@@ -5563,8 +5509,7 @@ Test("SR169i same-file dedupe inside an all-archived container is NOT a mixed se
     {
         if (m.Name == "GetItemList") return children;
         if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(c => c.Id == g) : null;
-        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+        if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
     PutEntry(env.Reg, e1.Id.ToString(), pth, "stubbed", "opDP");
@@ -5600,8 +5545,7 @@ Test("SR170a Unarchive re-marks Sonarr after the Jellyfin item drops (no file re
     var env = MakeEnv(item: ep, data: data, reg: reg, cfg: c => { c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; },
         libOverride: (m, a) =>
         {
-            if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-            { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
+            if (m.Name == "GetVirtualFolders") return VFs(data);
             if (gone) return m.Name == "GetItemList" ? (object)new List<BaseItem>() : null; // the item is GONE
             if (m.Name == "GetItemList") return new List<BaseItem> { ep };
             if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == ep.Id ? (BaseItem)ep : g == seasonItem.Id ? seasonItem : g == series.Id ? series : null) : null;
@@ -5636,8 +5580,7 @@ Test("SR170b contradicted or unparseable recorded identity fails closed (item go
     reg.Save();
     var folder = showDir.Replace('\\', '/');
     var env = MakeEnv(data: data, reg: reg, cfg: c => { c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; },
-        libOverride: (m, a) => m.Name == "GetVirtualFolders" ? (object)new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } } : null); // item never resolves: gone
+        libOverride: (m, a) => m.Name == "GetVirtualFolders" ? (object)VFs(data) : null); // item never resolves: gone
     var puts = new List<string>();
     env.Svc.Sender = req =>
     {
@@ -5667,8 +5610,7 @@ Test("SR170c tombstone Reacquire succeeds after the item drops (recorded identit
     reg.Save();
     var folder = showDir.Replace('\\', '/');
     var env = MakeEnv(data: data, reg: reg, cfg: c => { c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; },
-        libOverride: (m, a) => m.Name == "GetVirtualFolders" ? (object)new List<MediaBrowser.Model.Entities.VirtualFolderInfo>
-        { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } } : null);
+        libOverride: (m, a) => m.Name == "GetVirtualFolders" ? (object)VFs(data) : null);
     var puts = new List<string>();
     env.Svc.Sender = req =>
     {
@@ -5720,8 +5662,7 @@ Test("SR170d a FAILED Sonarr lookup is never a verified non-shared verdict (fail
 
 Test("H17 settings page API base survives reverse-proxy base paths", () =>
 {
-    var d = AppContext.BaseDirectory; string html = null;
-    for (var i = 0; i < 6 && d != null; i++) { var c = Path.Combine(d, "Configuration", "configPage.html"); if (File.Exists(c)) { html = File.ReadAllText(c); break; } d = Path.GetDirectoryName(d); }
+    string html = FindConfigPage();
     Check("H17 page found", html != null);
     Check("H17 no bare origin+root API", html != null && !html.Contains("var API = location.origin + '/';"));
     Check("H17 anchors on the web app /web/ segment", html != null && html.Contains("indexOf('/web/')"));
@@ -7157,8 +7098,7 @@ Test("DIS7 series-scoped NextUp (?seriesId=) is exempt; global NextUp still filt
 
 Test("DIS6 settings page exposes the new option", () =>
 {
-    var d = AppContext.BaseDirectory; string html = null;
-    for (var i = 0; i < 6 && d != null; i++) { var c = Path.Combine(d, "Configuration", "configPage.html"); if (File.Exists(c)) { html = File.ReadAllText(c); break; } d = Path.GetDirectoryName(d); }
+    string html = FindConfigPage();
     html ??= "";
     Check("DIS6 HideArchivedFromSuggestions field present", html.Contains("name=\"HideArchivedFromSuggestions\""));
     Check("DIS6 default-on wording present", html.Contains("Hide archived content from recommendations and home-screen suggestions"));
