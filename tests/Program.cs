@@ -41,6 +41,15 @@ object MakeProxy(Type iface, Func<MethodInfo, object[], object> fn)
     return p;
 }
 ILogger<T> LoggerFor<T>() => (ILogger<T>)MakeProxy(typeof(ILogger<>).MakeGenericType(typeof(T)), (m, a) => m.Name == "IsEnabled" ? (object)false : null);
+// Captures warning+ logs into sink (joined state/args) - lets tests assert that a
+// swallowed provider failure SURFACED instead of passing silently.
+ILogger<T> WarnLogger<T>(List<string> sink) => (ILogger<T>)MakeProxy(typeof(ILogger<>).MakeGenericType(typeof(T)), (m, a) =>
+{
+    if (m.Name == "Log" && a is object[] args && args.Length > 0
+        && args[0] is Microsoft.Extensions.Logging.LogLevel lv && lv >= Microsoft.Extensions.Logging.LogLevel.Warning)
+        sink.Add(string.Join(" | ", args.Skip(1).Select(x => x?.ToString() ?? "")));
+    return m.Name == "IsEnabled" ? (object)false : null;
+});
 
 
 
@@ -1613,6 +1622,36 @@ Test("R17 two movies claiming one folder: no provider link (archive ok)", () =>
     Check("R17 archive ok", r.ok, r.message);
     var ent = env.Reg.FindByItem(item.Id.ToString());
     Check("R17 no movie link on ambiguity", ent != null && ent.RadarrMovieId == null);
+});
+Test("R18 Radarr unmonitor failure surfaces a warning; archive and identity survive; ONE attempt", () =>
+{
+    // fix-4 regression (XD1-XD5 pattern): a failing unmonitor PUT used to be swallowed
+    // silently - the archive succeeded, the title silently stayed monitored, and the
+    // operator never heard. Now the error is captured and logged (Sonarr parity).
+    var data = Path.Combine(tmpRoot, "r18-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T", "Heat.mkv"), 400000);
+    var item = MovieFile(pth, "Heat");
+    var folder = Path.Combine(data, "T").Replace('\\', '/');
+    var file = Path.Combine(data, "T", "Heat.mkv").Replace('\\', '/');
+    var warns = new List<string>();
+    var puts = 0;
+    var env = MakeEnv(item: item, data: data,
+        cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; },
+        svcFactory: (lib, ud, users, reg, sess, _) => new StubService(lib, ud, users, reg, sess, WarnLogger<StubService>(warns)));
+    env.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        if (m == "GET" && q.StartsWith("/api/v3/movie?"))
+            return ArrOk("[{\"id\":8,\"title\":\"Heat\",\"path\":\"" + folder + "\",\"movieFile\":{\"path\":\"" + file + "\"}}]");
+        if (m == "GET" && q.StartsWith("/api/v3/movie/8")) return ArrOk("{\"id\":8,\"title\":\"Heat\",\"monitored\":true}");
+        if (m == "PUT") { puts++; return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.InternalServerError) { Content = new System.Net.Http.StringContent("{}") }; }
+        return ArrOk("[]");
+    };
+    var r = env.Svc.StubItemCore(item);
+    Check("R18 archive ok despite provider failure", r.ok, r.message);
+    Check("R18 identity still recorded", env.Reg.FindByItem(item.Id.ToString())?.RadarrMovieId == 8);
+    Check("R18 exactly one unmonitor attempt (no retry loop)", puts == 1, "puts=" + puts);
+    Check("R18 warning surfaced, not swallowed", warns.Any(w => w.Contains("Radarr unmonitor failed") && w.Contains("Heat")), string.Join(" || ", warns));
 });
 // ---- restore & maintenance regressions ----
 Test("SW1 missing state: Unstub refuses honestly with guidance, state untouched", () =>

@@ -3400,7 +3400,11 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
                 entry.RadarrMovieId = rid; // mirror the resolved id into THIS call's copy: the Seerr
                 // advise-skip reads it right after the sync. Local only - the registry write
                 // already went through Mutate; this copy is never written back.
-                if (Cfg.UnmonitorOnStub) UpdateRadarrMonitored(entry, false, rid);
+                if (Cfg.UnmonitorOnStub)
+                {
+                    var rerr = UpdateRadarrMonitored(entry, false, rid);
+                    if (rerr != null) _log.LogWarning("Archive on Delete: Radarr unmonitor failed for {Title}: {Err} (archive itself succeeded)", entry.Title, rerr);
+                }
             }
             AdviseSeerrIfEnabled(entry, item);
         }
