@@ -44,6 +44,23 @@ public class StubEntry
     /// the in-memory metadata already looks right.</summary>
     public bool ApplyPending { get; set; }
 
+    // ---- native-identity snapshot (archive fulfillment) ----
+    // All four are OPTIONAL: a record without them carries no identity evidence and is never
+    // matched by fulfillment (legacy entries stay untouched). Populated once, at stub time.
+    /// <summary>Provider-id snapshot at archive time (Tmdb/Imdb/...): exact-key identity for
+    /// renamed restorations. Null/empty = no evidence.</summary>
+    public Dictionary<string, string> IdentityProviderIds { get; set; }
+    /// <summary>Normalized physical root of the item's library at archive time: the scope key
+    /// (a replacement must live in the SAME library). Empty = unresolved = never matched.</summary>
+    public string IdentityLibraryRoot { get; set; }
+    /// <summary>Episodes: SeriesPresentationUniqueKey ({seriesImdb}-{libraryItemId}) - resolver-
+    /// level series identity, stable across renames and item recreation.</summary>
+    public string IdentitySeriesPuk { get; set; }
+    /// <summary>Episodes: season / episode numbers (resolver-level, from the filename or the
+    /// parent chain) - part of the exact identity together with IdentitySeriesPuk.</summary>
+    public int? IdentitySeason { get; set; }
+    public int? IdentityEpisode { get; set; }
+
     public StubEntry ShallowCopy() => (StubEntry)base.MemberwiseClone();
 }
 
@@ -205,6 +222,15 @@ public class StubRegistry
     public void RemoveForPath(string path)
     {
         lock (_lock) _entries.RemoveAll(e => string.Equals(e.Path, path, PathCmp));
+    }
+
+    /// <summary>Retire exactly one record by item id (archive fulfilment). True when a
+    /// record was removed. Only ever called with a verified identity match - never a sweep.</summary>
+    public bool Remove(string itemId)
+    {
+        var norm = NormId(itemId);
+        if (norm.Length == 0) return false;
+        lock (_lock) return _entries.RemoveAll(e => NormId(e.ItemId) == norm) > 0;
     }
 
     /// <summary>Read-only snapshot of every entry (under the lock): safe for sweeps

@@ -529,6 +529,12 @@ public class StubService
             var entry = _registry.FindByItem(item.Id.ToString());
             if (entry == null)
             {
+                // Archive fulfilment: a brand-new item carrying the exact native identity of
+                // an obsolete archive record (renamed restoration / independent replacement)
+                // retires it. Runs BEFORE the ancestor recompute so a Case-B stub removal is
+                // already reflected when the container status is re-derived.
+                try { TryFulfillFromItem(item); }
+                catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: fulfilment check on item-added skipped"); }
                 // Brand-new title, no archive history - but a new episode/season under a
                 // marked container breaks its fully-archived status: recompute ancestors.
                 if (item is Episode or Season)
@@ -598,6 +604,230 @@ public class StubService
         finally { System.Threading.Monitor.Exit(lk); }
     }
 
+    // ---------- archive fulfilment (renamed restorations / redundant archives) ----------
+
+    /// <summary>States a fulfilment match may retire. "deleted" (intentional purge
+    /// tombstone), "restored", "stubbing" and "aborted" are NEVER fulfilled - the record
+    /// stays exactly as it is.</summary>
+    private static readonly string[] FulfillableStates = { "stubbed", "missing", "awaiting-restoration", "re-requested" };
+
+    private static bool IsFulfillable(string state) => Array.IndexOf(FulfillableStates, state) >= 0;
+
+    /// <summary>Provider-id snapshot: non-empty values only, null when nothing remains
+    /// (no evidence). Case-insensitive keys - Jellyfin's provider ids are case-stable.</summary>
+    private static Dictionary<string, string> SnapshotProviderIds(IDictionary<string, string> src)
+    {
+        if (src == null) return null;
+        var d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in src) if (!string.IsNullOrWhiteSpace(kv.Value)) d[kv.Key] = kv.Value;
+        return d.Count > 0 ? d : null;
+    }
+
+    /// <summary>Resolver-level series identity of an episode: the property the scanner
+    /// fills, falling back to the on-demand resolver (rare). Null = no evidence.</summary>
+    private static string SeriesPukOf(Episode ep)
+    {
+        try { return !string.IsNullOrEmpty(ep.SeriesPresentationUniqueKey) ? ep.SeriesPresentationUniqueKey : ep.FindSeriesPresentationUniqueKey(); }
+        catch { return null; }
+    }
+
+    /// <summary>Physical root of the item's library (the first covered-library root that
+    /// contains the item's folder), normalized - the fulfilment scope key. "" = unresolved:
+    /// an entry with an empty root is never matched, and an item whose root cannot be
+    /// resolved matches nothing (fail closed).</summary>
+    private string LibraryRootOf(BaseItem item)
+    {
+        try
+        {
+            var itemPath = (item.ContainingFolderPath ?? (string.IsNullOrEmpty(item.Path) ? "" : Path.GetDirectoryName(item.Path))) ?? "";
+            if (itemPath.Length == 0) return "";
+            var norm = NormalizePath(itemPath);
+            var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            var (roots, allResolved, _) = ResolveLibraryRoots(EnabledLibraryIdList());
+            if (!allResolved) return "";
+            foreach (var root in roots)
+                if (norm.Equals(root, cmp) || norm.StartsWith(root + "/", cmp)) return root;
+            return "";
+        }
+        catch { return ""; }
+    }
+
+    /// <summary>Exact provider-id evidence: at least one shared key with an equal value,
+    /// and NO conflicting key (a key present on both sides with different values is a
+    /// different title - never a match). An empty snapshot never matches.</summary>
+    private static bool ProviderIdentityMatch(StubEntry e, BaseItem item)
+    {
+        if (e.IdentityProviderIds == null || e.IdentityProviderIds.Count == 0) return false;
+        var cur = item.ProviderIds;
+        foreach (var kv in e.IdentityProviderIds)
+        {
+            if (cur != null && cur.TryGetValue(kv.Key, out var v) && !string.Equals(v, kv.Value, StringComparison.Ordinal)) return false; // conflict
+        }
+        return e.IdentityProviderIds.Any(kv => cur != null && cur.TryGetValue(kv.Key, out var v2) && string.Equals(v2, kv.Value, StringComparison.Ordinal));
+    }
+
+    private static bool ProviderConflict(IDictionary<string, string> snap, IDictionary<string, string> cur)
+    {
+        if (snap == null || cur == null) return false;
+        foreach (var kv in snap)
+            if (cur.TryGetValue(kv.Key, out var v) && !string.Equals(v, kv.Value, StringComparison.Ordinal)) return true;
+        return false;
+    }
+
+    /// <summary>Exact native-metadata identity check between an entry's snapshot and a
+    /// candidate item. Episodes: resolver-level series identity (SeriesPresentationUniqueKey)
+    /// + season/episode numbers must agree exactly; provider ids may only corroborate (a
+    /// conflict vetoes). Everything else: provider-id evidence is required. Pure in-memory -
+    /// no file system, no library enumeration (the library-root equality is checked by the
+    /// caller, which alone pays for the config resolution).</summary>
+    private static bool IdentityEvidence(StubEntry e, BaseItem item)
+    {
+        if (item is Episode ep)
+        {
+            if (string.IsNullOrEmpty(e.IdentitySeriesPuk)) return false;
+            if (!string.Equals(ep.SeriesPresentationUniqueKey, e.IdentitySeriesPuk, StringComparison.Ordinal)) return false;
+            if (ep.ParentIndexNumber == null || ep.IndexNumber == null) return false;
+            if (e.IdentitySeason != ep.ParentIndexNumber || e.IdentityEpisode != ep.IndexNumber) return false;
+            return !ProviderConflict(e.IdentityProviderIds, item.ProviderIds);
+        }
+        return ProviderIdentityMatch(e, item);
+    }
+
+    /// <summary>Archive fulfilment, event-driven: a brand-new library item (no registry
+    /// entry of its own) that carries the EXACT native identity of an obsolete archive
+    /// record - same library, same provider ids (or series identity + episode numbers) -
+    /// retires that record. Covers renamed restorations (the replacement lives under a new
+    /// name) and independent replacements next to a surviving stub. Never a provider
+    /// request, never a search, never a library enumeration: the candidate scan is an
+    /// in-memory registry filter, the guards and the file evidence are checked only for
+    /// the rare candidate. Ambiguous matches, conflicting identities, grouped multi-version
+    /// siblings, uncertain storage and identity-less legacy records are all left alone
+    /// (one documented exception: a verified plugin stub at the recorded path - see
+    /// TryFulfill).</summary>
+    private bool TryFulfillFromItem(BaseItem item)
+    {
+        if (_registry.CorruptionDetected) return false;
+        if (!(item is Video)) return false; // movies, episodes, home videos - never containers or other media
+        var all = _registry.All();
+        var candidates = all.Where(e => IsFulfillable(e.State) && !string.IsNullOrEmpty(e.IdentityLibraryRoot) && IdentityEvidence(e, item)).ToList();
+        if (all.Any(e => !string.IsNullOrEmpty(e.IdentityLibraryRoot)))
+            _log.LogDebug("Archive on Delete: fulfil-check '{Title}' ({Id}) - {Total} records, {Count} candidate(s)", item.Name, item.Id, all.Count, candidates.Count);
+        if (candidates.Count == 0) return false;
+        var root = LibraryRootOf(item); // config resolution only when a candidate exists
+        if (root.Length == 0) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - library root unresolved", item.Name); return false; }
+        var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        candidates = candidates.Where(e => string.Equals(e.IdentityLibraryRoot, root, cmp)).ToList();
+        if (candidates.Count == 0) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - no candidate in library root {Root}", item.Name, root); return false; }
+        if (candidates.Count > 1)
+        {
+            _log.LogDebug("Archive on Delete: '{Title}' matches {Count} archive records - ambiguous, nothing retired", item.Name, candidates.Count);
+            return false;
+        }
+        return TryFulfill(candidates[0], item);
+    }
+
+    /// <summary>The single-candidate fulfilment, under the recorded path's lock with a
+    /// fresh registry reload. File evidence at the RECORDED path decides the case:
+    /// stub gone -> retire the obsolete record (+ defensive stale-item cleanup);
+    /// verified plugin stub still present -> remove the stub (file + entry-only library
+    /// delete) and retire; a real file back at the path -> the exact-path restoration flow
+    /// owns it, never touched here. Every failure keeps the record for a later event.</summary>
+    private bool TryFulfill(StubEntry entry, BaseItem item)
+    {
+        var lk = StubRegistry.PathLock(entry.Path);
+        if (!System.Threading.Monitor.TryEnter(lk)) { _log.LogDebug("Archive on Delete: fulfilment deferred - {Path} is busy", entry.Path); return false; } // an active op owns this path - a later event retries
+        try
+        {
+            var live = _registry.FindByItem(entry.ItemId); // reload under lock - never act through a stale snapshot
+            if (live == null || !IsFulfillable(live.State)) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - record gone or state {State}", entry.Title, live?.State); return false; }
+            if (string.IsNullOrEmpty(live.IdentityLibraryRoot)) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - no library identity", entry.Title); return false; }
+            var root = LibraryRootOf(item);
+            var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (root.Length == 0 || !string.Equals(root, live.IdentityLibraryRoot, cmp)) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - root mismatch ({Root} vs {Lib})", entry.Title, root, live.IdentityLibraryRoot); return false; }
+            if (!IdentityEvidence(live, item)) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - identity evidence mismatch", entry.Title); return false; }
+
+            // The replacement must be a DEFINITELY real file at a DIFFERENT path.
+            if (string.IsNullOrEmpty(item.Path) || string.Equals(item.Path, live.Path, StubRegistry.PathCmp)) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - replacement missing or at the recorded path", entry.Title); return false; }
+            if (!File.Exists(item.Path)) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - replacement file vanished", entry.Title); return false; }
+            if (StubFormat.Inspect(item.Path).Kind != StubFormat.Kind.NotStub) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - replacement is not a definitely real file", entry.Title); return false; }
+
+            var pfs = ArchiveFileProbe.Probe(live.Path);
+            if (pfs == ArchiveFileState.Uncertain) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - recorded-path storage uncertain", entry.Title); return false; } // unreachable storage - fail closed
+            var insp = pfs == ArchiveFileState.Exists ? StubFormat.Inspect(live.Path) : null;
+            var oldItem = GetItemById(live.ItemId);
+            // Grouped multi-version items share a presentation key: a sibling version is
+            // not an independent replacement - never guess between them. Exception: when the
+            // recorded path holds THIS plugin's verified stub (header OpId matches), the
+            // record is obsolete by construction and the old item is only the library shell
+            // over that stub - and Jellyfin folds same-episode files into one version group
+            // on its own ("Demoting old primary ... to alternate of new primary ..."), so
+            // the Case-B pairing would otherwise never be able to fulfil. A REAL file at the
+            // recorded path never reaches the guard (the branch below returns first), and a
+            // vanished file keeps the conservative guard (FF7).
+            bool verifiedStub = insp != null
+                && (insp.Kind == StubFormat.Kind.Confirmed || insp.Kind == StubFormat.Kind.Legacy)
+                && (string.IsNullOrEmpty(live.OpId) || string.IsNullOrEmpty(insp.OpId) || string.Equals(live.OpId, insp.OpId, StringComparison.Ordinal));
+            if (oldItem != null && !verifiedStub && !string.IsNullOrEmpty(oldItem.PresentationUniqueKey)
+                && string.Equals(oldItem.PresentationUniqueKey, item.PresentationUniqueKey, StringComparison.OrdinalIgnoreCase))
+            { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - presentation-key sibling (grouped multi-version), skipped", entry.Title); return false; }
+
+            if (pfs == ArchiveFileState.Exists)
+            {
+                if (insp.Kind != StubFormat.Kind.Confirmed && insp.Kind != StubFormat.Kind.Legacy) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - recorded path holds {Kind}, not a plugin stub", entry.Title, insp.Kind); return false; } // real file / ambiguous / unknown: not this flow's case
+                if (!string.IsNullOrEmpty(live.OpId) && !string.IsNullOrEmpty(insp.OpId) && !string.Equals(live.OpId, insp.OpId, StringComparison.Ordinal)) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - stub header does not match the record", entry.Title); return false; } // not our stub
+                // Stub present alongside an independent replacement: remove ONLY the verified plugin stub.
+                try { File.Delete(live.Path); }
+                catch (Exception ex)
+                {
+                    _log.LogError(ex, "Archive on Delete: fulfilment could not remove the stub at {Path} - record kept", live.Path);
+                    return false;
+                }
+                if (oldItem != null)
+                {
+                    try { _library.DeleteItem(oldItem, EntryOnlyDelete); } // entry-only: the file is already gone
+                    catch (Exception ex)
+                    {
+                        _log.LogError(ex, "Archive on Delete: fulfilment could not remove the stale library entry for {Path} - record kept (the next scan cleans the entry; the retry retires the record)", live.Path);
+                        return false;
+                    }
+                }
+                RetireRecord(live, item, "renamed restoration fulfilled (stub removed)");
+                return true;
+            }
+
+            // VerifiedMissing: the obsolete record is retired; a lingering stale item is
+            // removed entry-only (defensive - the scan normally already dropped it).
+            if (oldItem != null)
+            {
+                try { _library.DeleteItem(oldItem, EntryOnlyDelete); }
+                catch (Exception ex)
+                {
+                    _log.LogError(ex, "Archive on Delete: fulfilment stale-item cleanup failed for {Path} - record kept", live.Path);
+                    return false;
+                }
+            }
+            RetireRecord(live, item, "renamed restoration fulfilled");
+            return true;
+        }
+        finally { System.Threading.Monitor.Exit(lk); }
+    }
+
+    /// <summary>Retire a fulfilled record: badge stash cleanup, registry removal, honest
+    /// persistence reporting. The replacement item keeps everything native (watch history
+    /// included - Jellyfin carries it over itself); no metadata is touched, ever.</summary>
+    private void RetireRecord(StubEntry live, BaseItem item, string reason)
+    {
+        TryDeleteBadgeStash(live.ItemId);
+        if (!_registry.Remove(live.ItemId))
+            _log.LogWarning("Archive on Delete: fulfilment of '{Title}' found no record to retire - nothing persisted", live.Title);
+        else if (!_registry.Save())
+            _log.LogError("Archive on Delete: fulfilment of '{Title}' changed library state but the registry save FAILED - a restart reconciles from the file evidence", live.Title);
+        else
+            _log.LogInformation("Archive on Delete: {Title} - {Reason}; obsolete archive record retired", live.Title, reason);
+        try { NotifyLibraryChanged(item); }
+        catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: library-change notification failed after fulfilment of {Title}", live.Title); }
+    }
+
     private void OnItemUpdatedForBadge(object sender, ItemChangeEventArgs e)
     {
         try
@@ -613,6 +843,14 @@ public class StubService
             if (entry != null && TryDetectRestore(item, entry)) return; // restored from file evidence - never re-apply markers
             if (entry == null || entry.State != "stubbed")
             {
+                // Archive fulfilment on the post-scrape update: the replacement item only
+                // grows its provider ids / series identity AFTER the metadata resolvers run,
+                // so the add event often cannot match yet - this update is the retry.
+                if (entry == null)
+                {
+                    try { TryFulfillFromItem(item); }
+                    catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: fulfilment check on item-update skipped"); }
+                }
                 // Deferred-cleanup retry - a restore whose metadata
                 // persistence was deferred left markers/badge stash pending; the next
                 // item update retries the strip until it sticks. The manifest is NOT
@@ -1954,19 +2192,28 @@ public class StubService
             if (!FileIdentityUnchanged(path, size, head)) return (false, "File changed during validation - aborting");
 
             var staged = path + ".aod-" + opId + ".tmp";
+            var epSnap = item as Episode;
             var entry = new StubEntry
             {
                 ItemId = item.Id.ToString(),
                 Title = item.Name,
                 Path = path,
                 Kind = kind,
-                SeriesName = (item as Episode)?.SeriesName,
-                EpisodeText = EpisodeTextOf(item as Episode),
+                SeriesName = epSnap?.SeriesName,
+                EpisodeText = EpisodeTextOf(epSnap),
                 OriginalSize = size,
                 OpId = opId,
                 FormatVersion = StubFormat.CurrentVersion,
                 State = "stubbing",
-                StubbedAt = DateTime.UtcNow.ToString("o")
+                StubbedAt = DateTime.UtcNow.ToString("o"),
+                // Native-identity snapshot (archive fulfilment): captured ONCE here, from the
+                // item's own scraped metadata + resolved library scope. Empty/absent = no
+                // evidence = the record is never identity-matched (legacy entries included).
+                IdentityProviderIds = SnapshotProviderIds(item.ProviderIds),
+                IdentityLibraryRoot = LibraryRootOf(item),
+                IdentitySeriesPuk = epSnap == null ? null : SeriesPukOf(epSnap),
+                IdentitySeason = epSnap?.ParentIndexNumber,
+                IdentityEpisode = epSnap?.IndexNumber
             };
             var (who, last) = WatchState(item);
             entry.WatchedBy = string.Join(", ", who);

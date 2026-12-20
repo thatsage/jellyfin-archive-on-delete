@@ -60,6 +60,7 @@ Archived titles keep their metadata and watch history. The item page shows a fix
 - **Play to request:** a configured provider re-acquires the title (Radarr movies, Sonarr TV/anime; Seerr optional fallback). With no provider configured, Play cannot re-acquire - but it still restores from file evidence when the real file is already back (see manual restore).
 - **Conservative by default:** the provider match is re-verified live; unknown or ambiguous matches are refused rather than guessed. Repeated plays do not create duplicate requests.
 - **Manual restore:** dropping the real file back at the recorded path is detected automatically - detection depends on Jellyfin emitting item events during library scans (no polling, no background task). Pressing Play restores immediately from the same file evidence - no provider integration needed - when "Request restoration when playing archived videos" is enabled; the dashboard also reconciles when opened.
+- **Renamed or duplicated replacement:** when the same title comes back under a different file name - or as an independent file next to a surviving stub - the plugin recognises it by native library metadata identity (same library, same provider ids; for episodes: same series identity and episode numbers) and retires the obsolete archive record, removing only a verified plugin stub. The replacement itself is never touched and no provider call is made; ambiguous, conflicting and identity-less matches are left alone, and genuine version groupings are never guessed between - a verified plugin stub at the recorded path is the sole exception, removed even when Jellyfin itself folds the pair into one version group.
 - Playback stays unavailable until the real file is back.
 
 ## Configuration
@@ -73,7 +74,7 @@ Dashboard → Plugins → **Archive on Delete**. Settings persist across restart
 | Only archive watched titles | Off |
 | Request restoration when playing archived videos | On |
 | Show an ARCHIVED badge on pictures | On (cosmetic; tag and notice still apply) |
-| Hide archived content from recommendations and home-screen suggestions | On (browsing, search, favorites and collections untouched; rows may come back shorter) |
+| Hide archived content from recommendations, home-screen suggestions and the Latest rows | On (browsing, search, favorites and collections untouched; rows may come back shorter) |
 | Radarr / Sonarr / Seerr (URL + API key) | Off until configured |
 | Advanced: stub size, auto-stub age, path exclusions, marker text, re-monitor/search on unarchive | Conservative defaults |
 

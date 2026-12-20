@@ -7359,6 +7359,329 @@ Test("DIS6 settings page exposes the new option", () =>
     Check("DIS6 default-on wording present", html.Contains("Hide archived content from recommendations and home-screen suggestions"));
 });
 
+// ================= archive fulfilment (renamed restorations / redundant archives) =================
+
+StubEntry OnlyEntry(StubRegistry reg) => reg.Snapshot().Single();
+
+Test("FF1 stub captures the native-identity snapshot (provider ids, library root; episode SPUK + S/E)", () =>
+{
+    var data = Path.Combine(tmpRoot, "ff1-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T.mkv"), 400000);
+    var item = MovieFile(pth, "FF1");
+    item.ProviderIds = new Dictionary<string, string> { ["Tmdb"] = "42", ["Imdb"] = "tt1", ["Empty"] = " " };
+    var env = MakeEnv(item: item, data: data);
+    Check("FF1 archived", env.Svc.StubItemCore(item).ok);
+    var e = OnlyEntry(env.Reg);
+    Check("FF1 provider ids snapshotted, blank values dropped",
+        e.IdentityProviderIds != null && e.IdentityProviderIds["Tmdb"] == "42" && e.IdentityProviderIds["Imdb"] == "tt1" && !e.IdentityProviderIds.ContainsKey("Empty"),
+        e.IdentityProviderIds == null ? "(null)" : string.Join(",", e.IdentityProviderIds.Select(x => x.Key + "=" + x.Value)));
+    Check("FF1 library root recorded", !string.IsNullOrEmpty(e.IdentityLibraryRoot), e.IdentityLibraryRoot);
+
+    // episode: resolver-level series identity + season/episode numbers
+    var data2 = Path.Combine(tmpRoot, "ff1b-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data2, "Show"); Directory.CreateDirectory(showDir);
+    var ep = new FakeEpisode(); ep.Id = Guid.NewGuid(); ep.Name = "E01x02"; ep.SeriesId = Guid.NewGuid(); ep.SeriesName = "Show";
+    ep.ParentIndexNumber = 1; ep.IndexNumber = 2; ep.SeriesPresentationUniqueKey = "tt9-lib9";
+    ep.Path = BigFile(Path.Combine(showDir, "S01E02.mkv"), 400000);
+    var env2 = MakeEnv(item: ep, data: data2, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") return VFs(data2);
+        if (m.Name == "GetItemList") return new List<BaseItem> { ep };
+        if (m.Name == "GetItemById") return a[0] is Guid g && g == ep.Id ? ep : null;
+        return null;
+    });
+    Check("FF1b episode archived", env2.Svc.StubItemCore(ep).ok);
+    var e2 = OnlyEntry(env2.Reg);
+    Check("FF1b series PUK + S/E snapshotted", e2.IdentitySeriesPuk == "tt9-lib9" && e2.IdentitySeason == 1 && e2.IdentityEpisode == 2,
+        e2.IdentitySeriesPuk + " S" + e2.IdentitySeason + "E" + e2.IdentityEpisode);
+});
+
+// Shared harness for the fulfilment flows: one archived movie (Tmdb=77), replacement events fired
+// manually. Returns the env plus the captured handlers and the DeleteItem call log.
+(Env env, EventHandler<ItemChangeEventArgs> added, EventHandler<ItemChangeEventArgs> upd, List<(BaseItem item, object opts)> deletes, string oldPath, FakeMovie oldItem, string data)
+FulfilEnv(string tag, Action<PluginConfiguration> cfg = null)
+{
+    var data = Path.Combine(tmpRoot, tag + "-" + Guid.NewGuid().ToString("N"));
+    var oldPath = BigFile(Path.Combine(data, "Old.mkv"), 400000);
+    var oldItem = MovieFile(oldPath, tag);
+    oldItem.ProviderIds = new Dictionary<string, string> { ["Tmdb"] = "77" };
+    EventHandler<ItemChangeEventArgs> added = null, upd = null;
+    var deletes = new List<(BaseItem, object)>();
+    var env = MakeEnv(item: oldItem, data: data, cfg: cfg, libOverride: (m, a) =>
+    {
+        if (m.Name == "add_ItemAdded") { added = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+        if (m.Name == "add_ItemUpdated") { upd = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return new List<BaseItem> { oldItem };
+        if (m.Name == "GetItemById") return a[0] is Guid g && g == oldItem.Id ? oldItem : null;
+        if (m.Name == "DeleteItem") { deletes.Add(((BaseItem)a[0], a.Length > 1 ? a[1] : null)); return null; }
+        return null;
+    });
+    return (env, added, upd, deletes, oldPath, oldItem, data);
+}
+FakeMovie Replacement(string data, string name, string tmdb = "77")
+{
+    var p = BigFile(Path.Combine(data, name), 500000);
+    var m = MovieFile(p, name);
+    if (tmdb != null) m.ProviderIds = new Dictionary<string, string> { ["Tmdb"] = tmdb };
+    return m;
+}
+
+Test("FF2 renamed restoration, stub gone: identity-matched replacement retires the record via ItemAdded (Case A)", () =>
+{
+    var (env, added, _, deletes, oldPath, oldItem, data) = FulfilEnv("ff2");
+    Check("FF2 archived", env.Svc.StubItemCore(oldItem).ok);
+    File.Delete(oldPath); // the replacement arrives later under a new name
+    var rep = Replacement(data, "New Name.mkv");
+    rep.Overview = "sentinel";
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    Check("FF2 record retired", env.Reg.Snapshot().Count == 0, string.Join(",", env.Reg.Snapshot().Select(x => x.State + ":" + x.Title)));
+    Check("FF2 replacement file untouched", File.Exists(rep.Path) && new FileInfo(rep.Path).Length == 500000);
+    Check("FF2 stale item cleanup entry-only", deletes.Count == 1 && ReferenceEquals(deletes[0].item, oldItem)
+        && deletes[0].opts != null && deletes[0].opts.GetType().GetProperty("DeleteFileLocation")?.GetValue(deletes[0].opts) is false);
+    Check("FF2 no metadata touched on the replacement", rep.Name == "New Name.mkv" && rep.Overview == "sentinel", rep.Name + " | " + rep.Overview);
+});
+
+Test("FF3 renamed restoration, ItemUpdated retry: the post-scrape update fulfills when the add event could not (ids arrive after ItemAdded)", () =>
+{
+    var (env, _, upd, _, oldPath, oldItem, data) = FulfilEnv("ff3");
+    Check("FF3 archived", env.Svc.StubItemCore(oldItem).ok);
+    File.Delete(oldPath);
+    var rep = Replacement(data, "Renamed.mkv");
+    upd?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    Check("FF3 record retired on the update event", env.Reg.Snapshot().Count == 0);
+});
+
+Test("FF4 stub present alongside an independent replacement: only the verified plugin stub is removed (Case B)", () =>
+{
+    var (env, added, _, deletes, oldPath, oldItem, data) = FulfilEnv("ff4");
+    Check("FF4 archived", env.Svc.StubItemCore(oldItem).ok);
+    Check("FF4 stub file in place", File.Exists(oldPath) && StubFormat.Inspect(oldPath).IsConfirmedStub);
+    var rep = Replacement(data, "Independent.mkv");
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    Check("FF4 stub file removed", !File.Exists(oldPath));
+    Check("FF4 stale library entry removed entry-only", deletes.Count == 1 && ReferenceEquals(deletes[0].item, oldItem)
+        && deletes[0].opts != null && deletes[0].opts.GetType().GetProperty("DeleteFileLocation")?.GetValue(deletes[0].opts) is false);
+    Check("FF4 record retired", env.Reg.Snapshot().Count == 0);
+    Check("FF4 replacement untouched", File.Exists(rep.Path));
+});
+
+Test("FF5 episode identity: SPUK + season/episode must match exactly; provider ids only corroborate", () =>
+{
+    var (env, added, _, _, oldPath, oldItem, data) = FulfilEnv("ff5");
+    Check("FF5 archived", env.Svc.StubItemCore(oldItem).ok);
+    var root = OnlyEntry(env.Reg).IdentityLibraryRoot; // the entry's captured library root
+    // re-point the entry at an episode identity (state missing: the file is gone)
+    var epEntry = new StubEntry
+    {
+        ItemId = oldItem.Id.ToString(), Title = "E01x02", Path = oldPath, Kind = "episode", State = "missing",
+        OpId = "opFF5", IdentitySeriesPuk = "tt9-lib9", IdentitySeason = 1, IdentityEpisode = 2,
+        IdentityProviderIds = new Dictionary<string, string> { ["Tmdb"] = "555" },
+        IdentityLibraryRoot = root, StubbedAt = DateTime.UtcNow.ToString("o")
+    };
+    // replace the movie entry with the episode entry
+    env.Reg.Remove(oldItem.Id.ToString());
+    env.Reg.Put(epEntry);
+    env.Reg.Save();
+    File.Delete(oldPath);
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    FakeEpisode NewEp(string file, int season, int episode, string puk = "tt9-lib9", string tmdb = "555")
+    {
+        var e = new FakeEpisode(); e.Id = Guid.NewGuid(); e.Name = file; e.SeriesId = Guid.NewGuid(); e.SeriesName = "Show";
+        e.ParentIndexNumber = season; e.IndexNumber = episode; e.SeriesPresentationUniqueKey = puk;
+        if (tmdb != null) e.ProviderIds = new Dictionary<string, string> { ["Tmdb"] = tmdb };
+        e.Path = BigFile(Path.Combine(showDir, file), 400000);
+        return e;
+    }
+    added?.Invoke(null, new ItemChangeEventArgs { Item = NewEp("S01E03.mkv", 1, 3) }); // wrong episode number
+    Check("FF5 wrong episode number: kept", env.Reg.Snapshot().Count == 1);
+    added?.Invoke(null, new ItemChangeEventArgs { Item = NewEp("S02E02.mkv", 2, 2) }); // wrong season
+    Check("FF5 wrong season: kept", env.Reg.Snapshot().Count == 1);
+    added?.Invoke(null, new ItemChangeEventArgs { Item = NewEp("Other Show.mkv", 1, 2, puk: "tt9-OTHER") }); // different series identity
+    Check("FF5 different series PUK: kept", env.Reg.Snapshot().Count == 1);
+    added?.Invoke(null, new ItemChangeEventArgs { Item = NewEp("Conflict.mkv", 1, 2, tmdb: "999") }); // conflicting provider id
+    Check("FF5 conflicting provider id: kept", env.Reg.Snapshot().Count == 1);
+    var good = NewEp("Rename S01E02.mkv", 1, 2);
+    added?.Invoke(null, new ItemChangeEventArgs { Item = good });
+    Check("FF5 exact episode identity: retired", env.Reg.Snapshot().Count == 0);
+});
+
+Test("FF6 movie identity guards: shared-key requirement, conflicts, foreign library root", () =>
+{
+    var (env, added, _, _, oldPath, oldItem, data) = FulfilEnv("ff6");
+    Check("FF6 archived", env.Svc.StubItemCore(oldItem).ok);
+    var root = OnlyEntry(env.Reg).IdentityLibraryRoot; // the entry's captured library root
+    File.Delete(oldPath);
+    // entry gains a second provider key; replacements must share a key WITHOUT conflicting
+    env.Reg.Mutate(oldItem.Id.ToString(), e => e.IdentityProviderIds["Imdb"] = "tt9");
+    env.Reg.Save();
+    var noShared = Replacement(data, "Unrelated.mkv", tmdb: null);
+    noShared.ProviderIds = new Dictionary<string, string> { ["Tvdb"] = "1" }; // no shared key at all
+    added?.Invoke(null, new ItemChangeEventArgs { Item = noShared });
+    Check("FF6 no shared provider key: kept", env.Reg.Snapshot().Count == 1);
+    var conflict = Replacement(data, "Conflict.mkv");
+    conflict.ProviderIds = new Dictionary<string, string> { ["Tmdb"] = "77", ["Imdb"] = "tt8" }; // Imdb conflicts
+    added?.Invoke(null, new ItemChangeEventArgs { Item = conflict });
+    Check("FF6 conflicting provider id: kept", env.Reg.Snapshot().Count == 1);
+    env.Reg.Mutate(oldItem.Id.ToString(), e => e.IdentityLibraryRoot = "z:\\nonexistent-library-root");
+    env.Reg.Save();
+    added?.Invoke(null, new ItemChangeEventArgs { Item = Replacement(data, "Foreign.mkv") });
+    Check("FF6 different library root: kept", env.Reg.Snapshot().Count == 1);
+    env.Reg.Mutate(oldItem.Id.ToString(), e => e.IdentityLibraryRoot = root);
+    env.Reg.Save();
+    added?.Invoke(null, new ItemChangeEventArgs { Item = Replacement(data, "Same Root.mkv") });
+    Check("FF6 matching library root + shared key retires", env.Reg.Snapshot().Count == 0);
+});
+
+Test("FF7 grouped multi-version sibling (shared presentation key) is never treated as a replacement", () =>
+{
+    var (env, added, _, _, oldPath, oldItem, data) = FulfilEnv("ff7");
+    Check("FF7 archived", env.Svc.StubItemCore(oldItem).ok);
+    File.Delete(oldPath); // stub item itself is gone from the library view? No - GetItemById still returns it (stale item)
+    var rep = Replacement(data, "Twin.mkv");
+    oldItem.PresentationUniqueKey = "puk-shared";
+    rep.PresentationUniqueKey = "puk-shared";
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    Check("FF7 version sibling: record kept", env.Reg.Snapshot().Count == 1);
+    // and the same without the shared key fulfills (the guard is the sibling, not the identity)
+    rep.PresentationUniqueKey = "puk-other";
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    Check("FF7 non-sibling replacement fulfills", env.Reg.Snapshot().Count == 0);
+});
+
+Test("FF7b Case B with a version-folded sibling: a verified stub at the recorded path still fulfils (Jellyfin folds same-episode files into one version group on its own)", () =>
+{
+    var (env, added, _, deletes, oldPath, oldItem, data) = FulfilEnv("ff7b");
+    Check("FF7b archived", env.Svc.StubItemCore(oldItem).ok);
+    Check("FF7b stub file in place", File.Exists(oldPath) && StubFormat.Inspect(oldPath).IsConfirmedStub);
+    // Jellyfin's own version folding: old (stub) item and replacement share a presentation key.
+    oldItem.PresentationUniqueKey = "puk-folded";
+    var rep = Replacement(data, "Folded.mkv");
+    rep.PresentationUniqueKey = "puk-folded";
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    Check("FF7b verified-stub sibling fulfills (record retired)", env.Reg.Snapshot().Count == 0,
+        string.Join(",", env.Reg.Snapshot().Select(x => x.State + ":" + x.Title)));
+    Check("FF7b stub file removed", !File.Exists(oldPath));
+    Check("FF7b stale item removed entry-only", deletes.Count == 1 && ReferenceEquals(deletes[0].item, oldItem));
+    Check("FF7b replacement untouched", File.Exists(rep.Path) && new FileInfo(rep.Path).Length == 500000);
+});
+
+Test("FF8 identity-less legacy records, deleted (intentional) records and non-fulfillable states are untouched", () =>
+{
+    var (env, added, _, _, oldPath, oldItem, data) = FulfilEnv("ff8");
+    Check("FF8 archived", env.Svc.StubItemCore(oldItem).ok);
+    var root = OnlyEntry(env.Reg).IdentityLibraryRoot; // the entry's captured library root
+    // legacy record: no identity fields at all (replace the captured entry)
+    env.Reg.Remove(oldItem.Id.ToString());
+    env.Reg.Put(new StubEntry { ItemId = oldItem.Id.ToString(), Title = "Legacy", Path = oldPath, Kind = "movie", State = "stubbed", OpId = "opFF8", StubbedAt = DateTime.UtcNow.ToString("o") });
+    env.Reg.Save();
+    File.Delete(oldPath);
+    added?.Invoke(null, new ItemChangeEventArgs { Item = Replacement(data, "R1.mkv") });
+    Check("FF8 legacy record (no identity): untouched", env.Reg.Snapshot().Count == 1 && env.Reg.Snapshot()[0].State == "stubbed");
+    // deleted (intentional purge tombstone) with full identity - the STATE guard must hold
+    env.Reg.Mutate(oldItem.Id.ToString(), e => { e.State = "deleted"; e.IdentityProviderIds = new Dictionary<string, string> { ["Tmdb"] = "77" }; e.IdentityLibraryRoot = root; });
+    env.Reg.Save();
+    added?.Invoke(null, new ItemChangeEventArgs { Item = Replacement(data, "R2.mkv") });
+    Check("FF8 deleted tombstone: untouched", env.Reg.Snapshot().Count == 1 && env.Reg.Snapshot()[0].State == "deleted");
+    // restored + stubbing + aborted with identity: untouched (state guards)
+    foreach (var s in new[] { "restored", "stubbing", "aborted" })
+    {
+        env.Reg.Mutate(oldItem.Id.ToString(), e => { e.State = s; });
+        env.Reg.Save();
+        added?.Invoke(null, new ItemChangeEventArgs { Item = Replacement(data, "R3-" + s + ".mkv") });
+        Check("FF8 state " + s + ": untouched", env.Reg.Snapshot().Count == 1 && env.Reg.Snapshot()[0].State == s);
+    }
+});
+
+Test("FF9 ambiguous matches (two records, same identity) retire nothing", () =>
+{
+    var (env, added, _, _, oldPath, oldItem, data) = FulfilEnv("ff9");
+    Check("FF9 archived", env.Svc.StubItemCore(oldItem).ok);
+    var root = OnlyEntry(env.Reg).IdentityLibraryRoot; // the entry's captured library root
+    File.Delete(oldPath);
+    var second = oldItem.Id.ToString() + "-second";
+    env.Reg.Put(new StubEntry { ItemId = second, Title = "Twin record", Path = Path.Combine(data, "Other.mkv"), Kind = "movie", State = "stubbed", OpId = "opFF9b", StubbedAt = DateTime.UtcNow.ToString("o"), IdentityProviderIds = new Dictionary<string, string> { ["Tmdb"] = "77" }, IdentityLibraryRoot = root });
+    env.Reg.Save();
+    Check("FF9 two records seeded", env.Reg.Snapshot().Count == 2);
+    added?.Invoke(null, new ItemChangeEventArgs { Item = Replacement(data, "R.mkv") });
+    Check("FF9 ambiguous: nothing retired", env.Reg.Snapshot().Count == 2);
+});
+
+Test("FF10 the replacement must be a DEFINITELY real file at a DIFFERENT path", () =>
+{
+    var (env, added, _, _, oldPath, oldItem, data) = FulfilEnv("ff10");
+    Check("FF10 archived", env.Svc.StubItemCore(oldItem).ok);
+    var root = OnlyEntry(env.Reg).IdentityLibraryRoot; // the entry's captured library root
+    File.Delete(oldPath);
+    env.Reg.Mutate(oldItem.Id.ToString(), e => { e.IdentityProviderIds = new Dictionary<string, string> { ["Tmdb"] = "77" }; e.IdentityLibraryRoot = root; });
+    env.Reg.Save();
+    // replacement file is itself a stub -> not a replacement
+    var stubLike = Path.Combine(data, "Looks.mkv");
+    File.WriteAllBytes(stubLike, StubFormat.Build("opX", "body"));
+    var mStub = MovieFile(stubLike, "Looks");
+    mStub.ProviderIds = new Dictionary<string, string> { ["Tmdb"] = "77" };
+    added?.Invoke(null, new ItemChangeEventArgs { Item = mStub });
+    Check("FF10 stub-shaped replacement: kept", env.Reg.Snapshot().Count == 1);
+    // replacement AT the recorded path -> exact-path restoration domain, never fulfilled
+    BigFile(oldPath, 500000);
+    var mSame = MovieFile(oldPath, "Same path");
+    mSame.ProviderIds = new Dictionary<string, string> { ["Tmdb"] = "77" };
+    added?.Invoke(null, new ItemChangeEventArgs { Item = mSame });
+    Check("FF10 same-path replacement: kept (exact-path flow owns it)", env.Reg.Snapshot().Count == 1);
+});
+
+Test("FF11 a real file back at the recorded path is the exact-path flow's business, not fulfilment", () =>
+{
+    var (env, added, _, _, oldPath, oldItem, data) = FulfilEnv("ff11");
+    Check("FF11 archived", env.Svc.StubItemCore(oldItem).ok);
+    env.Reg.Mutate(oldItem.Id.ToString(), e => { e.State = "missing"; e.IdentityProviderIds = new Dictionary<string, string> { ["Tmdb"] = "77" }; });
+    env.Reg.Save();
+    BigFile(oldPath, 500000); // real file restored AT the recorded path
+    added?.Invoke(null, new ItemChangeEventArgs { Item = Replacement(data, "Elsewhere.mkv") });
+    Check("FF11 exact-path restoration domain: record kept for the restore flow", env.Reg.Snapshot().Count == 1 && env.Reg.Snapshot()[0].State == "missing");
+});
+
+Test("FF12 identity snapshot survives the registry JSON round-trip (backward compatible: absent fields = null)", () =>
+{
+    var data = Path.Combine(tmpRoot, "ff12-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var reg = new StubRegistry(data);
+    reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "R", Path = "P", Kind = "episode", State = "stubbed", OpId = "o", IdentityProviderIds = new Dictionary<string, string> { ["Tmdb"] = "1" }, IdentityLibraryRoot = "R://x", IdentitySeriesPuk = "tt1-x", IdentitySeason = 2, IdentityEpisode = 3 });
+    Check("FF12 save", reg.Save());
+    var re = new StubRegistry(data);
+    var e = re.Snapshot().Single();
+    Check("FF12 round-trip", e.IdentityProviderIds != null && e.IdentityProviderIds["Tmdb"] == "1" && e.IdentityLibraryRoot == "R://x" && e.IdentitySeriesPuk == "tt1-x" && e.IdentitySeason == 2 && e.IdentityEpisode == 3);
+    // legacy record without the fields still deserializes (nulls)
+    re.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "L", Path = "Q", Kind = "movie", State = "stubbed", OpId = "o2" });
+    Check("FF12 legacy save", re.Save());
+    var re2 = new StubRegistry(data);
+    Check("FF12 legacy entry untouched by fulfilment schema", re2.Snapshot().Any(x => x.Title == "L" && x.IdentityProviderIds == null && x.IdentitySeriesPuk == null));
+});
+
+Test("FF13 discovery: legacy Users/{id}/Items/Latest route (jellyfin-web + Moonfin home rows) is filtered; generic Items untouched", () =>
+{
+    var data = Path.Combine(tmpRoot, "ff13-" + Guid.NewGuid().ToString("N"));
+    var env = MakeEnv(item: null, data: data);
+    var a = Guid.NewGuid();
+    PutEntry(env.Reg, a.ToString(), Path.Combine(data, "a.mkv"), "stubbed", "opFF13");
+    var dto = Dto(a, Jellyfin.Data.Enums.BaseItemKind.Series, "A");
+    // The filter REPLACES the list value for filtered responses - read the RETURNED value.
+    var legacy = new List<MediaBrowser.Model.Dto.BaseItemDto> { dto, Dto(Guid.NewGuid(), Jellyfin.Data.Enums.BaseItemKind.Series, "B") };
+    var outL = RunDiscovery(env.Svc, "GET", "/Users/some-user/Items/Latest", legacy).GetAwaiter().GetResult();
+    Check("FF13 legacy Latest route filtered (archived row dropped, sibling kept)",
+        outL is List<MediaBrowser.Model.Dto.BaseItemDto> lo && lo.Count == 1 && lo[0].Id != a,
+        outL is System.Collections.ICollection c ? "count=" + c.Count : outL?.GetType().Name);
+    var modern = QR(dto);
+    RunDiscovery(env.Svc, "GET", "/Items/Latest", modern).GetAwaiter().GetResult();
+    Check("FF13 modern Latest route still filtered", modern.Items.Count == 0);
+    var off = new List<MediaBrowser.Model.Dto.BaseItemDto> { dto };
+    var outOff = RunDiscovery(env.Svc, "GET", "/Users/some-user/Items/Latest", off, c => c.HideArchivedFromSuggestions = false).GetAwaiter().GetResult();
+    Check("FF13 setting off: legacy route passthrough", outOff is List<MediaBrowser.Model.Dto.BaseItemDto> oo && oo.Count == 1);
+    var browse = new List<MediaBrowser.Model.Dto.BaseItemDto> { dto };
+    var outB = RunDiscovery(env.Svc, "GET", "/Users/some-user/Items", browse).GetAwaiter().GetResult();
+    Check("FF13 generic Items query untouched (manual date-added sorting preserved)", ReferenceEquals(outB, browse) && browse.Count == 1);
+});
+
 Console.WriteLine($"=== {pass} passed, {fail} failed ===");
 if (failures.Count > 0) Console.WriteLine("failed: " + string.Join(" | ", failures));
 return fail == 0 ? 0 : 1;

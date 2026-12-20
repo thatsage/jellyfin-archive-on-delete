@@ -55,6 +55,7 @@ public class DiscoveryFilter : IAsyncActionFilter
         Route(@"Users/[^/]+/Suggestions"),
         Route(@"Movies/Recommendations"),
         Route(@"Items/Latest"),
+        Route(@"Users/[^/]+/Items/Latest"), // the legacy route jellyfin-web AND Moonfin actually call for their home rows
         Route(@"UserItems/Resume"),
         Route(@"Users/[^/]+/Items/Resume"),
         Route(@"Shows/NextUp"),
