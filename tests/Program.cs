@@ -2121,6 +2121,102 @@ Test("RN14 container consistency: an adopted replacement episode strips a marked
     Check("RN14 replacement adopted", env.Reg.FindByItem(rep.Id.ToString())?.State == "restored" && env.Reg.Snapshot().Count == 1);
     Check("RN14 marked containers stripped (no stale fully-archived indicators)", season.Name == "Season 1" && series.Name == "ShowSeries", season.Name + " / " + series.Name);
 });
+
+// ---- BG: orphaned badge stash is dropped ONLY on positively-established disappearance ----
+
+Test("BG1 a FAILED item lookup is not disappearance: flags and stash stay", () =>
+{
+    var data = Path.Combine(tmpRoot, "bg1-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var id = Guid.NewGuid();
+    var stash = StubBadge.ImagesFolder(data, id.ToString());
+    Directory.CreateDirectory(stash); File.WriteAllText(Path.Combine(stash, "orig-poster.jpg"), "x");
+    var env = MakeEnv(item: null, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemById") throw new InvalidOperationException("db busy");
+        return null;
+    });
+    env.Reg.Put(new StubEntry { ItemId = id.ToString(), Title = "T", Path = Path.Combine(data, "t.mkv"), Kind = "movie", State = "restored", OpId = "o", MarkersPending = true });
+    env.Reg.Save();
+    env.Svc.Reconcile();
+    var e = env.Reg.FindByItem(id.ToString());
+    Check("BG1 flags kept on lookup failure", e != null && e.MarkersPending && Directory.Exists(stash), "pending=" + e?.MarkersPending + " stash=" + Directory.Exists(stash));
+});
+
+Test("BG2 a POSITIVELY vanished item drops the orphaned stash; the record and history stay", () =>
+{
+    var data = Path.Combine(tmpRoot, "bg2-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var id = Guid.NewGuid();
+    var stash = StubBadge.ImagesFolder(data, id.ToString());
+    Directory.CreateDirectory(stash); File.WriteAllText(Path.Combine(stash, "orig-poster.jpg"), "x");
+    var env = MakeEnv(item: null, data: data); // default proxy: GetItemById -> null (positively gone)
+    env.Reg.Put(new StubEntry { ItemId = id.ToString(), Title = "T", Path = Path.Combine(data, "t.mkv"), Kind = "movie", State = "restored", OpId = "o", MarkersPending = true, StubbedAt = "2026-01-01T00:00:00Z" });
+    env.Reg.Save();
+    env.Svc.Reconcile();
+    var e = env.Reg.FindByItem(id.ToString());
+    Check("BG2 flags cleared + stash dropped", e != null && !e.MarkersPending && !Directory.Exists(stash), "pending=" + e?.MarkersPending + " stash=" + Directory.Exists(stash));
+    Check("BG2 record + history kept", e != null && e.State == "restored" && e.OpId == "o" && e.StubbedAt == "2026-01-01T00:00:00Z");
+});
+
+Test("BG3 adoption retires the old item's stash only when the old item is positively gone", () =>
+{
+    // (a) old item positively gone -> stash dropped on adoption
+    var data = Path.Combine(tmpRoot, "bg3-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(Path.Combine(data, "T"));
+    var oldPath = Path.Combine(data, "T", "Heat.mkv");
+    var newPath = Path.Combine(data, "T", "Heat-renamed.mkv");
+    BigFile(newPath, 400000);
+    var oldId = Guid.NewGuid();
+    var stash = StubBadge.ImagesFolder(data, oldId.ToString());
+    Directory.CreateDirectory(stash); File.WriteAllText(Path.Combine(stash, "orig-poster.jpg"), "x");
+    var rep = MovieFile(newPath, "Heat");
+    EventHandler<ItemChangeEventArgs> added = null;
+    var env = MakeEnv(item: rep, data: data,
+        cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "add_ItemAdded") { added = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+            if (m.Name == "GetVirtualFolders") return VFs(data);
+            if (m.Name == "GetItemList") return new List<BaseItem> { rep };
+            if (m.Name == "GetItemById") return a[0] is Guid g && g == rep.Id ? rep : null; // old id -> null: gone
+            return null;
+        });
+    env.Reg.Put(new StubEntry { ItemId = oldId.ToString(), Title = "Heat", Path = oldPath, Kind = "movie", State = "stubbed", OpId = "o", RadarrMovieId = 8 });
+    env.Reg.Save();
+    env.Svc.Sender = req => req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie/8")
+        ? ArrOk("{\"id\":8,\"movieFile\":{\"path\":\"" + newPath.Replace('\\', '/') + "\"}}") : ArrOk("[]");
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    Check("BG3a old stash dropped with the retired item", env.Reg.FindByItem(rep.Id.ToString())?.State == "restored" && !Directory.Exists(stash), "stash=" + Directory.Exists(stash));
+    // (b) old-item lookup FAILS -> stash stays
+    var data2 = Path.Combine(tmpRoot, "bg3b-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(Path.Combine(data2, "T"));
+    var old2 = Path.Combine(data2, "T", "Heat.mkv");
+    var new2 = Path.Combine(data2, "T", "Heat-renamed.mkv");
+    BigFile(new2, 400000);
+    var oldId2 = Guid.NewGuid();
+    var stash2 = StubBadge.ImagesFolder(data2, oldId2.ToString());
+    Directory.CreateDirectory(stash2); File.WriteAllText(Path.Combine(stash2, "orig-poster.jpg"), "x");
+    var rep2 = MovieFile(new2, "Heat");
+    EventHandler<ItemChangeEventArgs> added2 = null;
+    var env2 = MakeEnv(item: rep2, data: data2,
+        cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "add_ItemAdded") { added2 = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+            if (m.Name == "GetVirtualFolders") return VFs(data2);
+            if (m.Name == "GetItemList") return new List<BaseItem> { rep2 };
+            if (m.Name == "GetItemById") throw new InvalidOperationException("db busy");
+            return null;
+        });
+    env2.Reg.Put(new StubEntry { ItemId = oldId2.ToString(), Title = "Heat", Path = old2, Kind = "movie", State = "stubbed", OpId = "o", RadarrMovieId = 8 });
+    env2.Reg.Save();
+    env2.Svc.Sender = req => req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie/8")
+        ? ArrOk("{\"id\":8,\"movieFile\":{\"path\":\"" + new2.Replace('\\', '/') + "\"}}") : ArrOk("[]");
+    added2?.Invoke(null, new ItemChangeEventArgs { Item = rep2 });
+    Check("BG3b stash kept when the old-item lookup fails", env2.Reg.FindByItem(rep2.Id.ToString())?.State == "restored" && Directory.Exists(stash2), "stash=" + Directory.Exists(stash2));
+});
 // ---- restore & maintenance regressions ----
 Test("SW1 missing state: Unstub refuses honestly with guidance, state untouched", () =>
 {

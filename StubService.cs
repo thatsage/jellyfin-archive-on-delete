@@ -757,6 +757,17 @@ public class StubService
                 _registry.Mutate(candidate.ItemId, x => { x.ItemId = newId; x.Path = newPath; x.State = "restored"; });
                 if (!_registry.Save()) _log.LogWarning("Archive on Delete: registry save failed after replacement adoption of {Title} - a restart reconciles from the file evidence", live.Title);
                 StripMarkers(replacement); // replace-on-rename can carry the old markers over; idempotent
+                // The retired item's badge stash is orphaned by the move: drop it ONLY when
+                // the old item is POSITIVELY gone (a failed lookup proves nothing - the
+                // artwork stays, same rule as the deferred-cleanup branch).
+                var (oldItem, oldLookupFailed) = LookupItem(candidate.ItemId);
+                if (!oldLookupFailed && oldItem == null)
+                {
+                    var dfo = BadgeDataFolder();
+                    if (!string.IsNullOrEmpty(dfo))
+                        try { Directory.Delete(StubBadge.ImagesFolder(dfo, candidate.ItemId), true); }
+                        catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: badge stash cleanup failed for retired item {Item}", candidate.ItemId); }
+                }
                 _log.LogInformation("Archive on Delete: {Title} was renamed - entry moved onto the replacement ({New}), provider-verified restore (history kept)", live.Title, newPath);
                 return true;
             }
@@ -3042,12 +3053,21 @@ public class StubService
                 // A restore whose marker/badge cleanup the
                 // repository deferred retries here until it sticks (StripMarkers clears
                 // the flag when the persist finally succeeds).
-                var ritem = GetItemById(live.ItemId);
-                if (ritem == null)
+                var (ritem, ritemFailed) = LookupItem(live.ItemId);
+                if (ritemFailed)
                 {
-                    // The item left the library - it can no longer
-                    // reference any artwork: clear the flag and drop the stash instead of
-                    // bookkeeping forever.
+                    // The lookup FAILED (storage blip): that says NOTHING about whether
+                    // the item still exists or still references its artwork. Keep the
+                    // flags and the stash and let a later pass decide - never treat a
+                    // transient error as proof of disappearance.
+                    _log.LogDebug("Archive on Delete: item lookup failed for {Item} - deferred cleanup kept", live.ItemId);
+                }
+                else if (ritem == null)
+                {
+                    // The item is POSITIVELY gone (lookup succeeded, no such item) - it can
+                    // no longer reference any artwork: clear the flag and drop the stash
+                    // instead of bookkeeping forever. Registry record + restoration history
+                    // are untouched; only the orphaned plugin-owned artwork is removed.
                     _registry.Mutate(live.ItemId, x => { x.MarkersPending = false; x.ApplyPending = false; });
                     _registry.Save();
                     var dfx = BadgeDataFolder();
@@ -3639,6 +3659,17 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
         // direct repository lookup - never enumerates the library for a known id
         try { return _library.GetItemById(gid); }
         catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: item lookup failed"); return null; }
+    }
+
+    /// <summary>Item lookup that distinguishes DEFINITELY ABSENT from LOOKUP FAILED:
+    /// exceptions surface as null through GetItemById too, and the two must never be
+    /// conflated when authorizing a destructive cleanup (a failed lookup says NOTHING
+    /// about the item - it may exist and reference its artwork). Failed = keep everything.</summary>
+    private (BaseItem Item, bool Failed) LookupItem(string itemId)
+    {
+        if (!Guid.TryParse(itemId, out var gid)) return (null, false);
+        try { return (_library.GetItemById(gid), false); }
+        catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: item lookup failed"); return (null, true); }
     }
 
     /// <summary>Resolve the Radarr movie for an archived file. Identity is the FILE
