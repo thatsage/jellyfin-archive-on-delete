@@ -2122,6 +2122,61 @@ Test("RN14 container consistency: an adopted replacement episode strips a marked
     Check("RN14 marked containers stripped (no stale fully-archived indicators)", season.Name == "Season 1" && series.Name == "ShowSeries", season.Name + " / " + series.Name);
 });
 
+Test("RN15 rename AFTER restore: the restored entry follows the replacement (Q1 flow)", () =>
+{
+    var data = Path.Combine(tmpRoot, "rn15-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(Path.Combine(data, "T"));
+    var oldPath = Path.Combine(data, "T", "Heat.mkv");      // restored file, renamed away
+    var newPath = Path.Combine(data, "T", "Heat (Remastered).mkv");
+    BigFile(newPath, 400000);
+    var oldId = Guid.NewGuid();
+    var rep = MovieFile(newPath, "Heat");
+    EventHandler<ItemChangeEventArgs> added = null;
+    var env = MakeEnv(item: rep, data: data,
+        cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "add_ItemAdded") { added = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+            if (m.Name == "GetVirtualFolders") return VFs(data);
+            if (m.Name == "GetItemList") return new List<BaseItem> { rep };
+            if (m.Name == "GetItemById") return a[0] is Guid g && g == rep.Id ? rep : null;
+            return null;
+        });
+    env.Reg.Put(new StubEntry { ItemId = oldId.ToString(), Title = "Heat", Path = oldPath, Kind = "movie", State = "restored", OpId = "o", RadarrMovieId = 8, StubbedAt = "2026-01-01T00:00:00Z", WatchedBy = "someone" });
+    env.Reg.Save();
+    env.Svc.Sender = req => req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie/8")
+        ? ArrOk("{\"id\":8,\"movieFile\":{\"path\":\"" + newPath.Replace('\\', '/') + "\"}}") : ArrOk("[]");
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    var moved = env.Reg.FindByItem(rep.Id.ToString());
+    Check("RN15 restored entry followed the rename", moved != null && moved.Path == newPath && moved.State == "restored" && env.Reg.Snapshot().Count == 1, "count=" + env.Reg.Snapshot().Count);
+    Check("RN15 history kept", moved != null && moved.RadarrMovieId == 8 && moved.StubbedAt == "2026-01-01T00:00:00Z" && moved.WatchedBy == "someone");
+});
+
+Test("RN16 rename while down: Reconcile adopts a restored entry from the provider record", () =>
+{
+    var data = Path.Combine(tmpRoot, "rn16-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(Path.Combine(data, "T"));
+    var oldPath = Path.Combine(data, "T", "Heat.mkv");
+    var newPath = Path.Combine(data, "T", "Heat (Remastered).mkv");
+    BigFile(newPath, 400000);
+    var rep = MovieFile(newPath, "Heat");
+    var env = MakeEnv(item: rep, data: data,
+        cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "GetVirtualFolders") return VFs(data);
+            if (m.Name == "GetItemList") return new List<BaseItem> { rep };
+            if (m.Name == "GetItemById") return a[0] is Guid g && g == rep.Id ? rep : null;
+            return null;
+        });
+    env.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "Heat", Path = oldPath, Kind = "movie", State = "restored", OpId = "o", RadarrMovieId = 8 });
+    env.Reg.Save();
+    env.Svc.Sender = req => req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie/8")
+        ? ArrOk("{\"id\":8,\"movieFile\":{\"path\":\"" + newPath.Replace('\\', '/') + "\"}}") : ArrOk("[]");
+    env.Svc.Reconcile();
+    Check("RN16 Reconcile adopted the renamed-while-restored entry", env.Reg.FindByItem(rep.Id.ToString())?.State == "restored" && env.Reg.Snapshot().Count == 1);
+});
+
 // ---- BG: orphaned badge stash is dropped ONLY on positively-established disappearance ----
 
 Test("BG1 a FAILED item lookup is not disappearance: flags and stash stay", () =>

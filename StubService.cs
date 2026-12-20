@@ -624,9 +624,10 @@ public class StubService
         List<StubEntry> matches = null;
         foreach (var e in _registry.Snapshot())
         {
-            // tombstones stay (Reacquire covers them); restored is already terminal -
-            // the rename window is stubbed | missing | awaiting-restoration | re-requested
-            if (e.State != "stubbed" && e.State != "missing" && e.State != "awaiting-restoration" && e.State != "re-requested") continue;
+            // tombstones stay (Reacquire covers them); the rename window spans every
+            // non-terminal state - including RESTORED: the Q1-proven flow renames the
+            // file AFTER a restore, and the entry must follow the replacement
+            if (e.State != "stubbed" && e.State != "missing" && e.State != "awaiting-restoration" && e.State != "re-requested" && e.State != "restored") continue;
             if (string.Equals(e.ItemId, replacement.Id.ToString(), StringComparison.OrdinalIgnoreCase)) continue;
             var kindOk = e.Kind == "movie" ? replacement is Movie : e.Kind == "episode" && replacement is Episode;
             if (!kindOk) continue;
@@ -651,7 +652,7 @@ public class StubService
     /// path query (never a library-wide enumeration) and adopt on the same evidence.</summary>
     private bool TryAdoptReplacementForEntry(StubEntry live)
     {
-        if (live == null || (live.State != "stubbed" && live.State != "missing" && live.State != "awaiting-restoration" && live.State != "re-requested")) return false;
+        if (live == null || (live.State != "stubbed" && live.State != "missing" && live.State != "awaiting-restoration" && live.State != "re-requested" && live.State != "restored")) return false;
         var p = ProviderReplacementPath(live); // null = no evidence (stale/same path, unavailable, ambiguous)
         if (string.IsNullOrEmpty(p)) return false;
         BaseItem replacement = null;
@@ -3079,6 +3080,15 @@ public class StubService
                     var after = _registry.FindByItem(live.ItemId);
                     if (after != null && !after.MarkersPending) changed = true;
                 }
+                continue;
+            }
+            if (live.State == "restored")
+            {
+                // A restored entry whose file is CONFIRMED gone may be a rename-replacement
+                // victim (the file is renamed AFTER a restore; its ItemAdded event was
+                // missed while the server was down): the provider record can still prove
+                // the replacement. Healthy restored entries never reach the provider.
+                if (ArchiveFileProbe.Probe(live.Path) == ArchiveFileState.VerifiedMissing && TryAdoptReplacementForEntry(live)) changed = true;
                 continue;
             }
             // awaiting-restoration / re-requested / missing / deleted: the placeholder
