@@ -1653,6 +1653,474 @@ Test("R18 Radarr unmonitor failure surfaces a warning; archive and identity surv
     Check("R18 exactly one unmonitor attempt (no retry loop)", puts == 1, "puts=" + puts);
     Check("R18 warning surfaced, not swallowed", warns.Any(w => w.Contains("Radarr unmonitor failed") && w.Contains("Heat")), string.Join(" || ", warns));
 });
+
+// ---- RN: provider-evidence replacement adoption (Jellyfin replace-on-rename) ----
+// Shared shape: an archived entry whose recorded path is CONFIRMED GONE, a definitely-real
+// replacement file at a new path, and a provider record that follows the rename.
+
+Test("RN1 renamed movie: provider-verified replacement adopts the entry (new id/path, history kept, one record)", () =>
+{
+    var data = Path.Combine(tmpRoot, "rn1-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(Path.Combine(data, "T"));
+    var oldPath = Path.Combine(data, "T", "Heat.1995.1080p.mkv"); // archived, now GONE (renamed away)
+    var newPath = Path.Combine(data, "T", "Heat.1995.REMASTERIZED.1080p.mkv");
+    BigFile(newPath, 400000); // the definitely-real replacement
+    var oldId = Guid.NewGuid();
+    var replacement = MovieFile(newPath, "Heat"); // fresh item: new id, clean metadata
+    EventHandler<ItemChangeEventArgs> added = null;
+    var env = MakeEnv(item: replacement, data: data,
+        cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "add_ItemAdded") { added = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+            if (m.Name == "GetVirtualFolders") return VFs(data);
+            if (m.Name == "GetItemList") return new List<BaseItem> { replacement };
+            if (m.Name == "GetItemById") return a[0] is Guid g && g == replacement.Id ? replacement : null;
+            return null;
+        });
+    var reg = env.Reg;
+    reg.Put(new StubEntry { ItemId = oldId.ToString(), Title = "Heat", Path = oldPath, Kind = "movie", State = "stubbed", OpId = "op-rn1", RadarrMovieId = 8, OriginalSize = 999, WatchedBy = "someone", StubbedAt = "2026-01-01T00:00:00Z", LastPlayed = "2025-12-31T00:00:00Z" });
+    reg.Save();
+    int gets = 0;
+    env.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        if (m == "GET" && q.StartsWith("/api/v3/movie/8")) { gets++; return ArrOk("{\"id\":8,\"title\":\"Heat\",\"movieFile\":{\"path\":\"" + newPath.Replace('\\', '/') + "\"}}"); }
+        return ArrOk("[]");
+    };
+    Check("RN1 entry starts stubbed under the old id", reg.FindByItem(oldId.ToString())?.State == "stubbed");
+    added?.Invoke(null, new ItemChangeEventArgs { Item = replacement });
+    var moved = reg.FindByItem(replacement.Id.ToString());
+    Check("RN1 entry moved onto the replacement", moved != null && moved.Path == newPath && moved.State == "restored", moved?.State ?? "null");
+    Check("RN1 old record gone - exactly one entry", reg.FindByItem(oldId.ToString()) == null && reg.Snapshot().Count == 1, "count=" + reg.Snapshot().Count);
+    Check("RN1 history kept (identity, size, watched, op)", moved != null && moved.RadarrMovieId == 8 && moved.OriginalSize == 999 && moved.WatchedBy == "someone" && moved.StubbedAt == "2026-01-01T00:00:00Z" && moved.OpId == "op-rn1");
+    Check("RN1 exactly one targeted provider read", gets == 1, "gets=" + gets);
+});
+
+Test("RN2 renamed episode: Sonarr file-path evidence adopts the entry", () =>
+{
+    var data = Path.Combine(tmpRoot, "rn2-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(Path.Combine(data, "Show"));
+    var oldPath = Path.Combine(data, "Show", "S01E01.mkv");
+    var newPath = Path.Combine(data, "Show", "S01E01 - Pilot.mkv");
+    BigFile(newPath, 400000);
+    var oldId = Guid.NewGuid();
+    var replacement = new FakeEpisode(); replacement.Id = Guid.NewGuid(); replacement.Name = "Pilot";
+    replacement.ParentIndexNumber = 1; replacement.IndexNumber = 1; replacement.Path = newPath;
+    EventHandler<ItemChangeEventArgs> added = null;
+    var env = MakeEnv(item: replacement, data: data,
+        cfg: c => { c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "add_ItemAdded") { added = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+            if (m.Name == "GetVirtualFolders") return VFs(data);
+            if (m.Name == "GetItemList") return new List<BaseItem> { replacement };
+            if (m.Name == "GetItemById") return a[0] is Guid g && g == replacement.Id ? replacement : null;
+            return null;
+        });
+    var reg = env.Reg;
+    reg.Put(new StubEntry { ItemId = oldId.ToString(), Title = "Pilot", Path = oldPath, Kind = "episode", State = "stubbed", OpId = "op-rn2", SonarrSeriesId = 3, SonarrEpisodeIds = "11", StubbedAt = "2026-01-01T00:00:00Z" });
+    reg.Save();
+    env.Svc.Sender = req =>
+    {
+        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
+        if (m == "GET" && q.StartsWith("/api/v3/episode/11"))
+            return ArrOk("{\"id\":11,\"series\":{\"id\":3},\"episodeFile\":{\"path\":\"" + newPath.Replace('\\', '/') + "\"}}");
+        return ArrOk("[]");
+    };
+    added?.Invoke(null, new ItemChangeEventArgs { Item = replacement });
+    var moved = reg.FindByItem(replacement.Id.ToString());
+    Check("RN2 entry moved onto the replacement", moved != null && moved.Path == newPath && moved.State == "restored" && moved.SonarrEpisodeIds == "11", moved?.State ?? "null");
+    Check("RN2 one record", reg.Snapshot().Count == 1);
+});
+
+Test("RN3 conflict: two entries claim the same replacement - neither adopts", () =>
+{
+    var data = Path.Combine(tmpRoot, "rn3-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(Path.Combine(data, "T"));
+    var old1 = Path.Combine(data, "T", "A.mkv"); var old2 = Path.Combine(data, "T", "B.mkv");
+    var newPath = Path.Combine(data, "T", "A-renamed.mkv");
+    BigFile(newPath, 400000);
+    var id1 = Guid.NewGuid(); var id2 = Guid.NewGuid();
+    var replacement = MovieFile(newPath, "A");
+    EventHandler<ItemChangeEventArgs> added = null;
+    var env = MakeEnv(item: replacement, data: data,
+        cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "add_ItemAdded") { added = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+            if (m.Name == "GetVirtualFolders") return VFs(data);
+            if (m.Name == "GetItemList") return new List<BaseItem> { replacement };
+            if (m.Name == "GetItemById") return a[0] is Guid g && g == replacement.Id ? replacement : null;
+            return null;
+        });
+    var reg = env.Reg;
+    reg.Put(new StubEntry { ItemId = id1.ToString(), Title = "A", Path = old1, Kind = "movie", State = "stubbed", OpId = "o1", RadarrMovieId = 8 });
+    reg.Put(new StubEntry { ItemId = id2.ToString(), Title = "B", Path = old2, Kind = "movie", State = "stubbed", OpId = "o2", RadarrMovieId = 8 });
+    reg.Save();
+    env.Svc.Sender = req => req.Method.ToString() == "GET" && req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie/8")
+        ? ArrOk("{\"id\":8,\"movieFile\":{\"path\":\"" + newPath.Replace('\\', '/') + "\"}}") : ArrOk("[]");
+    added?.Invoke(null, new ItemChangeEventArgs { Item = replacement });
+    Check("RN3 neither entry adopted", reg.FindByItem(replacement.Id.ToString()) == null && reg.FindByItem(id1.ToString())?.State == "stubbed" && reg.FindByItem(id2.ToString())?.State == "stubbed");
+    Check("RN3 both records kept", reg.Snapshot().Count == 2);
+});
+
+Test("RN4 ambiguity: several different provider files, or identity drift, refuse adoption", () =>
+{
+    // (a) two stored episode ids pointing at DIFFERENT new files
+    var data = Path.Combine(tmpRoot, "rn4-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(Path.Combine(data, "Show"));
+    var oldPath = Path.Combine(data, "Show", "S01E01.mkv");
+    var newA = Path.Combine(data, "Show", "A.mkv"); var newB = Path.Combine(data, "Show", "B.mkv");
+    BigFile(newA, 400000); BigFile(newB, 400000);
+    var rep = new FakeEpisode(); rep.Id = Guid.NewGuid(); rep.Name = "A"; rep.Path = newA; rep.ParentIndexNumber = 1; rep.IndexNumber = 1;
+    EventHandler<ItemChangeEventArgs> added = null;
+    var env = MakeEnv(item: rep, data: data,
+        cfg: c => { c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "add_ItemAdded") { added = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+            if (m.Name == "GetVirtualFolders") return VFs(data);
+            if (m.Name == "GetItemList") return new List<BaseItem> { rep };
+            if (m.Name == "GetItemById") return a[0] is Guid g && g == rep.Id ? rep : null;
+            return null;
+        });
+    env.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "A", Path = oldPath, Kind = "episode", State = "stubbed", OpId = "o", SonarrSeriesId = 3, SonarrEpisodeIds = "11,12" });
+    env.Reg.Save();
+    env.Svc.Sender = req =>
+    {
+        var q = req.RequestUri.PathAndQuery;
+        if (q.StartsWith("/api/v3/episode/11")) return ArrOk("{\"id\":11,\"series\":{\"id\":3},\"episodeFile\":{\"path\":\"" + newA.Replace('\\', '/') + "\"}}");
+        if (q.StartsWith("/api/v3/episode/12")) return ArrOk("{\"id\":12,\"series\":{\"id\":3},\"episodeFile\":{\"path\":\"" + newB.Replace('\\', '/') + "\"}}");
+        return ArrOk("[]");
+    };
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    Check("RN4a ambiguous file evidence refuses", env.Reg.FindByItem(rep.Id.ToString()) == null && env.Reg.Snapshot().Count == 1);
+    // (b) series identity drift: the episode resource belongs to ANOTHER series
+    var data2 = Path.Combine(tmpRoot, "rn4b-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(Path.Combine(data2, "Show"));
+    var old2 = Path.Combine(data2, "Show", "S01E01.mkv");
+    var new2 = Path.Combine(data2, "Show", "S01E01 - Pilot.mkv");
+    BigFile(new2, 400000);
+    var rep2 = new FakeEpisode(); rep2.Id = Guid.NewGuid(); rep2.Name = "Pilot"; rep2.Path = new2; rep2.ParentIndexNumber = 1; rep2.IndexNumber = 1;
+    EventHandler<ItemChangeEventArgs> added2 = null;
+    var env2 = MakeEnv(item: rep2, data: data2,
+        cfg: c => { c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "add_ItemAdded") { added2 = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+            if (m.Name == "GetVirtualFolders") return VFs(data2);
+            if (m.Name == "GetItemList") return new List<BaseItem> { rep2 };
+            if (m.Name == "GetItemById") return a[0] is Guid g && g == rep2.Id ? rep2 : null;
+            return null;
+        });
+    env2.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "Pilot", Path = old2, Kind = "episode", State = "stubbed", OpId = "o", SonarrSeriesId = 3, SonarrEpisodeIds = "11" });
+    env2.Reg.Save();
+    env2.Svc.Sender = req => req.RequestUri.PathAndQuery.StartsWith("/api/v3/episode/11")
+        ? ArrOk("{\"id\":11,\"series\":{\"id\":99},\"episodeFile\":{\"path\":\"" + new2.Replace('\\', '/') + "\"}}") : ArrOk("[]");
+    added2?.Invoke(null, new ItemChangeEventArgs { Item = rep2 });
+    Check("RN4b series drift refuses", env2.Reg.FindByItem(rep2.Id.ToString()) == null);
+});
+
+Test("RN5 shared multi-episode file: never a candidate, provider never consulted", () =>
+{
+    var data = Path.Combine(tmpRoot, "rn5-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(Path.Combine(data, "Show"));
+    var oldPath = Path.Combine(data, "Show", "S01E01-E02.mkv");
+    var newPath = Path.Combine(data, "Show", "S01E01-E02 - Pilot.mkv");
+    BigFile(newPath, 400000);
+    var rep = new FakeEpisode(); rep.Id = Guid.NewGuid(); rep.Name = "Pilot"; rep.Path = newPath; rep.ParentIndexNumber = 1; rep.IndexNumber = 1;
+    EventHandler<ItemChangeEventArgs> added = null;
+    var env = MakeEnv(item: rep, data: data,
+        cfg: c => { c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "add_ItemAdded") { added = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+            if (m.Name == "GetVirtualFolders") return VFs(data);
+            if (m.Name == "GetItemList") return new List<BaseItem> { rep };
+            if (m.Name == "GetItemById") return a[0] is Guid g && g == rep.Id ? rep : null;
+            return null;
+        });
+    env.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "Pilot", Path = oldPath, Kind = "episode", State = "stubbed", OpId = "o", SonarrSeriesId = 3, SonarrEpisodeIds = "11,12", SonarrSharedFile = true });
+    env.Reg.Save();
+    int gets = 0;
+    env.Svc.Sender = req => { if (req.RequestUri.PathAndQuery.Contains("/episode/")) gets++; return ArrOk("[]"); };
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    Check("RN5 shared file not adopted, no provider read", env.Reg.FindByItem(rep.Id.ToString()) == null && gets == 0, "gets=" + gets);
+});
+
+Test("RN6 stale provider record (still points home) is NOT evidence", () =>
+{
+    var data = Path.Combine(tmpRoot, "rn6-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(Path.Combine(data, "T"));
+    var oldPath = Path.Combine(data, "T", "Heat.mkv");
+    var newPath = Path.Combine(data, "T", "Heat-renamed.mkv");
+    BigFile(newPath, 400000);
+    var rep = MovieFile(newPath, "Heat");
+    EventHandler<ItemChangeEventArgs> added = null;
+    var env = MakeEnv(item: rep, data: data,
+        cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "add_ItemAdded") { added = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+            if (m.Name == "GetVirtualFolders") return VFs(data);
+            if (m.Name == "GetItemList") return new List<BaseItem> { rep };
+            if (m.Name == "GetItemById") return a[0] is Guid g && g == rep.Id ? rep : null;
+            return null;
+        });
+    env.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "Heat", Path = oldPath, Kind = "movie", State = "stubbed", OpId = "o", RadarrMovieId = 8 });
+    env.Reg.Save();
+    env.Svc.Sender = req => req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie/8")
+        ? ArrOk("{\"id\":8,\"movieFile\":{\"path\":\"" + oldPath.Replace('\\', '/') + "\"}}") : ArrOk("[]");
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    Check("RN6 stale record refused; state kept", env.Reg.FindByItem(rep.Id.ToString()) == null && env.Reg.Snapshot().Count == 1 && env.Reg.Snapshot()[0].State == "stubbed");
+});
+
+Test("RN7 provider unavailable: adoption refuses, nothing crashes, state kept", () =>
+{
+    var data = Path.Combine(tmpRoot, "rn7-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(Path.Combine(data, "T"));
+    var oldPath = Path.Combine(data, "T", "Heat.mkv");
+    var newPath = Path.Combine(data, "T", "Heat-renamed.mkv");
+    BigFile(newPath, 400000);
+    var rep = MovieFile(newPath, "Heat");
+    EventHandler<ItemChangeEventArgs> added = null;
+    var env = MakeEnv(item: rep, data: data,
+        cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "add_ItemAdded") { added = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+            if (m.Name == "GetVirtualFolders") return VFs(data);
+            if (m.Name == "GetItemList") return new List<BaseItem> { rep };
+            if (m.Name == "GetItemById") return a[0] is Guid g && g == rep.Id ? rep : null;
+            return null;
+        });
+    env.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "Heat", Path = oldPath, Kind = "movie", State = "stubbed", OpId = "o", RadarrMovieId = 8 });
+    env.Reg.Save();
+    env.Svc.Sender = req => throw new InvalidOperationException("provider down");
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    Check("RN7 refused on provider failure", env.Reg.FindByItem(rep.Id.ToString()) == null && env.Reg.Snapshot()[0].State == "stubbed");
+});
+
+Test("RN8 uncertain storage: absence not CONFIRMED - no adoption", () =>
+{
+    var data = Path.Combine(tmpRoot, "rn8-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(Path.Combine(data, "T"));
+    var oldPath = Path.Combine(data, "T", "Heat.mkv");
+    var newPath = Path.Combine(data, "T", "Heat-renamed.mkv");
+    BigFile(newPath, 400000);
+    var rep = MovieFile(newPath, "Heat");
+    EventHandler<ItemChangeEventArgs> added = null;
+    var env = MakeEnv(item: rep, data: data,
+        cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "add_ItemAdded") { added = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+            if (m.Name == "GetVirtualFolders") return VFs(data);
+            if (m.Name == "GetItemList") return new List<BaseItem> { rep };
+            if (m.Name == "GetItemById") return a[0] is Guid g && g == rep.Id ? rep : null;
+            return null;
+        });
+    env.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "Heat", Path = oldPath, Kind = "movie", State = "stubbed", OpId = "o", RadarrMovieId = 8 });
+    env.Reg.Save();
+    env.Svc.Sender = req => req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie/8")
+        ? ArrOk("{\"id\":8,\"movieFile\":{\"path\":\"" + newPath.Replace('\\', '/') + "\"}}") : ArrOk("[]");
+    try
+    {
+        Jellyfin.Plugin.ArchiveOnDelete.ArchiveFileProbe.TestSeam = _ => Jellyfin.Plugin.ArchiveOnDelete.ArchiveFileState.Uncertain;
+        added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    }
+    finally { Jellyfin.Plugin.ArchiveOnDelete.ArchiveFileProbe.TestSeam = null; }
+    Check("RN8 uncertain storage refuses", env.Reg.FindByItem(rep.Id.ToString()) == null && env.Reg.Snapshot()[0].State == "stubbed");
+});
+
+Test("RN9 concurrency: a busy path defers adoption; the next event commits it", () =>
+{
+    var data = Path.Combine(tmpRoot, "rn9-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(Path.Combine(data, "T"));
+    var oldPath = Path.Combine(data, "T", "Heat.mkv");
+    var newPath = Path.Combine(data, "T", "Heat-renamed.mkv");
+    BigFile(newPath, 400000);
+    var rep = MovieFile(newPath, "Heat");
+    EventHandler<ItemChangeEventArgs> added = null;
+    var env = MakeEnv(item: rep, data: data,
+        cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "add_ItemAdded") { added = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+            if (m.Name == "GetVirtualFolders") return VFs(data);
+            if (m.Name == "GetItemList") return new List<BaseItem> { rep };
+            if (m.Name == "GetItemById") return a[0] is Guid g && g == rep.Id ? rep : null;
+            return null;
+        });
+    env.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "Heat", Path = oldPath, Kind = "movie", State = "stubbed", OpId = "o", RadarrMovieId = 8 });
+    env.Reg.Save();
+    env.Svc.Sender = req => req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie/8")
+        ? ArrOk("{\"id\":8,\"movieFile\":{\"path\":\"" + newPath.Replace('\\', '/') + "\"}}") : ArrOk("[]");
+    var lk = StubRegistry.PathLock(oldPath);
+    var entered = new System.Threading.ManualResetEventSlim(false);
+    var th = new System.Threading.Thread(() =>
+    {
+        System.Threading.Monitor.Enter(lk); entered.Set();
+        System.Threading.Thread.Sleep(400);
+        System.Threading.Monitor.Exit(lk);
+    });
+    th.IsBackground = true; th.Start();
+    Check("RN9 lock holder signalled", entered.Wait(3000));
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    Check("RN9 deferred while the path is busy", env.Reg.FindByItem(rep.Id.ToString()) == null && env.Reg.Snapshot()[0].State == "stubbed");
+    th.Join(5000);
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    Check("RN9 adopted once the path is free", env.Reg.FindByItem(rep.Id.ToString())?.State == "restored");
+});
+
+Test("RN10 tombstone (deleted): never adopted, Reacquire stays the path", () =>
+{
+    var data = Path.Combine(tmpRoot, "rn10-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(Path.Combine(data, "T"));
+    var oldPath = Path.Combine(data, "T", "Heat.mkv");
+    var newPath = Path.Combine(data, "T", "Heat-renamed.mkv");
+    BigFile(newPath, 400000);
+    var rep = MovieFile(newPath, "Heat");
+    EventHandler<ItemChangeEventArgs> added = null;
+    var env = MakeEnv(item: rep, data: data,
+        cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "add_ItemAdded") { added = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+            if (m.Name == "GetVirtualFolders") return VFs(data);
+            if (m.Name == "GetItemList") return new List<BaseItem> { rep };
+            if (m.Name == "GetItemById") return a[0] is Guid g && g == rep.Id ? rep : null;
+            return null;
+        });
+    env.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "Heat", Path = oldPath, Kind = "movie", State = "deleted", OpId = "o", RadarrMovieId = 8, DeletedAt = "2026-01-02T00:00:00Z" });
+    env.Reg.Save();
+    int gets = 0;
+    env.Svc.Sender = req => { if (req.RequestUri.PathAndQuery.Contains("/movie/8")) gets++; return ArrOk("[]"); };
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    Check("RN10 tombstone untouched, provider never read", env.Reg.FindByItem(rep.Id.ToString()) == null && env.Reg.Snapshot()[0].State == "deleted" && gets == 0);
+});
+
+Test("RN11 reconcile path: missed event (server was down) - Reconcile adopts from the provider record", () =>
+{
+    var data = Path.Combine(tmpRoot, "rn11-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(Path.Combine(data, "T"));
+    var oldPath = Path.Combine(data, "T", "Heat.mkv");
+    var newPath = Path.Combine(data, "T", "Heat-renamed.mkv");
+    BigFile(newPath, 400000);
+    var rep = MovieFile(newPath, "Heat");
+    var env = MakeEnv(item: rep, data: data,
+        cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "GetVirtualFolders") return VFs(data);
+            if (m.Name == "GetItemList") return new List<BaseItem> { rep };
+            if (m.Name == "GetItemById") return a[0] is Guid g && g == rep.Id ? rep : null;
+            return null;
+        });
+    env.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "Heat", Path = oldPath, Kind = "movie", State = "stubbed", OpId = "o", RadarrMovieId = 8 });
+    env.Reg.Save();
+    env.Svc.Sender = req => req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie/8")
+        ? ArrOk("{\"id\":8,\"movieFile\":{\"path\":\"" + newPath.Replace('\\', '/') + "\"}}") : ArrOk("[]");
+    env.Svc.Reconcile();
+    Check("RN11 Reconcile adopted the replacement", env.Reg.FindByItem(rep.Id.ToString())?.State == "restored" && env.Reg.Snapshot().Count == 1);
+});
+
+Test("RN12 repeated rename cycles: adopt -> re-archive -> rename again stays ONE record with history", () =>
+{
+    var data = Path.Combine(tmpRoot, "rn12-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(Path.Combine(data, "T"));
+    var p1 = Path.Combine(data, "T", "H1.mkv");
+    var p2 = Path.Combine(data, "T", "H2.mkv");
+    var p3 = Path.Combine(data, "T", "H3.mkv");
+    BigFile(p2, 400000); // p3 is the MOVE destination in cycle 2 - it must not exist yet
+    var rep1 = MovieFile(p2, "H"); var rep2 = MovieFile(p3, "H");
+    EventHandler<ItemChangeEventArgs> added = null;
+    var env = MakeEnv(item: rep1, data: data,
+        cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "add_ItemAdded") { added = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+            if (m.Name == "GetVirtualFolders") return VFs(data);
+            if (m.Name == "GetItemList") return new List<BaseItem> { rep1, rep2 };
+            if (m.Name == "GetItemById") return a[0] is Guid g ? (g == rep1.Id ? rep1 : g == rep2.Id ? rep2 : null) : null;
+            return null;
+        });
+    var oldId = Guid.NewGuid();
+    env.Reg.Put(new StubEntry { ItemId = oldId.ToString(), Title = "H", Path = p1, Kind = "movie", State = "stubbed", OpId = "op1", RadarrMovieId = 8, StubbedAt = "2026-01-01T00:00:00Z" });
+    env.Reg.Save();
+    int movieGets = 0;
+    env.Svc.Sender = req => req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie/8")
+        ? ArrOk("{\"id\":8,\"movieFile\":{\"path\":\"" + (++movieGets == 1 ? p2 : p3).Replace('\\', '/') + "\"}}") : ArrOk("[]");
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep1 });
+    Check("RN12 cycle 1 adopted", env.Reg.FindByItem(rep1.Id.ToString())?.State == "restored" && env.Reg.Snapshot().Count == 1);
+    // re-archive at p2 (new op), then the re-fetched file is renamed again p2 -> p3
+    env.Reg.Mutate(rep1.Id.ToString(), x => { x.State = "stubbed"; x.OpId = "op2"; });
+    env.Reg.Save();
+    File.Move(p2, p3); // confirmed absence at p2, definitely real at p3
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep2 });
+    var moved = env.Reg.FindByItem(rep2.Id.ToString());
+    Check("RN12 cycle 2 adopted; ONE record; history kept", moved != null && moved.Path == p3 && moved.State == "restored" && env.Reg.Snapshot().Count == 1 && moved.OpId == "op2" && moved.StubbedAt == "2026-01-01T00:00:00Z", "count=" + env.Reg.Snapshot().Count);
+});
+
+Test("RN13 standalone (no provider configured): adoption never fires, no crash", () =>
+{
+    var data = Path.Combine(tmpRoot, "rn13-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(Path.Combine(data, "T"));
+    var oldPath = Path.Combine(data, "T", "Heat.mkv");
+    var newPath = Path.Combine(data, "T", "Heat-renamed.mkv");
+    BigFile(newPath, 400000);
+    var rep = MovieFile(newPath, "Heat");
+    EventHandler<ItemChangeEventArgs> added = null;
+    var env = MakeEnv(item: rep, data: data,
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "add_ItemAdded") { added = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+            if (m.Name == "GetVirtualFolders") return VFs(data);
+            if (m.Name == "GetItemList") return new List<BaseItem> { rep };
+            if (m.Name == "GetItemById") return a[0] is Guid g && g == rep.Id ? rep : null;
+            return null;
+        });
+    env.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "Heat", Path = oldPath, Kind = "movie", State = "stubbed", OpId = "o", RadarrMovieId = 8 });
+    env.Reg.Save();
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    Check("RN13 untouched without a provider", env.Reg.FindByItem(rep.Id.ToString()) == null && env.Reg.Snapshot()[0].State == "stubbed");
+});
+
+Test("RN14 container consistency: an adopted replacement episode strips a marked series", () =>
+{
+    var data = Path.Combine(tmpRoot, "rn14-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(Path.Combine(data, "Show"));
+    var oldPath = Path.Combine(data, "Show", "S01E01.mkv");
+    var newPath = Path.Combine(data, "Show", "S01E01 - Pilot.mkv");
+    BigFile(newPath, 400000);
+    var series = new FakeSeries(); series.Id = Guid.NewGuid(); series.Name = "ShowSeries";
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.ParentId = series.Id; season.Path = Path.Combine(data, "Show");
+    var rep = new FakeEpisode(); rep.Id = Guid.NewGuid(); rep.Name = "Pilot"; rep.ParentId = season.Id; rep.SeriesId = series.Id; rep.Path = newPath;
+    rep.ParentIndexNumber = 1; rep.IndexNumber = 1;
+    EventHandler<ItemChangeEventArgs> added = null;
+    var env = MakeEnv(item: rep, data: data,
+        cfg: c => { c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "add_ItemAdded") { added = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+            if (m.Name == "GetVirtualFolders") return VFs(data);
+            if (m.Name == "GetItemList") return new List<BaseItem> { rep };
+            if (m.Name == "GetItemById") return a[0] is Guid g ? (g == series.Id ? series : g == season.Id ? season : g == rep.Id ? rep : null) : null;
+            return null;
+        });
+    // containers already marked by an earlier full-archive pass (sidecar + suffix)
+    series.Name = "ShowSeries [Archived]"; season.Name = "Season 1 [Archived]";
+    File.WriteAllText(Path.Combine(data, "container-tag-" + series.Id), "name");
+    File.WriteAllText(Path.Combine(data, "container-tag-" + season.Id), "name");
+    env.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "Pilot", Path = oldPath, Kind = "episode", State = "stubbed", OpId = "o", SonarrSeriesId = 3, SonarrEpisodeIds = "11" });
+    env.Reg.Save();
+    env.Svc.Sender = req => req.RequestUri.PathAndQuery.StartsWith("/api/v3/episode/11")
+        ? ArrOk("{\"id\":11,\"series\":{\"id\":3},\"episodeFile\":{\"path\":\"" + newPath.Replace('\\', '/') + "\"}}") : ArrOk("[]");
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    Check("RN14 replacement adopted", env.Reg.FindByItem(rep.Id.ToString())?.State == "restored" && env.Reg.Snapshot().Count == 1);
+    Check("RN14 marked containers stripped (no stale fully-archived indicators)", season.Name == "Season 1" && series.Name == "ShowSeries", season.Name + " / " + series.Name);
+});
 // ---- restore & maintenance regressions ----
 Test("SW1 missing state: Unstub refuses honestly with guidance, state untouched", () =>
 {

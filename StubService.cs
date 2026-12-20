@@ -519,6 +519,11 @@ public class StubService
             var entry = _registry.FindByItem(item.Id.ToString());
             if (entry == null)
             {
+                // Replace-on-rename: the new item may REPLACE an archived entry whose file
+                // was renamed (provider-verified adoption). Runs BEFORE the container
+                // recompute so the container sees the post-adoption states.
+                try { TryAdoptReplacement(item); }
+                catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: replacement adoption skipped"); }
                 // Brand-new title, no archive history - but a new episode/season under a
                 // marked container breaks its fully-archived status: recompute ancestors.
                 if (item is Episode or Season)
@@ -586,6 +591,178 @@ public class StubService
             return false;
         }
         finally { System.Threading.Monitor.Exit(lk); }
+    }
+
+    // ---------- provider-evidence replacement adoption (Jellyfin replace-on-rename) ----------
+
+    /// <summary>Jellyfin REPLACES a renamed file's item: the old item leaves the library and
+    /// a NEW one (new ItemId, new path) takes its place - the registry entry (old id, old
+    /// path) would otherwise never meet its replacement. When ALL of these hold, the entry
+    /// is MOVED onto the replacement (new ItemId + path, state restored) with its recorded
+    /// history (provider ids, stub time, Seerr identity) intact:
+    ///   - the recorded path is CONFIRMED missing (uncertain storage never adopts),
+    ///   - the recorded *arr identity's CURRENT file path in the provider IS the
+    ///     replacement's path (targeted single-resource reads - never a library-wide
+    ///     sweep, never filename guessing; a stale same-path record is NOT evidence),
+    ///   - the replacement is a DEFINITELY real file of the matching kind,
+    ///   - no other entry owns the new id or path in ANY state, and the identity claim
+    ///     is unique (two candidates -> conflict, adopt neither).
+    /// Tombstones (deleted) are never adopted - Reacquire covers them. Shared
+    /// multi-episode files, ambiguous identities and unavailable providers refuse.
+    /// Provider reads happen BEFORE any lock; under the per-path locks the filesystem
+    /// and registry facts are revalidated before the move commits. Watch history is
+    /// Jellyfin's business: a provider-verified replacement carries it - the plugin
+    /// never touches user data.</summary>
+    private bool TryAdoptReplacement(BaseItem replacement)
+    {
+        if (_registry.CorruptionDetected || replacement == null) return false;
+        var replPath = replacement.Path;
+        if (string.IsNullOrWhiteSpace(replPath)) return false;
+        // LOCAL-only candidate scan (registry snapshot; no provider, no library):
+        // entries that could own this replacement. Provider reads below are the
+        // real filter - a normal library never gets past the confirmed-missing check.
+        List<StubEntry> matches = null;
+        foreach (var e in _registry.Snapshot())
+        {
+            // tombstones stay (Reacquire covers them); restored is already terminal -
+            // the rename window is stubbed | missing | awaiting-restoration | re-requested
+            if (e.State != "stubbed" && e.State != "missing" && e.State != "awaiting-restoration" && e.State != "re-requested") continue;
+            if (string.Equals(e.ItemId, replacement.Id.ToString(), StringComparison.OrdinalIgnoreCase)) continue;
+            var kindOk = e.Kind == "movie" ? replacement is Movie : e.Kind == "episode" && replacement is Episode;
+            if (!kindOk) continue;
+            if (e.Kind == "movie" ? e.RadarrMovieId == null : e.SonarrSeriesId == null || string.IsNullOrEmpty(e.SonarrEpisodeIds) || e.SonarrSharedFile) continue;
+            if (ArchiveFileProbe.Probe(e.Path) != ArchiveFileState.VerifiedMissing) continue; // absence must be CONFIRMED
+            if (!ProviderReplacementMatches(e, replPath)) continue; // provider read - no lock held here
+            if (matches == null) matches = new List<StubEntry>();
+            matches.Add(e);
+        }
+        if (matches == null) return false;
+        if (matches.Count > 1)
+        {
+            _log.LogWarning("Archive on Delete: {Count} archive entries claim the replacement {Path} - adoption refused (conflict); resolve manually", matches.Count, replPath);
+            return false;
+        }
+        return CommitAdoption(matches[0], replacement);
+    }
+
+    /// <summary>Reconcile variant of the adoption: the replacement item is NOT in hand
+    /// (its ItemAdded event was missed - the rename happened while the server was down).
+    /// The provider record names the new path; resolve the item there with a TARGETED
+    /// path query (never a library-wide enumeration) and adopt on the same evidence.</summary>
+    private bool TryAdoptReplacementForEntry(StubEntry live)
+    {
+        if (live == null || (live.State != "stubbed" && live.State != "missing" && live.State != "awaiting-restoration" && live.State != "re-requested")) return false;
+        var p = ProviderReplacementPath(live); // null = no evidence (stale/same path, unavailable, ambiguous)
+        if (string.IsNullOrEmpty(p)) return false;
+        BaseItem replacement = null;
+        try
+        {
+            var types = live.Kind == "movie" ? new[] { BaseItemKind.Movie } : new[] { BaseItemKind.Episode };
+            var q = new InternalItemsQuery { Recursive = true, Path = p, IncludeItemTypes = types };
+            var hits = _library.GetItemList(q).Where(i => string.Equals(NormalizePath(i.Path), NormalizePath(p), StringComparison.Ordinal)).ToList();
+            if (hits.Count != 1) return false; // absent, filter-ambiguous or several: never guess
+            replacement = hits[0];
+        }
+        catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: replacement lookup at {Path} failed - adoption skipped", p); return false; }
+        return CommitAdoption(live, replacement);
+    }
+
+    /// <summary>The provider's CURRENT file path for the recorded identity, when it DIFFERS
+    /// from the recorded path (a same-path record is stale, not evidence). Targeted
+    /// single-resource reads only; unreachable provider, missing file record, identity drift
+    /// or ambiguity all answer null. NEVER called under a lock.</summary>
+    private string ProviderReplacementPath(StubEntry entry)
+    {
+        var old = NormalizePath(entry.Path);
+        try
+        {
+            if (entry.Kind == "movie")
+            {
+                if (entry.RadarrMovieId == null || !TryRadarrConfig(out var rurl, out var rkey)) return null;
+                var m = JObject.Parse(GetJson(rurl + "/api/v3/movie/" + entry.RadarrMovieId.Value, rkey));
+                var fpth = m["movieFile"]?["path"]?.Value<string>();
+                if (fpth == null) return null;
+                var n = NormalizePath(fpth);
+                return n.Length > 0 && n != old ? fpth : null;
+            }
+            if (entry.Kind == "episode")
+            {
+                if (entry.SonarrSeriesId == null || string.IsNullOrEmpty(entry.SonarrEpisodeIds) || entry.SonarrSharedFile) return null;
+                if (!TrySonarrConfig(out var surl, out var skey)) return null;
+                string found = null; var foundNorm = ""; var count = 0;
+                foreach (var eid in ParseIdCsv(entry.SonarrEpisodeIds))
+                {
+                    var ep = JObject.Parse(GetJson(surl + "/api/v3/episode/" + eid, skey));
+                    if (ep["series"]?["id"]?.Value<int>() != entry.SonarrSeriesId) return null; // identity drift
+                    var fpath = ep["episodeFile"]?["path"]?.Value<string>();
+                    if (fpath == null) return null; // no file record = no positive evidence
+                    var n = NormalizePath(fpath);
+                    if (n.Length == 0 || n == old) return null; // stale record: still points home
+                    if (count > 0 && foundNorm != n) return null; // several different files: ambiguous
+                    found = fpath; foundNorm = n; count++;
+                }
+                return count == 1 ? found : null;
+            }
+        }
+        catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: provider evidence read failed for {Title} - adoption skipped", entry.Title); }
+        return null;
+    }
+
+    private bool ProviderReplacementMatches(StubEntry entry, string replacementPath)
+    {
+        var p = ProviderReplacementPath(entry);
+        return p != null && NormalizePath(p) == NormalizePath(replacementPath);
+    }
+
+    /// <summary>Commit the move under BOTH per-path locks (deterministic order - no
+    /// deadlock against a concurrent op on the other path), revalidating every evidence
+    /// fact first: entry state/path unchanged, old path STILL confirmed missing, new path
+    /// STILL a definitely real file, and no other entry owning the new id or path in any
+    /// state. The recorded history rides along; only id, path and state change.</summary>
+    private bool CommitAdoption(StubEntry candidate, BaseItem replacement)
+    {
+        var oldPath = candidate.Path;
+        var newPath = replacement.Path;
+        var newId = replacement.Id.ToString();
+        if (string.IsNullOrWhiteSpace(newPath) || string.IsNullOrWhiteSpace(newId)) return false;
+        var lkOld = StubRegistry.PathLock(oldPath);
+        var lkNew = StubRegistry.PathLock(newPath);
+        var oldFirst = string.CompareOrdinal(NormalizePath(oldPath), NormalizePath(newPath)) <= 0;
+        var first = oldFirst ? lkOld : lkNew;
+        var second = oldFirst ? lkNew : lkOld;
+        if (!System.Threading.Monitor.TryEnter(first)) return false; // busy: defer to the next event/pass
+        var secondHeld = false;
+        try
+        {
+            secondHeld = System.Threading.Monitor.TryEnter(second);
+            if (!secondHeld) return false;
+            try
+            {
+                var live = _registry.FindByItem(candidate.ItemId);
+                if (live == null) return false;
+                if (live.State != candidate.State || live.Kind != candidate.Kind) return false;
+                if (!string.Equals(live.Path, oldPath, StringComparison.Ordinal)) return false;
+                if (ArchiveFileProbe.Probe(oldPath) != ArchiveFileState.VerifiedMissing) return false;
+                if (ArchiveFileProbe.Probe(newPath) != ArchiveFileState.Exists || !IsDefinitelyReal(newPath)) return false;
+                // ownership across ALL states: FindByPath only sees stubbed entries, the
+                // snapshot is the authority on who claims the replacement's id/path
+                foreach (var other in _registry.Snapshot())
+                {
+                    if (string.Equals(other.ItemId, candidate.ItemId, StringComparison.Ordinal) && string.Equals(other.Path, oldPath, StringComparison.Ordinal)) continue;
+                    if (string.Equals(other.ItemId, newId, StringComparison.OrdinalIgnoreCase)) return false;
+                    if (string.Equals(other.Path, newPath, StubRegistry.PathCmp)) return false;
+                }
+                // MOVE in place (the registry is a flat list - Mutate by the OLD id, then
+                // rewrite id/path/state; no Put: it would match on neither old nor new key)
+                _registry.Mutate(candidate.ItemId, x => { x.ItemId = newId; x.Path = newPath; x.State = "restored"; });
+                if (!_registry.Save()) _log.LogWarning("Archive on Delete: registry save failed after replacement adoption of {Title} - a restart reconciles from the file evidence", live.Title);
+                StripMarkers(replacement); // replace-on-rename can carry the old markers over; idempotent
+                _log.LogInformation("Archive on Delete: {Title} was renamed - entry moved onto the replacement ({New}), provider-verified restore (history kept)", live.Title, newPath);
+                return true;
+            }
+            finally { if (secondHeld) System.Threading.Monitor.Exit(second); }
+        }
+        finally { System.Threading.Monitor.Exit(first); }
     }
 
     private void OnItemUpdatedForBadge(object sender, ItemChangeEventArgs e)
@@ -2817,6 +2994,11 @@ public class StubService
                 }
                 if (pfs == ArchiveFileState.VerifiedMissing)
                 {
+                    // Replace-on-rename may have happened while the server was DOWN (the
+                    // ItemAdded event was missed): the provider record can still prove the
+                    // replacement. Adoption keeps the entry's history on the new item;
+                    // without evidence the flip below stands.
+                    if (TryAdoptReplacementForEntry(live)) { changed = true; continue; }
                     // NEVER call a missing file "restored" - it is missing
                     _registry.Mutate(live.ItemId, x => x.State = "missing");
                     changed = true;
@@ -2894,6 +3076,12 @@ public class StubService
                 {
                     _registry.Mutate(live.ItemId, x => x.State = "restored");
                     restoredItemIds.Add(live.ItemId);
+                    changed = true;
+                }
+                else if (pfs2 == ArchiveFileState.VerifiedMissing && TryAdoptReplacementForEntry(live))
+                {
+                    // rename replacement proven from the provider record (event missed
+                    // while down, or the flip to missing ran first): move the entry on
                     changed = true;
                 }
                 else if (live.State == "deleted" && pfs2 == ArchiveFileState.Exists && StubFormat.Inspect(live.Path).IsConfirmedStub)
