@@ -2262,7 +2262,6 @@ public class StubService
         var entry = _registry.FindByItem(itemId);
         if (entry == null) return (false, "Not archived");
         var removedNow = false;
-        var dirName = Path.GetDirectoryName(entry.Path);
         var msg = "";
         if (entry.State == "stubbed")
         {
@@ -2276,11 +2275,10 @@ public class StubService
                 // Removing the placeholder is NOT restoration: the title now AWAITS the real file.
                 e.State = "awaiting-restoration";
                 _registry.Put(e);
-            }, "Placeholder removed - title awaits restoration", out var dn);
+            }, "Placeholder removed - title awaits restoration", out _);
             if (!ok) return (false, m);
             removedNow = true;
             msg = m;
-            dirName = dn;
         }
         else if (entry.State == "awaiting-restoration")
         {
@@ -2311,13 +2309,13 @@ public class StubService
                 return (true, "Real file detected at the path - title is restored; markers cleared");
             }
             if (rfs == ArchiveFileState.Exists)
-                return (false, "File at the recorded path is not a confirmed real file yet - retry NOT run; retry once the real file is back at " + dirName);
+                return (false, "File at the recorded path is not a confirmed real file yet - retry NOT run; retry once the real file is back at " + entry.Path);
             if (rfs == ArchiveFileState.Uncertain)
                 return (false, "Filesystem state at the recorded path is uncertain (storage inaccessible?) - retry NOT run; check the drive/network and try again");
             msg = "Retry: placeholder already removed - re-running the provider side";
         }
         else if (entry.State == "missing")
-            return (false, "No file at the recorded path and no committed archive to remove - the placeholder was removed but the registry commit did not land. Drop the real file back at " + dirName + " (it re-attaches automatically), or re-request the title (Reacquire)");
+            return (false, "No file at the recorded path and no committed archive to remove - the placeholder is gone. Drop the real file back at " + entry.Path + " (detected when the library item still exists), or re-request the title (Reacquire)");
         else return (false, "Nothing to unarchive (state: " + entry.State + ")");
         var remNote = "";
         var providerFailed = false;
@@ -2392,19 +2390,18 @@ public class StubService
         // markers the moment a verified real file is back at the path.
         if (providerFailed && !removedNow) return (false, msg + remNote);
         if (!removedNow && !providerRan)
-            return (false, "Retry: placeholder already removed, but no restoration provider is configured for this title - drop the real file back at " + dirName + " (watch history stays with the item)");
-        return (true, msg + ". Drop the real file back at " + dirName + " (watch history stays with the item); [Archived] markers stay until the real file is back" + remNote + seerrNote);
+            return (false, "Retry: placeholder already removed, but no restoration provider is configured for this title - drop the real file back at " + entry.Path);
+        return (true, msg + ". Drop the real file back at " + entry.Path + "; [Archived] markers stay until the real file is back" + remNote + seerrNote);
     }
 
     public (bool ok, string message) Reacquire(string itemId)
     {
         var entry = _registry.FindByItem(itemId);
         if (entry == null) return (false, "No registry entry for that item");
-        // "deleted" (tombstoned) AND "missing" (placeholder removed, registry commit never
-        // landed - Reconcile's verdict for a confirmed absence) are both re-requestable:
-        // no file exists either way, so a provider re-request risks nothing.
+        // "deleted" (tombstoned) AND "missing" (Reconcile's verdict for a CONFIRMED
+        // absence of the file) are both re-requestable: no file exists either way, so a
+        // provider re-request risks nothing.
         if (entry.State != "deleted" && entry.State != "missing") return (false, entry.State == "stubbed" ? "Still archived - use Unstub instead" : "Entry is neither archived nor removed (state: " + entry.State + ")");
-        var dirName = Path.GetDirectoryName(entry.Path);
         // Provider acceptance FIRST: never report success the provider did not accept,
         // and never claim automation where there is none. State changes only after acceptance.
         var isMovie = entry.Kind == "movie";
@@ -2415,11 +2412,11 @@ public class StubService
         // stands whenever Seerr cannot act either; the state stays untouched.
         string directFail = null;
         if (!isMovie && !hasSonarr)
-            directFail = "No restoration provider for " + entry.Kind + " titles yet (automation pending) - drop the real file back at " + dirName + " and it re-attaches automatically";
+            directFail = "No restoration provider for " + entry.Kind + " titles yet (automation pending) - drop the real file back at " + entry.Path;
         else if (isMovie && !TryRadarrConfig(out _, out _))
-            directFail = "No restoration provider configured - drop the real file back at " + dirName + " (watch history stays with the item)";
+            directFail = "No restoration provider configured - drop the real file back at " + entry.Path;
         else if (!isMovie && !TrySonarrConfig(out _, out _))
-            directFail = "No restoration provider configured - drop the real file back at " + dirName + " (watch history stays with the item)";
+            directFail = "No restoration provider configured - drop the real file back at " + entry.Path;
         else
         {
             // The match is verified LIVE (stored ids alone are
@@ -2431,16 +2428,16 @@ public class StubService
                 var why = vp.Unreachable
                     ? "Radarr unreachable or the movie is gone"
                     : (vp.Note.Length > 0 ? vp.Note : "no verified Radarr match for the recorded path");
-                directFail = "Re-request NOT accepted (" + why + ") - state unchanged; retry, or restore manually at " + dirName;
+                directFail = "Re-request NOT accepted (" + why + ") - state unchanged; retry, or restore manually at " + entry.Path;
             }
             else if (!isMovie && vp.SonarrShared)
-                directFail = "No restoration provider for episode titles yet (shared multi-episode file - manual restore stays) - drop the real file back at " + dirName;
+                directFail = "No restoration provider for episode titles yet (shared multi-episode file - manual restore stays) - drop the real file back at " + entry.Path;
             else if (!isMovie && vp.SonarrCsv == null)
             {
                 var why2 = vp.Unreachable
                     ? "Sonarr unreachable or the episode is gone"
                     : (vp.Note.Length > 0 ? vp.Note : "no verified Sonarr match for the recorded file");
-                directFail = "Re-request NOT accepted (" + why2 + ") - state unchanged; retry, or restore manually at " + dirName;
+                directFail = "Re-request NOT accepted (" + why2 + ") - state unchanged; retry, or restore manually at " + entry.Path;
             }
             else
             {
@@ -2448,7 +2445,7 @@ public class StubService
                     ? UpdateRadarrMonitored(entry, true, vp.RadarrId, Cfg.TriggerSearchOnReacquire)
                     : UpdateSonarrMonitored(entry, true, vp.SonarrCsv, Cfg.TriggerSearchOnReacquire);
                 if (err != null)
-                    directFail = "Re-request NOT accepted (" + err + ") - state unchanged; retry, or restore manually at " + dirName;
+                    directFail = "Re-request NOT accepted (" + err + ") - state unchanged; retry, or restore manually at " + entry.Path;
                 else
                 {
                     // No marker stripping here either: the provider ACCEPTED the re-request, but

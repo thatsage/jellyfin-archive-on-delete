@@ -117,5 +117,5 @@ public class PluginConfiguration : BasePluginConfiguration
         "Original size (bytes): {originalSize}\n" +
         "Watched by: {watchedBy}\n" +
         "Archived at: {date}\n" +
-        "This is a placeholder. Delete this stub and restore the real file (Radarr re-grab) to make it playable again - the watched history stays with the item.";
+        "This is a placeholder. Delete this stub and restore the real file (Radarr re-grab) to make it playable again.";
 }

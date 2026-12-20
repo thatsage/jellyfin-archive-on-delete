@@ -2222,7 +2222,7 @@ Test("SW1 missing state: Unstub refuses honestly with guidance, state untouched"
 {
     var data = Path.Combine(tmpRoot, "sw1-" + Guid.NewGuid().ToString("N"));
     Directory.CreateDirectory(data);
-    var pth = Path.Combine(data, "T", "Movie.mkv"); // NO file: the commit never landed
+    var pth = Path.Combine(data, "T", "Movie.mkv"); // NO file: the placeholder is gone
     var id = Guid.NewGuid().ToString();
     var reg = new StubRegistry(data);
     PutEntry(reg, id, pth, "missing", "opSW1");
@@ -2231,6 +2231,7 @@ Test("SW1 missing state: Unstub refuses honestly with guidance, state untouched"
     env.Svc.Sender = req => { calls.Add(req.Method.ToString() + " " + req.RequestUri.PathAndQuery); return ArrOk("[]"); };
     var (ok, msg) = env.Svc.UnstubItem(id, true);
     Check("SW1 refused with guidance", !ok && msg.Contains("Drop the real file back") && msg.Contains("Reacquire"), msg);
+    Check("SW1 guidance carries the FULL recorded path (file, not just folder)", msg.Contains(pth), msg);
     Check("SW1 state untouched", EntryState(reg, pth) == "missing", EntryState(reg, pth) ?? "null");
     Check("SW1 zero provider calls", calls.Count == 0, string.Join(" | ", calls));
 });
