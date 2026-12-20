@@ -217,7 +217,7 @@
                         arr.forEach(function (lib) {
                             var id = aodNormId(lib.ItemId || lib.Id);
                             if (!id) return;
-                            var on = aodLibAllowMode ? sel.indexOf(id) >= 0 : exc.indexOf(id) < 0;
+                            var on = (!aodLibAllowMode || sel.indexOf(id) >= 0) && exc.indexOf(id) < 0;
                             html += '<li><label><input is="emby-checkbox" type="checkbox" class="aod-lib" data-id="' + aodEsc(id) + '"' + (on ? ' checked' : '') + ' /> <span>' + aodEsc(lib.Name || id) + '</span></label></li>';
                         });
                         html += '</ul><p style="opacity:.75;margin:0 0 10px 0"><i>Delete inside an excluded library performs a normal Jellyfin delete: item and file are removed permanently - no stub, no watch history.</i></p>';
@@ -325,7 +325,7 @@
                     .catch(function (err) {
                         // honest failure: an unsuccessful HTTP response or an unreachable
                         // server must never masquerade as an empty archive list
-                        var detail = err && err.message ? ' (' + err.message + ')' : '';
+                        var detail = err && err.message ? ' (' + aodEsc(err.message) + ')' : '';
                         var a = document.getElementById('aod-stubbed');
                         if (a) a.innerHTML = '<p><i>The archive list could not be loaded - the server is unreachable or returned an error' + detail + ', so no entries are shown. Reload the page to try again.</i></p>';
                         var b = document.getElementById('aod-tombstones');

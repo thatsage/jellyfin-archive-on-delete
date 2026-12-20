@@ -1493,6 +1493,8 @@ Test("H16b dashboard list actions match what the backend accepts", () =>
     Check("H16b re-requested shows guidance, not a dead button", html.Contains("A re-request is already outstanding"));
     // manual restoration guidance must name the original path and filename
     Check("H16b manual guidance names the original path and filename", html.Contains("original path and filename shown above"));
+    // an unsuccessful/unreachable list load must surface an escaped error, never an empty list
+    Check("H16b list-load error honest + escaped", html.Contains("The archive list could not be loaded") && html.Contains("aodEsc(err.message)"));
 });
 
 // ================= restoration completion, marker policy, play-to-restore =================
@@ -3635,6 +3637,7 @@ Test("S6 dashboard picker guards: no-flip empty allow-list, GUID-case-normalized
     if (html == null) return;
     Check("S6 empty allow-list cannot flip to all", html.Contains("aodLibAllowMode && ids.length === 0") && html.Contains("unchecking all keeps nothing covered"));
     Check("S6 ids normalized both sides", html.Contains("function aodNormId") && html.Contains("aodNormId(lib.ItemId || lib.Id)"));
+    Check("S6 exclusions win even in allow mode", html.Contains("(!aodLibAllowMode || sel.indexOf(id) >= 0) && exc.indexOf(id) < 0"));
     Check("S6 legacy toggle wording honest", html.Contains("only used when Library coverage is switched off"));
 });
 
