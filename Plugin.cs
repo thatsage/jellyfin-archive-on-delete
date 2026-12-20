@@ -24,8 +24,6 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
 
     public static PluginConfiguration Config => Instance?.Configuration ?? new PluginConfiguration();
 
-    public static StubRegistry Registry => PluginServiceRegistrator.RegistryInstance;
-
     public IEnumerable<PluginPageInfo> GetPages() => new[]
     {
         new PluginPageInfo

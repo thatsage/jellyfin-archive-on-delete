@@ -82,7 +82,8 @@ public class StubController : ControllerBase
     }
 
     /// <summary>Explicitly and permanently remove an archived title: stub file gone, tombstone kept
-    /// for re-request. The ONLY path to permanent removal - the delete filter never does this.</summary>
+    /// for re-request. The native delete path reaches the same purge on a SECOND delete of a
+    /// verified stub - this endpoint is the explicit one-shot version.</summary>
     [HttpPost("Purge")]
     public ActionResult<object> Purge([FromBody] ItemRequest req)
     {

@@ -102,11 +102,12 @@ public class StubOnDeleteFilter : IAsyncActionFilter
         // actions (archive + purge) in one request, real media is never permanently deleted.
         if (BulkDeleteRoute.IsMatch(pathValue) && svc.Cfg.StubOnDelete)
         {
-            var blocked = BulkBlocked(svc, http);
+            // Parse the bulk ids ONCE: the gate and the batch share one array.
+            var ids = (http.Request.Query["ids"].ToString() ?? "")
+                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            var blocked = BulkBlocked(svc, http, ids);
             if (blocked.Count > 0)
             {
-                var ids = (http.Request.Query["ids"].ToString() ?? "")
-                    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
                 context.Result = RunBulk(svc, http, log, ids);
                 return;
             }
@@ -239,8 +240,7 @@ public class StubOnDeleteFilter : IAsyncActionFilter
                     var (a, al, pu, sk, fl, pp) = svc.ArchiveContainer(verdict.Item, CurrentUserId(http), allowPurge: true);
                     var cname = verdict.Name ?? itemId;
                     var nothingManaged = a == 0 && al == 0 && pu == 0;
-                    var cleanNoRemainingManaged = a == 0 && al == 0 && sk.Count == 0 && fl.Count == 0 && pp.Count == 0;
-                    if (cleanNoRemainingManaged)
+                    if (ContainerBatchClean(a, al, sk, fl, pp))
                     {
                         // Fully clean batch (nothing skipped/failed/pending/kept): remove the
                         // container's library entries entry-only (DeleteFileLocation=false).
@@ -393,10 +393,8 @@ public class StubOnDeleteFilter : IAsyncActionFilter
     /// <summary>Ids from a bulk DELETE ?ids=... that must NOT reach the native delete (they
     /// are handled as a batch with the same per-file gates; a failed authorization probe blocks
     /// the whole bulk, fail closed).</summary>
-    private static List<string> BulkBlocked(StubService svc, HttpContext http)
+    private static List<string> BulkBlocked(StubService svc, HttpContext http, string[] ids)
     {
-        var ids = (http.Request.Query["ids"].ToString() ?? "")
-            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         var blocked = new List<string>();
         foreach (var id in ids)
             if (InArchiveScope(svc, http, id)) blocked.Add(id);
@@ -506,11 +504,9 @@ public class StubOnDeleteFilter : IAsyncActionFilter
                     foreach (var line in sk) report.Add(name + " > " + line);
                     foreach (var line in fl) report.Add(name + " > " + line);
                     foreach (var line in pp) notes.Add(name + " > " + line);
-                    // Same clean rule as the single-item container path: nothing newly
-                    // archived, nothing kept-archived, nothing skipped/failed/pending
-                    // (purges allowed) - covers fully purged, already-empty and fully
-                    // tombstoned containers. Mixed content never reaches here.
-                    if (a == 0 && al == 0 && sk.Count == 0 && fl.Count == 0 && pp.Count == 0)
+                    // Same clean rule as the single-item container path (shared
+                    // predicate - one definition of "fully clean batch").
+                    if (ContainerBatchClean(a, al, sk, fl, pp))
                     {
                         if (svc.HasRestoredDescendant(v.Item))
                             report.Add(name + ": media reappeared under the container - entry kept (delete again to re-archive)");
@@ -553,6 +549,13 @@ public class StubOnDeleteFilter : IAsyncActionFilter
             ? new StatusCodeResult(StatusCodes.Status204NoContent)
             : (IActionResult)new ObjectResult(summary) { StatusCode = StatusCodes.Status200OK };
     }
+
+    /// <summary>The shared "fully clean container batch" rule (single-container path AND
+    /// bulk): nothing newly archived, nothing kept-archived, nothing skipped, failed or
+    /// persistence-pending (purges are allowed) - covers fully purged, already-empty and
+    /// fully tombstoned containers. Mixed content never qualifies.</summary>
+    private static bool ContainerBatchClean(int a, int al, List<string> sk, List<string> fl, List<string> pp)
+        => a == 0 && al == 0 && sk.Count == 0 && fl.Count == 0 && pp.Count == 0;
 
     /// <summary>Would this id be archived if deleted? (same gates as Evaluate)</summary>
     private static bool InArchiveScope(StubService svc, HttpContext http, string itemId)

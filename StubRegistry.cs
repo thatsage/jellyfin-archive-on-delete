@@ -226,39 +226,9 @@ public class StubRegistry
         }
     }
 
-    /// <summary>Find by item id OR path (either may be null), apply a change to the
-    /// LIVE entry and persist immediately. Returns true only when an entry matched
-    /// and the save succeeded - callers must not treat a false result as committed.</summary>
-    public bool MutateEntry(string itemId, string path, Action<StubEntry> change)
-    {
-        var norm = NormId(itemId);
-        lock (_lock)
-        {
-            var e = _entries.FirstOrDefault(x =>
-                (norm.Length > 0 && NormId(x.ItemId) == norm) ||
-                (path != null && string.Equals(x.Path, path, PathCmp)));
-            if (e == null) return false;
-            change(e);
-            return SaveLocked();
-        }
-    }
-
-    /// <summary>Save without re-acquiring the lock (caller already holds it).</summary>
-    private bool SaveLocked()
-    {
-        try
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(RegistryPath));
-            var snapshot = _entries.Select(e => e.ShallowCopy()).ToList();
-            var tmp = RegistryPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            File.WriteAllText(tmp, JsonConvert.SerializeObject(snapshot, Formatting.Indented), new UTF8Encoding(false));
-            using (var fs = new FileStream(tmp, FileMode.Open, FileAccess.Write)) fs.Flush(true); // power-cut durability before the rename
-            File.Move(tmp, RegistryPath, true);
-            return true;
-        }
-        catch { return false; }
-    }
-
+    /// <summary>Atomic persist: temp file + full flush (power-cut durability) + rename.
+    /// Virtual seam for the save-failure tests (FailAfterSave); never let a partial
+    /// write escape - the temp+rename contract is what makes that true.</summary>
     public virtual bool Save()
     {
         lock (_lock)

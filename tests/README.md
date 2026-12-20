@@ -21,11 +21,8 @@ dotnet run --project tests -v q          # official 12.4 NuGet references (defau
 dotnet run --project tests -v q -p:JfDir="<Jellyfin server dir>"   # server assemblies
 ```
 
-Expected output ends with:
-
-```
-=== 1032 passed, 0 failed ===    (Linux differs slightly - platform checks exercise the real host filesystem)
-```
+Expected output ends with a `=== N passed, 0 failed ===` summary (N varies by platform -
+the platform checks exercise the real host filesystem).
 
 Exit code is 0 only when everything passes (usable in CI — `.github/workflows/ci.yml`
 runs this on ubuntu-latest and windows-latest).

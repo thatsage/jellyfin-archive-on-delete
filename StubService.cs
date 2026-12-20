@@ -48,7 +48,6 @@ public class StubService
     private readonly StubRegistry _registry;
     private readonly ISessionManager _sessions;
     private readonly ILogger<StubService> _log;
-    private int _reconciled;
     private bool _journalCorrupted;
     /// <summary>Play-to-restore in-flight guard (itemId): a second play attempt while one
     /// restoration request is running does nothing - duplicate prevention on top of the
@@ -530,11 +529,6 @@ public class StubService
             var entry = _registry.FindByItem(item.Id.ToString());
             if (entry == null)
             {
-                // Replace-on-rename: the new item may REPLACE an archived entry whose file
-                // was renamed (provider-verified adoption). Runs BEFORE the container
-                // recompute so the container sees the post-adoption states.
-                try { TryAdoptReplacement(item); }
-                catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: replacement adoption skipped"); }
                 // Brand-new title, no archive history - but a new episode/season under a
                 // marked container breaks its fully-archived status: recompute ancestors.
                 if (item is Episode or Season)
@@ -602,286 +596,6 @@ public class StubService
             return false;
         }
         finally { System.Threading.Monitor.Exit(lk); }
-    }
-
-    // ---------- provider-evidence replacement adoption (Jellyfin replace-on-rename) ----------
-
-    /// <summary>States whose entry is an OUTSTANDING restoration - the rename window
-    /// adoption covers. Tombstones (deleted) stay out (Reacquire covers them) and so
-    /// does "restored": a completed restoration is done - the plugin tracks outstanding
-    /// restorations, it does not follow finished titles through every later rename.</summary>
-    private static bool IsAdoptionCandidateState(string state)
-        => state == "stubbed" || state == "missing" || state == "awaiting-restoration" || state == "re-requested";
-
-    /// <summary>Reads-per-scan budget: every newly added movie/episode scans the registry
-    /// for claimants, so the targeted provider reads of ONE scan must stay bounded - a big
-    /// library import must never turn into an unbounded synchronous provider storm. When
-    /// the budget runs out mid-scan the result is null ("defer"), never a partial verdict.</summary>
-    private const int AdoptionReadBudget = 5;
-
-    /// <summary>Jellyfin REPLACES a renamed file's item: the old item leaves the library and
-    /// a NEW one (new ItemId, new path) takes its place - the registry entry (old id, old
-    /// path) would otherwise never meet its replacement. When ALL of these hold, the entry
-    /// is MOVED onto the replacement (new ItemId + path, state restored) with its recorded
-    /// history (provider ids, stub time, Seerr identity) intact:
-    ///   - the recorded path is CONFIRMED missing (uncertain storage never adopts),
-    ///   - the recorded *arr identity's CURRENT file path in the provider IS the
-    ///     replacement's path (targeted single-resource reads - never a library-wide
-    ///     sweep, never filename guessing; a stale same-path record is NOT evidence),
-    ///   - the provider resource still IS the recorded movie/episode (independent identity
-    ///     check - a reused id in a rebuilt provider DB must not impersonate),
-    ///   - the replacement is a DEFINITELY real file of the matching kind,
-    ///   - no other entry owns the new id or path in ANY state, and the identity claim
-    ///     is unique (two candidates -> conflict, adopt neither - the SAME rule on both
-    ///     the event path and the reconcile path).
-    /// Shared multi-episode files (newly shared included), ambiguous identities and
-    /// unavailable providers refuse. Provider reads happen BEFORE any lock; under the
-    /// per-path locks the filesystem and registry facts are revalidated before the move
-    /// commits. Watch history is Jellyfin's business: a provider-verified replacement
-    /// carries it - the plugin never touches user data.</summary>
-    private bool TryAdoptReplacement(BaseItem replacement)
-    {
-        if (_registry.CorruptionDetected || replacement == null) return false;
-        var replPath = replacement.Path;
-        if (string.IsNullOrWhiteSpace(replPath)) return false;
-        var matches = AdoptionCandidates(replacement);
-        if (matches == null || matches.Count == 0) return false; // null = budget exhausted: defer, never adopt on partial evidence
-        if (matches.Count > 1)
-        {
-            _log.LogWarning("Archive on Delete: {Count} archive entries claim the replacement {Path} - adoption refused (conflict); resolve manually", matches.Count, replPath);
-            return false;
-        }
-        return CommitAdoption(matches[0], replacement);
-    }
-
-    /// <summary>Entries that could own this replacement: a LOCAL scan (registry snapshot -
-    /// no provider, no library) narrowed by targeted provider reads. NEVER called under a
-    /// path lock. excludeItemId skips the entry whose own evidence is already in hand
-    /// (the reconcile path knows its own replacement; a DIFFERENT claimant is a conflict).
-    /// An EMPTY list = no claimants; null = the scan could not complete (read budget
-    /// exhausted): defer, never adopt on partial evidence.</summary>
-    private List<StubEntry> AdoptionCandidates(BaseItem replacement, string excludeItemId = null)
-    {
-        var replPath = replacement.Path;
-        if (string.IsNullOrWhiteSpace(replPath)) return null;
-        var matches = new List<StubEntry>();
-        var reads = 0;
-        foreach (var e in _registry.Snapshot())
-        {
-            if (!IsAdoptionCandidateState(e.State)) continue;
-            if (excludeItemId != null && string.Equals(e.ItemId, excludeItemId, StringComparison.OrdinalIgnoreCase)) continue;
-            if (string.Equals(e.ItemId, replacement.Id.ToString(), StringComparison.OrdinalIgnoreCase)) continue;
-            var kindOk = e.Kind == "movie" ? replacement is Movie : e.Kind == "episode" && replacement is Episode;
-            if (!kindOk) continue;
-            if (e.Kind == "movie" ? e.RadarrMovieId == null : e.SonarrSeriesId == null || string.IsNullOrEmpty(e.SonarrEpisodeIds) || e.SonarrSharedFile) continue;
-            if (ArchiveFileProbe.Probe(e.Path) != ArchiveFileState.VerifiedMissing) continue; // absence must be CONFIRMED
-            if (reads >= AdoptionReadBudget) { _log.LogDebug("Archive on Delete: adoption scan for {Path} hit the read budget - deferred", replPath); return null; }
-            reads++;
-            if (!ProviderReplacementMatches(e, replPath)) continue; // provider read - no lock held here
-            matches.Add(e);
-        }
-        return matches;
-    }
-
-    /// <summary>The snapshot facts an adoption was pre-resolved from still hold for the
-    /// reloaded entry (a concurrent mutation defers adoption to the next pass - the
-    /// evidence was gathered for the OLD facts, never reused across a change).</summary>
-    private static bool SameAdoptionFacts(StubEntry live, StubEntry snap)
-        => live.State == snap.State && live.Kind == snap.Kind
-        && string.Equals(live.Path, snap.Path, StringComparison.Ordinal)
-        && live.RadarrMovieId == snap.RadarrMovieId
-        && live.SonarrSeriesId == snap.SonarrSeriesId
-        && string.Equals(live.SonarrEpisodeIds, snap.SonarrEpisodeIds, StringComparison.Ordinal)
-        && live.SonarrSharedFile == snap.SonarrSharedFile;
-
-    /// <summary>Resolve the replacement item for an entry's provider record WITHOUT adopting:
-    /// the provider record names the new path; a TARGETED path query (never a library-wide
-    /// enumeration) resolves the item there. Provider HTTP and the library query run OUTSIDE
-    /// every path lock - callers revalidate under the lock. null = no evidence (stale/same
-    /// path, identity unverifiable, unavailable, item absent or several).</summary>
-    private BaseItem ResolveReplacementForEntry(StubEntry live)
-    {
-        var p = ProviderReplacementPath(live);
-        if (string.IsNullOrEmpty(p)) return null;
-        try
-        {
-            var types = live.Kind == "movie" ? new[] { BaseItemKind.Movie } : new[] { BaseItemKind.Episode };
-            var q = new InternalItemsQuery { Recursive = true, Path = p, IncludeItemTypes = types };
-            var hits = _library.GetItemList(q).Where(i => string.Equals(NormalizePath(i.Path), NormalizePath(p), StringComparison.Ordinal)).ToList();
-            return hits.Count == 1 ? hits[0] : null; // absent, filter-ambiguous or several: never guess
-        }
-        catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: replacement lookup at {Path} failed - adoption skipped", p); return null; }
-    }
-
-    /// <summary>The provider's CURRENT file path for the recorded identity, when it DIFFERS
-    /// from the recorded path (a same-path record is stale, not evidence). Targeted
-    /// single-resource reads only; unreachable provider, missing file record, identity drift,
-    /// episode-number mismatch, a newly shared file or ambiguity all answer null. The stored
-    /// numeric id is NEVER trusted on its own: the resource behind it must still BE the
-    /// recorded movie/episode (title + TMDb id for Radarr; series, season/episode for
-    /// Sonarr) - a rebuilt or replaced provider database that reuses ids for unrelated
-    /// media fails the identity check and adoption defers. NEVER called under a lock.</summary>
-    private string ProviderReplacementPath(StubEntry entry)
-    {
-        var old = NormalizePath(entry.Path);
-        try
-        {
-            if (entry.Kind == "movie")
-            {
-                if (entry.RadarrMovieId == null || !TryRadarrConfig(out var rurl, out var rkey)) return null;
-                var m = JObject.Parse(GetJson(rurl + "/api/v3/movie/" + entry.RadarrMovieId.Value, rkey));
-                if (!RadarrIdentityMatches(entry, m)) return null; // reused id: not the recorded movie
-                var fpth = m["movieFile"]?["path"]?.Value<string>();
-                if (fpth == null) return null;
-                var n = NormalizePath(fpth);
-                return n.Length > 0 && n != old ? fpth : null;
-            }
-            if (entry.Kind == "episode")
-            {
-                if (entry.SonarrSeriesId == null || string.IsNullOrEmpty(entry.SonarrEpisodeIds) || entry.SonarrSharedFile) return null;
-                if (!TrySonarrConfig(out var surl, out var skey)) return null;
-                var (recSeason, recEpisode) = RecordedEpisodeNumbers(entry);
-                if (recSeason == null || recEpisode == null) return null; // unparseable: identity unverifiable - defer
-                var eids = ParseIdCsv(entry.SonarrEpisodeIds);
-                string found = null; var foundNorm = ""; var count = 0; int? sharedFileId = null;
-                foreach (var eid in eids)
-                {
-                    var ep = JObject.Parse(GetJson(surl + "/api/v3/episode/" + eid, skey));
-                    if (ep["series"]?["id"]?.Value<int>() != entry.SonarrSeriesId) return null; // identity drift
-                    // the episode at the stored id must still be the RECORDED season/episode
-                    if (ep["seasonNumber"]?.Value<int>() != recSeason || ep["episodeNumber"]?.Value<int>() != recEpisode) return null;
-                    var fpath = ep["episodeFile"]?["path"]?.Value<string>();
-                    if (fpath == null) return null; // no file record = no positive evidence
-                    var n = NormalizePath(fpath);
-                    if (n.Length == 0 || n == old) return null; // stale record: still points home
-                    if (count > 0 && foundNorm != n) return null; // several different files: ambiguous
-                    found = fpath; foundNorm = n; count++;
-                    var fid0 = ep["episodeFileId"]?.Value<int>();
-                    var fid = fid0 is > 0 ? fid0 : ep["episodeFile"]?["id"]?.Value<int>();
-                    if (fid is > 0) sharedFileId = fid;
-                }
-                if (count != 1) return null;
-                // the file may have GAINED episodes since the archive (newly shared):
-                // detect it from the CURRENT series listing before trusting the evidence
-                if (sharedFileId is int sfd && SonarrFileIsShared(surl, skey, entry.SonarrSeriesId.Value, sfd, eids)) return null;
-                return found;
-            }
-        }
-        catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: provider evidence read failed for {Title} - adoption skipped", entry.Title); }
-        return null;
-    }
-
-    /// <summary>Independent identity check for the movie at the stored id: the recorded
-    /// title must match, and a recorded Seerr/TMDb id must agree when both sides have
-    /// one (a recorded id the provider cannot confirm is unverifiable - defer).</summary>
-    private static bool RadarrIdentityMatches(StubEntry entry, JObject m)
-    {
-        var title = m["title"]?.Value<string>();
-        if (string.IsNullOrWhiteSpace(entry.Title) || string.IsNullOrWhiteSpace(title)) return false;
-        if (!string.Equals(title.Trim(), entry.Title.Trim(), StringComparison.OrdinalIgnoreCase)) return false;
-        if (!string.IsNullOrWhiteSpace(entry.SeerrTmdbId))
-        {
-            var tmdb = m["tmdbId"]?.Value<int>();
-            if (tmdb == null || tmdb.Value.ToString(CultureInfo.InvariantCulture) != entry.SeerrTmdbId.Trim()) return false;
-        }
-        return true;
-    }
-
-    /// <summary>True when an episode OTHER than the recorded ones now references the same
-    /// file (the file was re-shared since the archive). Bounded pagination, same Sonarr
-    /// contract as the archive-time lookup.</summary>
-    private bool SonarrFileIsShared(string url, string key, int seriesId, int fileId, List<int> recordedEids)
-    {
-        var all = new List<JToken>();
-        ScanSonarrEpisodes(url, key, seriesId, all);
-        foreach (var e2 in all)
-        {
-            var id = e2["id"]?.Value<int>();
-            if (id != null && recordedEids.Contains(id.Value)) continue;
-            var f2 = e2["episodeFileId"]?.Value<int>() is int x2 ? x2 : e2["episodeFile"]?["id"]?.Value<int>();
-            if (f2 == fileId) return true;
-        }
-        return false;
-    }
-
-    private bool ProviderReplacementMatches(StubEntry entry, string replacementPath)
-    {
-        var p = ProviderReplacementPath(entry);
-        return p != null && NormalizePath(p) == NormalizePath(replacementPath);
-    }
-
-    /// <summary>Commit the move under BOTH per-path locks (deterministic order - no
-    /// deadlock against a concurrent op on the other path), revalidating every evidence
-    /// fact first: entry state/path unchanged, old path STILL confirmed missing, new path
-    /// STILL a definitely real file, and no other entry owning the new id or path in any
-    /// state. The recorded history rides along; id, path and state change, and the marker
-    /// OWNERSHIP flags (TagAdded/MarkersPending/ApplyPending) do NOT transfer: they describe
-    /// the OLD item's metadata - the replacement's own markers are the user's until proven
-    /// otherwise. A failed registry commit rolls the move back in memory: no marker or
-    /// artwork cleanup, no success claim - a later pass retries the whole adoption.</summary>
-    private bool CommitAdoption(StubEntry candidate, BaseItem replacement)
-    {
-        var oldPath = candidate.Path;
-        var newPath = replacement.Path;
-        var newId = replacement.Id.ToString();
-        if (string.IsNullOrWhiteSpace(newPath) || string.IsNullOrWhiteSpace(newId)) return false;
-        var lkOld = StubRegistry.PathLock(oldPath);
-        var lkNew = StubRegistry.PathLock(newPath);
-        var oldFirst = string.CompareOrdinal(NormalizePath(oldPath), NormalizePath(newPath)) <= 0;
-        var first = oldFirst ? lkOld : lkNew;
-        var second = oldFirst ? lkNew : lkOld;
-        if (!System.Threading.Monitor.TryEnter(first)) return false; // busy: defer to the next event/pass
-        var secondHeld = false;
-        try
-        {
-            secondHeld = System.Threading.Monitor.TryEnter(second);
-            if (!secondHeld) return false;
-            try
-            {
-                var live = _registry.FindByItem(candidate.ItemId);
-                if (live == null) return false;
-                if (live.State != candidate.State || live.Kind != candidate.Kind) return false;
-                if (!string.Equals(live.Path, oldPath, StringComparison.Ordinal)) return false;
-                if (ArchiveFileProbe.Probe(oldPath) != ArchiveFileState.VerifiedMissing) return false;
-                if (ArchiveFileProbe.Probe(newPath) != ArchiveFileState.Exists || !IsDefinitelyReal(newPath)) return false;
-                // ownership across ALL states: FindByPath only sees stubbed entries, the
-                // snapshot is the authority on who claims the replacement's id/path
-                foreach (var other in _registry.Snapshot())
-                {
-                    if (string.Equals(other.ItemId, candidate.ItemId, StringComparison.Ordinal) && string.Equals(other.Path, oldPath, StringComparison.Ordinal)) continue;
-                    if (string.Equals(other.ItemId, newId, StringComparison.OrdinalIgnoreCase)) return false;
-                    if (string.Equals(other.Path, newPath, StubRegistry.PathCmp)) return false;
-                }
-                // MOVE in place (the registry is a flat list - Mutate by the OLD id, then
-                // rewrite id/path/state; no Put: it would match on neither old nor new key).
-                // The marker OWNERSHIP flags do NOT ride along: the old item's TagAdded /
-                // pending-cleanup flags authorize nothing on the replacement (its own
-                // markers are the user's), and no StripMarkers runs here.
-                var oldState = live.State;
-                var oldTagAdded = live.TagAdded;
-                var oldMarkersPending = live.MarkersPending;
-                var oldApplyPending = live.ApplyPending;
-                _registry.Mutate(candidate.ItemId, x => { x.ItemId = newId; x.Path = newPath; x.State = "restored"; x.TagAdded = false; x.MarkersPending = false; x.ApplyPending = false; });
-                if (!_registry.Save())
-                {
-                    // The registry commit FAILED: roll the move back in memory (the on-disk
-                    // registry still holds the old record) and do NOTHING else - no marker
-                    // strip, no artwork deletion, no success claim. A later pass retries.
-                    _registry.Mutate(newId, x => { x.ItemId = candidate.ItemId; x.Path = oldPath; x.State = oldState; x.TagAdded = oldTagAdded; x.MarkersPending = oldMarkersPending; x.ApplyPending = oldApplyPending; });
-                    _log.LogWarning("Archive on Delete: registry save failed after replacement adoption of {Title} - move rolled back; a later pass retries", live.Title);
-                    return false;
-                }
-                // The retired item's badge stash is orphaned by the move: drop it ONLY when
-                // the old item is POSITIVELY gone (a failed lookup proves nothing - the
-                // artwork stays, same rule as the deferred-cleanup branch).
-                var (oldItem, oldLookupFailed) = LookupItem(candidate.ItemId);
-                if (!oldLookupFailed && oldItem == null) TryDeleteBadgeStash(candidate.ItemId);
-                _log.LogInformation("Archive on Delete: {Title} was renamed - entry moved onto the replacement ({New}), provider-verified restore (history kept)", live.Title, newPath);
-                return true;
-            }
-            finally { if (secondHeld) System.Threading.Monitor.Exit(second); }
-        }
-        finally { System.Threading.Monitor.Exit(first); }
     }
 
     private void OnItemUpdatedForBadge(object sender, ItemChangeEventArgs e)
@@ -1410,9 +1124,10 @@ public class StubService
     }
 
     /// <summary>Client for live operations: config URL, then Moonfin hint, then a cached
-    /// (5 min) probe of the Seerr default port. null = not enabled/unresolvable, or the API
-    /// key is missing when requireKey. Probing is anonymous and never touches credentials.</summary>
-    private SeerrClient SeerrClientForOps(bool requireKey)
+    /// (5 min) probe of the Seerr default port. null = not enabled/unresolvable, or no API
+    /// key configured (every operational path needs one - requests run AS that user).
+    /// Probing is anonymous and never touches credentials.</summary>
+    private SeerrClient SeerrClientForOps()
     {
         if (!Cfg.SeerrEnabled) return null;
         var (url, source) = ResolveSeerrUrl();
@@ -1434,7 +1149,7 @@ public class StubService
             source = "default-port";
         }
         var key = (Cfg.SeerrApiKey ?? "").Trim();
-        if (requireKey && key.Length == 0) return null;
+        if (key.Length == 0) return null;
         return SeerrClientFactory != null ? SeerrClientFactory(url, key) : new SeerrClient(url, key);
     }
 
@@ -1497,7 +1212,7 @@ public class StubService
             if (!known) return (false, "shared-file status could not be verified - Seerr will not act on it (stub stays)");
             if (sh) return (false, "shared multi-episode file - manual restore stays (stub stays)");
         }
-        var seerr = SeerrClientForOps(requireKey: true);
+        var seerr = SeerrClientForOps();
         if (seerr == null) return (false, "not enabled / unreachable / no API key (stub stays)");
         var tmdb = ResolveSeerrTmdbId(entry, item);
         if (string.IsNullOrEmpty(tmdb)) return (false, "no TMDB id for this title - Seerr cannot be matched (stub stays)");
@@ -1640,7 +1355,7 @@ public class StubService
     /// the returned message always says so. Seerr's permissions/approval rules apply.</summary>
     private (bool ok, string msg) RequestSeerrMedia(StubEntry entry, BaseItem item)
     {
-        var seerr = SeerrClientForOps(requireKey: true);
+        var seerr = SeerrClientForOps();
         if (seerr == null) return (false, "Seerr not available - request the title manually");
         var tmdb = ResolveSeerrTmdbId(entry, item);
         if (string.IsNullOrEmpty(tmdb)) return (false, "no TMDB id - request the title manually in Seerr");
@@ -1692,7 +1407,7 @@ public class StubService
             // (a bulk movie delete used to fire one advisory request per movie).
             if (entry.Kind == "movie" && entry.RadarrMovieId != null && TryRadarrConfig(out _, out _)) return;
             if (entry.Kind == "episode" && entry.SonarrSeriesId != null && !entry.SonarrSharedFile && !string.IsNullOrEmpty(entry.SonarrEpisodeIds) && TrySonarrConfig(out _, out _)) return;
-            var seerr = SeerrClientForOps(requireKey: true);
+            var seerr = SeerrClientForOps();
             if (seerr == null)
             {
                 _log.LogInformation("Archive on Delete: Seerr is enabled but not reachable/keyed - '{Title}' has no Seerr fallback (manual restore stays)", entry.Title);
@@ -1831,9 +1546,9 @@ public class StubService
     // ---------- eligibility (single source of truth for every entry point) ----------
 
     /// <summary>Media kind of an archivable item, or null when the type is not archivable.
-    /// With library coverage on (default since) any video kind qualifies and the
-    /// library gate (InArchiveLibraryScope) decides; otherwise the legacy per-kind toggles
-    /// apply (movies always, episodes/other video opt-in).</summary>
+    /// With library coverage on (default) any video kind qualifies and the library gate
+    /// (ResolveScope) decides; otherwise the legacy per-kind toggles apply (movies always,
+    /// episodes/other video opt-in).</summary>
     public string KindOf(BaseItem item)
     {
         string kind = item is Movie ? "movie" : item is Episode ? "episode" : item is Video ? "video" : null;
@@ -1859,9 +1574,6 @@ public class StubService
 
     public static bool IsContainerLike(BaseItem item)
         => item is Series or Season or Folder;
-
-    /// <summary>Legacy callers: is this item inside an archive-enabled library?</summary>
-    public bool InArchiveLibraryScope(BaseItem item) => ResolveScope(item) == ScopeVerdict.InScope;
 
     /// <summary>Tri-state library policy. InScope = inside a covered library's physical roots
     /// (empty selection = every library, new ones included automatically; individual libraries
@@ -2383,7 +2095,7 @@ public class StubService
                 // Removing the placeholder is NOT restoration: the title now AWAITS the real file.
                 e.State = "awaiting-restoration";
                 _registry.Put(e);
-            }, "Placeholder removed - title awaits restoration", out _);
+            }, "Placeholder removed - title awaits restoration");
             if (!ok) return (false, m);
             removedNow = true;
             msg = m;
@@ -2589,7 +2301,7 @@ public class StubService
     /// direct-provider failure message and the state stays deleted.</summary>
     private (bool ok, string msg) TrySeerrReacquire(StubEntry entry)
     {
-        if (SeerrClientForOps(requireKey: true) == null) return (false, "Seerr fallback unavailable");
+        if (SeerrClientForOps() == null) return (false, "Seerr fallback unavailable");
         var item = GetItemById(entry.ItemId); // may be gone - the persisted identity then stands
         var (sev, sevReason) = VerifySeerrPlaybackRestore(entry, item);
         if (!sev) return (false, sevReason);
@@ -2875,12 +2587,10 @@ public class StubService
             // behind a failing provider and never act on the stored id alone.
             if (id == null && !unreachable)
             {
-                // The fallback may NEVER bypass the strict
-                // identity - STRICT re-resolve: once a strict check has failed or the
-                // stored id was recycled, a folder candidate only counts when the movie
-                // holds no competing file record (the archive-time name-drift tolerance
-                // does not apply behind a failed strict check).
-                id = FindRadarrMovieId(entry, strict: true);
+                // Re-resolve through the SAME listing match as at archive time: a
+                // folder candidate only counts when the movie holds no competing
+                // file record (ambiguity refuses - the identity rules never relax).
+                id = FindRadarrMovieId(entry);
                 if (id != null) RecordProviderMatch(entry.ItemId, x => x.RadarrMovieId = id);
             }
             radarr = id;
@@ -2947,16 +2657,14 @@ public class StubService
     /// lock, RELOAD the registry state, require a confirmed placeholder with a matching
     /// operation id, delete with surfaced errors, commit the new state, and report
     /// persistence failures honestly.</summary>
-    private (bool ok, string message) RemoveStubVerified(StubEntry recorded, string action, Action<StubEntry> commit, string successMessage, out string folder)
+    private (bool ok, string message) RemoveStubVerified(StubEntry recorded, string action, Action<StubEntry> commit, string successMessage)
     {
-        folder = null;
         var lockObj = StubRegistry.PathLock(recorded.Path);
         lock (lockObj)
         {
             var entry = _registry.FindByItem(recorded.ItemId); // reload under the lock - the pre-lock probe may be stale
             if (entry == null) return (false, "Registry entry vanished - nothing removed");
             if (entry.State != "stubbed") return (false, "Not archived (state: " + entry.State + ") - nothing removed");
-            folder = Path.GetDirectoryName(entry.Path);
             if (!File.Exists(entry.Path)) return (false, "No file at recorded path - nothing removed");
             var insp = StubFormat.Inspect(entry.Path);
             if (!insp.IsConfirmedStub) return (false, "File at recorded path is not a confirmed placeholder - refusing to delete it (it may have been restored)");
@@ -3082,25 +2790,6 @@ public class StubService
             // same per-file lock: registry-vs-filesystem healing must not interleave
             // with an active operation on the file either
             var lk = StubRegistry.PathLock(e.Path);
-            // Adoption pre-resolution OUTSIDE the per-path lock: provider HTTP and the
-            // library query must never run under it (they would block every concurrent
-            // operation on the file). The snapshot facts are revalidated under the lock
-            // (SameAdoptionFacts); a stale snapshot defers to the next pass.
-            BaseItem preReplacement = null;
-            if (IsAdoptionCandidateState(e.State) && ArchiveFileProbe.Probe(e.Path) == ArchiveFileState.VerifiedMissing)
-            {
-                preReplacement = ResolveReplacementForEntry(e);
-                if (preReplacement != null)
-                {
-                    var others = AdoptionCandidates(preReplacement, e.ItemId);
-                    if (others == null) preReplacement = null; // read budget exhausted: defer, never adopt on partial evidence
-                    else if (others.Count > 0)
-                    {
-                        _log.LogWarning("Archive on Delete: {Count} archive entries claim the replacement {Path} - adoption refused (conflict); resolve manually", others.Count, preReplacement.Path);
-                        preReplacement = null;
-                    }
-                }
-            }
             if (!System.Threading.Monitor.TryEnter(lk)) continue;
             try
             {
@@ -3129,11 +2818,6 @@ public class StubService
                 }
                 if (pfs == ArchiveFileState.VerifiedMissing)
                 {
-                    // Replace-on-rename may have happened while the server was DOWN (the
-                    // ItemAdded event was missed): the pre-resolved provider evidence can
-                    // still prove the replacement. Adoption keeps the entry's history on
-                    // the new item; without evidence the flip below stands.
-                    if (preReplacement != null && SameAdoptionFacts(live, e) && CommitAdoption(live, preReplacement)) { changed = true; continue; }
                     // NEVER call a missing file "restored" - it is missing
                     _registry.Mutate(live.ItemId, x => x.State = "missing");
                     changed = true;
@@ -3205,10 +2889,6 @@ public class StubService
                 }
                 continue;
             }
-            // restored: NO adoption follow-up - a completed restoration is done (the
-            // plugin tracks outstanding restorations; it does not follow finished
-            // titles through every later rename). The pending-cleanup branch above
-            // already retired anything the restore left behind.
             // awaiting-restoration / re-requested / missing / deleted: the placeholder
             // is gone; a DEFINITELY real file dropped back - by hand OR by the provider
             // after a re-request - is a verified restoration and the only place markers
@@ -3221,12 +2901,6 @@ public class StubService
                 {
                     _registry.Mutate(live.ItemId, x => x.State = "restored");
                     restoredItemIds.Add(live.ItemId);
-                    changed = true;
-                }
-                else if (preReplacement != null && SameAdoptionFacts(live, e) && CommitAdoption(live, preReplacement))
-                {
-                    // rename replacement proven from the provider record (event missed
-                    // while down, or the flip to missing ran first): move the entry on
                     changed = true;
                 }
                 else if (live.State == "deleted" && pfs2 == ArchiveFileState.Exists && StubFormat.Inspect(live.Path).IsConfirmedStub)
@@ -3251,7 +2925,6 @@ public class StubService
         }
         foreach (var id in restoredItemIds) StripMarkers(GetItemById(id)); // manual restore clears our markers, user metadata untouched
         foreach (var op in resolvedOpIds) StubJournal.Remove(jf, op);
-        _reconciled = changed ? 1 : 0;
     }
 private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
     private static void TryDelete(string p) { try { if (File.Exists(p)) File.Delete(p); } catch { } }
@@ -3342,7 +3015,7 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
             e.State = "deleted";
             e.DeletedAt = DateTime.UtcNow.ToString("o");
             _registry.Put(e);
-        }, "Purged - tombstoned; the title can be re-requested later", out _);
+        }, "Purged - tombstoned; the title can be re-requested later");
         return (ok, msg);
     }
 
@@ -3804,7 +3477,7 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
     /// never used (two movies can share a filename in different folders) - on
     /// ambiguity the archive proceeds WITHOUT a provider link, the same conservative
     /// posture as shared Sonarr files.</summary>
-    private int? FindRadarrMovieId(StubEntry entry, bool strict = false)
+    private int? FindRadarrMovieId(StubEntry entry)
     {
         if (!TryRadarrConfig(out var url, out var key)) return null;
         try
@@ -3814,96 +3487,54 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
             if (string.IsNullOrEmpty(folder)) return null;
             // Batch scope (SAME async flow only): the movie listing is scanned ONCE per
             // batch and every child matches in memory. Without a scope - single deletes
-            // AND every restoration/verification path - the early-exit pagination stands
-            // and ALWAYS reads fresh provider data.
+            // AND every restoration/verification path - the listing is read fresh
+            // (one request; the endpoints do not paginate - see ScanRadarrListing).
             List<(int Id, string FilePath, string FolderPath)> listing = null;
             var fp = url + "|" + key;
             var batch = _providerBatchCache.Value;
-            if (batch != null)
+            if (batch != null && !batch.RadarrCold && batch.RadarrFp == fp) listing = batch.RadarrMovies;
+            if (listing == null)
             {
-                if (batch.RadarrCold || batch.RadarrFp != fp)
+                // The scan holds NO lock: concurrent operations in other flows own
+                // separate caches. Scan into a local list, then publish - and never
+                // publish into a scope that ended mid-scan.
+                var scanned = new List<(int Id, string FilePath, string FolderPath)>();
+                ScanRadarrListing(url, key, scanned); // throws -> nothing cached (fail closed)
+                if (batch != null && ReferenceEquals(_providerBatchCache.Value, batch) && batch.Depth > 0)
                 {
-                    // The scan (up to 20 HTTP pages) holds NO lock: concurrent operations
-                    // in other flows own separate caches. Scan into a local list, then
-                    // publish - and never publish into a scope that ended mid-scan.
-                    var scanned = new List<(int Id, string FilePath, string FolderPath)>();
-                    ScanRadarrListing(url, key, scanned); // throws -> nothing cached (fail closed)
-                    if (ReferenceEquals(_providerBatchCache.Value, batch) && batch.Depth > 0)
-                    {
-                        batch.RadarrMovies = scanned; batch.RadarrFp = fp; batch.RadarrCold = false;
-                        listing = scanned;
-                    }
-                    // else: scope ended mid-scan - fall through to the uncached read
+                    batch.RadarrMovies = scanned; batch.RadarrFp = fp; batch.RadarrCold = false;
                 }
-                else listing = batch.RadarrMovies;
+                listing = scanned;
             }
-            if (listing != null) return MatchRadarrListing(listing, target, folder, strict, entry.Title);
-            int? folderHit = null;
-            var folderAmbiguous = false;
-            var page = 1;
-            while (page <= 20) // bounded pagination; Radarr caps pageSize at 500-ish
-            {
-                var json = GetJson(url + "/api/v3/movie?pageSize=500&page=" + page, key);
-                var arr = JArray.Parse(json);
-                foreach (var m in arr)
-                {
-                    var id = m["id"]?.Value<int>();
-                    if (id == null) continue;
-                    var fpth = m["movieFile"]?["path"]?.Value<string>();
-                    if (fpth != null && NormalizePath(fpth) == target) return id; // exact full file path
-                    var mp = m["path"]?.Value<string>();
-                    if (mp != null && NormalizePath(mp).TrimEnd('/') == folder.TrimEnd('/'))
-                    {
-                        // A movie whose own file record is NOT the archived file
-                        // competes for the folder -> ambiguous, ALWAYS (archive time
-                        // included - never link/unmonitor a title nobody archived).
-                        if (fpth != null && NormalizePath(fpth) != target) { folderAmbiguous = true; continue; }
-                        if (folderHit != null && folderHit != id) folderAmbiguous = true;
-                        folderHit = id;
-                    }
-                }
-                if (arr.Count < 2) break; // end of pages (or param ignored -> stop, never loop)
-                page++;
-            }
-            if (folderAmbiguous)
-            {
-                _log.LogInformation("Archive on Delete: {Title} - several Radarr movies claim {Folder}; no provider link (manual restore stays supported)", entry.Title, folder);
-                return null;
-            }
-            return folderHit;
+            return MatchRadarrListing(listing, target, folder, entry.Title);
         }
         catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: Radarr movie lookup failed (archive itself succeeded)"); }
         return null;
     }
 
-    /// <summary>Full bounded /movie pagination into a listing (batch-scope cache fill):
-    /// same page cap and end-of-pages rule as the single-delete scan, NO early exit -
-    /// the listing has to be complete to be reusable by the rest of the batch.</summary>
+    /// <summary>Full movie listing into `into` (batch-scope cache fill AND fresh reads).
+    /// ONE request, no pagination: the *arr list endpoints IGNORE pageSize/page (probed
+    /// live: pageSize=1&amp;page=2 returns the FULL list), so paginating would only
+    /// repeat identical requests.</summary>
     private void ScanRadarrListing(string url, string key, List<(int Id, string FilePath, string FolderPath)> into)
     {
         into.Clear();
-        var page = 1;
-        while (page <= 20) // bounded pagination; Radarr caps pageSize at 500-ish
+        var arr = JArray.Parse(GetJson(url + "/api/v3/movie", key));
+        foreach (var m in arr)
         {
-            var arr = JArray.Parse(GetJson(url + "/api/v3/movie?pageSize=500&page=" + page, key));
-            foreach (var m in arr)
-            {
-                var id = m["id"]?.Value<int>();
-                if (id == null) continue;
-                var fpath = m["movieFile"]?["path"]?.Value<string>();
-                var mpath = m["path"]?.Value<string>();
-                into.Add((id.Value, fpath == null ? null : NormalizePath(fpath), mpath == null ? null : NormalizePath(mpath)));
-            }
-            if (arr.Count < 2) break; // end of pages (or param ignored -> stop, never loop)
-            page++;
+            var id = m["id"]?.Value<int>();
+            if (id == null) continue;
+            var fpath = m["movieFile"]?["path"]?.Value<string>();
+            var mpath = m["path"]?.Value<string>();
+            into.Add((id.Value, fpath == null ? null : NormalizePath(fpath), mpath == null ? null : NormalizePath(mpath)));
         }
     }
 
     /// <summary>Radarr movie match over a listing (cached or freshly scanned): an exact
     /// movieFile.path match wins outright; a unique folder claim matches; ambiguity (a
-    /// strict mismatch, or two movies on one folder) refuses to guess. Folder paths in
-    /// the listing are pre-normalized (not trimmed - trimmed here, as in the live scan).</summary>
-    private int? MatchRadarrListing(List<(int Id, string FilePath, string FolderPath)> listing, string target, string folder, bool strict, string title)
+    /// competing file record, or two movies on one folder) refuses to guess. Folder paths
+    /// in the listing are pre-normalized (not trimmed - trimmed here).</summary>
+    private int? MatchRadarrListing(List<(int Id, string FilePath, string FolderPath)> listing, string target, string folder, string title)
     {
         int? folderHit = null;
         var folderAmbiguous = false;
@@ -3915,8 +3546,7 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
             {
                 // A movie whose own file record is NOT the archived file competes for
                 // the folder -> ambiguous, ALWAYS (archive time included): linking it
-                // would unmonitor/search a title the user never archived. The strict
-                // re-resolve inherits the same rule.
+                // would unmonitor/search a title the user never archived.
                 if (fpth != null && fpth != target) { folderAmbiguous = true; continue; }
                 if (folderHit != null && folderHit != id) folderAmbiguous = true;
                 folderHit = id;
@@ -3995,10 +3625,10 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
     /// plus season/episode number, then episode-file path verification), never titles
     /// alone. When one file covers several episodes the result is flagged shared and
     /// callers must leave Sonarr alone (conservative: no unmonitor, no re-monitor, no
-    /// search for shared files). Ambiguous series matches refuse to guess.</summary>
-    /// <summary>(SeriesId, EpisodeIds, Shared, LookupOk): LookupOk distinguishes a
-    /// COMPLETED lookup (including "found nothing") from a FAILED one:
-    /// a swallowed exception must never pass as a successful verification.</summary>
+    /// search for shared files). Ambiguous series matches refuse to guess.
+    /// (SeriesId, EpisodeIds, Shared, LookupOk): LookupOk distinguishes a COMPLETED
+    /// lookup (including "found nothing") from a FAILED one: a swallowed exception
+    /// must never pass as a successful verification.</summary>
     private (int? SeriesId, List<int> EpisodeIds, bool Shared, bool LookupOk) FindSonarrEpisodes(StubEntry entry, BaseItem item)
     {
         if (!TrySonarrConfig(out var url, out var key)) return (null, null, false, true);
@@ -4011,121 +3641,61 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
             // Batch scope (SAME async flow only): the series listing is scanned ONCE per
             // batch and the per-series episode listing ONCE per series - every child
             // matches in memory. Without a scope - single deletes AND every
-            // restoration/verification path - the early-exit scans stand exactly as
-            // before and ALWAYS read fresh provider data.
+            // restoration/verification path - the listings are read fresh (one request
+            // each; the endpoints do not paginate - see ScanSonarrSeries).
             var fp = url + "|" + key;
             var batch = _providerBatchCache.Value;
             List<(int Id, string NormPath)> seriesListing = null;
-            if (batch != null)
+            if (batch != null && !batch.SonarrCold && batch.SonarrFp == fp) seriesListing = batch.SonarrSeries;
+            if (seriesListing == null)
             {
-                if (batch.SonarrCold || batch.SonarrFp != fp)
+                // Scan OUTSIDE any lock (HTTP must never block concurrent operations in
+                // other flows); publish only while THIS scope is still open.
+                var scanned = new List<(int Id, string NormPath)>();
+                ScanSonarrSeries(url, key, scanned); // throws -> nothing cached (fail closed)
+                if (batch != null && ReferenceEquals(_providerBatchCache.Value, batch) && batch.Depth > 0)
                 {
-                    // Scan OUTSIDE any lock (HTTP pages must never block concurrent
-                    // operations in other flows); publish only while THIS scope is
-                    // still open - a scope that ended mid-scan falls back to the
-                    // uncached read.
-                    var scanned = new List<(int Id, string NormPath)>();
-                    ScanSonarrSeries(url, key, scanned); // throws -> nothing cached (fail closed)
-                    if (ReferenceEquals(_providerBatchCache.Value, batch) && batch.Depth > 0)
-                    {
-                        batch.SonarrSeries = scanned; batch.SonarrFp = fp; batch.SonarrCold = false;
-                        batch.SonarrEpisodes = new Dictionary<int, List<JToken>>();
-                        seriesListing = scanned;
-                    }
+                    batch.SonarrSeries = scanned; batch.SonarrFp = fp; batch.SonarrCold = false;
+                    batch.SonarrEpisodes = new Dictionary<int, List<JToken>>();
                 }
-                else seriesListing = batch.SonarrSeries;
+                seriesListing = scanned;
             }
-            bool useCache = seriesListing != null;
-            int? seriesId;
-            if (useCache)
+            var seriesHits = new List<int>();
+            foreach (var (sid, norm) in seriesListing)
             {
-                var seriesHits = new List<int>();
-                foreach (var (sid, norm) in seriesListing)
+                if (norm.Length == 0) continue;
+                if (string.Equals(norm, folder, StubRegistry.PathCmp) || folder.StartsWith(norm + "/", StubRegistry.PathCmp))
                 {
-                    if (norm.Length == 0) continue;
-                    if (string.Equals(norm, folder, StubRegistry.PathCmp) || folder.StartsWith(norm + "/", StubRegistry.PathCmp))
-                    {
-                        if (!seriesHits.Contains(sid)) seriesHits.Add(sid);
-                    }
+                    if (!seriesHits.Contains(sid)) seriesHits.Add(sid);
                 }
-                if (seriesHits.Count > 1)
-                {
-                    _log.LogInformation("Archive on Delete: {Title} - several Sonarr series match {Folder}; no provider link (manual restore stays supported)", entry.Title, folder);
-                    return (null, null, false, true);
-                }
-                if (seriesHits.Count == 0) return (null, null, false, true);
-                seriesId = seriesHits[0];
             }
-            else
+            if (seriesHits.Count > 1)
             {
-                var seriesHits = new List<int>();
-                var page = 1;
-                while (page <= 20)
-                {
-                    var arr = JArray.Parse(GetJson(url + "/api/v3/series?pageSize=500&page=" + page, key));
-                    foreach (var s in arr)
-                    {
-                        var sp = s["path"]?.Value<string>();
-                        var sid = s["id"]?.Value<int>();
-                        if (sp == null || sid == null) continue;
-                        var norm = NormalizePath(sp);
-                        if (norm.Length == 0) continue;
-                        if (string.Equals(norm, folder, StubRegistry.PathCmp) || folder.StartsWith(norm + "/", StubRegistry.PathCmp))
-                        {
-                            if (!seriesHits.Contains(sid.Value)) seriesHits.Add(sid.Value);
-                        }
-                    }
-                    if (seriesHits.Count > 1 || arr.Count < 2) break;
-                    page++;
-                }
-                if (seriesHits.Count > 1)
-                {
-                    _log.LogInformation("Archive on Delete: {Title} - several Sonarr series match {Folder}; no provider link (manual restore stays supported)", entry.Title, folder);
-                    return (null, null, false, true);
-                }
-                if (seriesHits.Count == 0) return (null, null, false, true);
-                seriesId = seriesHits[0];
+                _log.LogInformation("Archive on Delete: {Title} - several Sonarr series match {Folder}; no provider link (manual restore stays supported)", entry.Title, folder);
+                return (null, null, false, true);
             }
+            if (seriesHits.Count == 0) return (null, null, false, true);
+            var seriesId = seriesHits[0];
             var matched = (int?)null;
-            List<JToken> episodes = null;
             // The item may be gone - the recorded SxxEyy stand in.
             var wantSeason = item != null ? GetSeason(item) : RecordedEpisodeNumbers(entry).season;
             var wantEpisode = item != null ? GetEpisodeNumber(item) : RecordedEpisodeNumbers(entry).episode;
-            if (useCache)
-            {
-                var b = _providerBatchCache.Value;
-                if (b != null && b.SonarrEpisodes.TryGetValue(seriesId.Value, out episodes)) { /* batch cache hit */ }
-                if (episodes == null)
-                {
-                    // Scan OUTSIDE any lock (HTTP pages must never block concurrent
-                    // operations); publish only into THIS flow's batch, and only while
-                    // its scope is still open (never into a scope that ended mid-scan).
-                    var scanned = new List<JToken>();
-                    ScanSonarrEpisodes(url, key, seriesId.Value, scanned); // throws -> nothing cached
-                    if (b != null && ReferenceEquals(_providerBatchCache.Value, b) && b.Depth > 0 && !b.SonarrEpisodes.ContainsKey(seriesId.Value))
-                        b.SonarrEpisodes[seriesId.Value] = scanned;
-                    episodes = scanned;
-                }
-                foreach (var ep in episodes)
-                {
-                    if (ep["seasonNumber"]?.Value<int>() == wantSeason && ep["episodeNumber"]?.Value<int>() == wantEpisode) { matched = ep["id"]?.Value<int>(); }
-                }
-            }
+            List<JToken> episodes;
+            var b = _providerBatchCache.Value;
+            if (b != null && b.SonarrEpisodes.TryGetValue(seriesId, out episodes)) { /* batch cache hit */ }
             else
             {
-                episodes = new List<JToken>();
-                var page = 1;
-                while (page <= 20)
-                {
-                    var arr = JArray.Parse(GetJson(url + "/api/v3/episode?seriesId=" + seriesId + "&pageSize=500&page=" + page, key));
-                    episodes.AddRange(arr);
-                    foreach (var ep in arr)
-                    {
-                        if (ep["seasonNumber"]?.Value<int>() == wantSeason && ep["episodeNumber"]?.Value<int>() == wantEpisode) { matched = ep["id"]?.Value<int>(); }
-                    }
-                    if (matched != null || arr.Count < 2) break;
-                    page++;
-                }
+                // Scan OUTSIDE any lock; publish only into THIS flow's batch, and only
+                // while its scope is still open (never into a scope that ended mid-scan).
+                var scanned = new List<JToken>();
+                ScanSonarrEpisodes(url, key, seriesId, scanned); // throws -> nothing cached
+                if (b != null && ReferenceEquals(_providerBatchCache.Value, b) && b.Depth > 0 && !b.SonarrEpisodes.ContainsKey(seriesId))
+                    b.SonarrEpisodes[seriesId] = scanned;
+                episodes = scanned;
+            }
+            foreach (var ep in episodes)
+            {
+                if (ep["seasonNumber"]?.Value<int>() == wantSeason && ep["episodeNumber"]?.Value<int>() == wantEpisode) { matched = ep["id"]?.Value<int>(); }
             }
             if (matched == null) return (seriesId, null, false, true);
             // Path verification when the episode file path is knowable. Live Sonarr
@@ -4158,44 +3728,30 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
         catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: Sonarr episode lookup failed (archive itself succeeded)"); return (null, null, false, false); }
     }
 
-    /// <summary>Full bounded /series pagination into a listing (batch-scope cache fill):
-    /// same page cap and end-of-pages rule as the single-episode scan, NO early exit -
-    /// the listing has to be complete to be reusable by the rest of the batch.</summary>
+    /// <summary>Full series listing into `into` (batch-scope cache fill AND fresh reads).
+    /// ONE request, no pagination - the endpoints ignore pageSize/page (see
+    /// ScanRadarrListing), so paginating would only repeat identical requests.</summary>
     private void ScanSonarrSeries(string url, string key, List<(int Id, string NormPath)> into)
     {
         into.Clear();
-        var page = 1;
-        while (page <= 20)
+        var arr = JArray.Parse(GetJson(url + "/api/v3/series", key));
+        foreach (var s in arr)
         {
-            var arr = JArray.Parse(GetJson(url + "/api/v3/series?pageSize=500&page=" + page, key));
-            foreach (var s in arr)
-            {
-                var sp = s["path"]?.Value<string>();
-                var sid = s["id"]?.Value<int>();
-                if (sp == null || sid == null) continue;
-                var norm = NormalizePath(sp);
-                if (norm.Length == 0) continue;
-                into.Add((sid.Value, norm));
-            }
-            if (arr.Count < 2) break; // end of pages (or param ignored -> stop, never loop)
-            page++;
+            var sp = s["path"]?.Value<string>();
+            var sid = s["id"]?.Value<int>();
+            if (sp == null || sid == null) continue;
+            var norm = NormalizePath(sp);
+            if (norm.Length == 0) continue;
+            into.Add((sid.Value, norm));
         }
     }
 
-    /// <summary>Full bounded /episode?seriesId pagination into a list (batch-scope cache
-    /// fill): every episode of the series, so match AND shared-file detection reuse one
-    /// scan for the whole batch.</summary>
+    /// <summary>Every episode of one series into `into` (batch-scope cache fill AND fresh
+    /// reads), so match AND shared-file detection reuse one scan for the whole batch.</summary>
     private void ScanSonarrEpisodes(string url, string key, int seriesId, List<JToken> into)
     {
         into.Clear();
-        var page = 1;
-        while (page <= 20)
-        {
-            var arr = JArray.Parse(GetJson(url + "/api/v3/episode?seriesId=" + seriesId + "&pageSize=500&page=" + page, key));
-            into.AddRange(arr);
-            if (arr.Count < 2) break; // end of pages (or param ignored -> stop, never loop)
-            page++;
-        }
+        into.AddRange(JArray.Parse(GetJson(url + "/api/v3/episode?seriesId=" + seriesId, key)));
     }
 
     /// <summary>Only a DEFINITELY real file (inspected as NotStub) counts as a

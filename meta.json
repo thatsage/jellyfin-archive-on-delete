@@ -1,14 +1,14 @@
 {
   "category": "General",
-  "changelog": "Fixed series and season archive badges that could disappear after a metadata refresh or a server restart: badge repointing on archived containers now converges with bounded retries, and every fully archived container is re-derived at startup. Restored titles are never re-badged - the retry loop runs under the same gate as the first application, revalidates the archive state every round, and respects the badge on/off setting.",
+  "changelog": "Dashboard fixes: missing titles now appear under Removed titles and can be re-requested; re-requested titles no longer offer a Request-again button the server would reject; restoration guidance points at the original path and filename and no longer claims manual restore is impossible without a provider. Radarr unmonitor failures are now logged (Sonarr parity). Orphaned badge files are dropped only when a disappearance is positively established. Placeholder text no longer promises watch-history retention inside the stub. Provider lookups issue one request per listing instead of repeated identical pages.",
   "description": "Free up disk space without losing your Jellyfin collection: deleting a title replaces its media file with a tiny stub, keeping the library item, metadata and watch history. Delete again to remove the archived entry; press Play to request the title back through Radarr, Sonarr or Seerr (all optional). Supports movies, TV, anime, seasons and series with standard Jellyfin clients. Not a backup - the original file is removed. Requires Jellyfin 12.4+.",
   "guid": "7c9f2a1e-9b3d-4f6a-b8e1-2d5a8c4e9f17",
   "name": "Archive on Delete",
   "overview": "Free up disk space without losing your Jellyfin collection.",
   "owner": "thatsage",
   "targetAbi": "12.4.0.0",
-  "timestamp": "2026-12-18T17:20:11Z",
-  "version": "1.2.1.0",
+  "timestamp": "2026-12-20T13:55:00Z",
+  "version": "1.3.0.0",
   "status": "Active",
   "autoUpdate": false,
   "assemblies": []

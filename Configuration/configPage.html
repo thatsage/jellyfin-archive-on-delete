@@ -6,7 +6,7 @@
         <div data-role="content">
             <div class="content-primary">
                 <form id="AodConfigForm">
-                    <p><b>Archive on Delete</b> frees disk space without losing your library: when a video is deleted (watched or not - optional watched-only gate below), its file is replaced with a tiny stub at the same path. The Jellyfin item, metadata and watch history all survive. Delete it again and the VERIFIED stub is purged - tombstoned, so the title can be re-requested; real media is never purged (a delayed HTTP retry of the first delete can trigger that purge, so delete once and wait for the success response). Deleting a season, series or a multi-item selection decides the mode BEFORE any file is touched: everything regular archives; existing stubs are kept - they are purged only when the WHOLE selection is already archived. Restoration is <b>on by default</b>: with a provider connected (section 1 below), pressing Play on an archived title re-requests its real file; without one, Play does nothing. Everything on this page works out of the box - the only optional step is the provider connection. Archiving is <b>not a backup</b>: the real file only comes back through your provider (or by dropping it back manually), so keep backups of anything irreplaceable.</p>
+                    <p><b>Archive on Delete</b> frees disk space without losing your library: deleting a video replaces its file with a tiny stub at the same path - the Jellyfin item, metadata and watch history survive. Delete it again and the verified stub is purged (tombstoned, so the title can be re-requested); real media is never purged. A delayed HTTP retry of the first delete can trigger that purge, so delete once and wait for the success response. Deleting a season, series or a multi-item selection decides the mode BEFORE any file is touched: everything regular archives; existing stubs are kept - they are purged only when the WHOLE selection is already archived. Restoration is <b>on by default</b>: with a provider connected (section 1), pressing Play on an archived title re-requests its real file. Without one, Play cannot re-request - but dropping the real file back at the recorded path is detected automatically and restores the title. Archiving is <b>not a backup</b>: keep backups of anything irreplaceable.</p>
 
                     <div class="checkboxContainer">
                         <label><input is="emby-checkbox" type="checkbox" id="StubOnDelete" name="StubOnDelete" /> <span><b>Archive on delete</b> - deleting a title archives it instead of really deleting (a second delete purges the verified stub)</span></label>
@@ -120,10 +120,10 @@
 
                 <hr/>
                 <h2>Archived titles</h2>
-                <p style="opacity:.8">Unarchive a title to put the slot back for its real file (Radarr re-grabs it when configured, or drop the file back manually). A title whose placeholder is already removed but whose provider side failed shows <b>Retry unarchive</b>.</p>
+                <p style="opacity:.8">Unarchive a title to put the slot back for its real file: the provider re-grabs it when configured, or drop the file back manually at the recorded path. A title whose placeholder is already gone shows <b>Retry unarchive</b> - it re-runs the provider side and finishes as soon as the real file is back.</p>
                 <div id="aod-stubbed"></div>
-                <h2>Deleted titles</h2>
-                <p style="opacity:.8">Titles permanently removed (admin purge) stay tombstoned here so you can re-request them from this one place.</p>
+                <h2>Removed titles</h2>
+                <p style="opacity:.8">Titles no longer on disk - purged (a second delete, or Purge) or found missing - stay listed here so you can re-request them. A pending re-request restores by itself once the file arrives.</p>
                 <div id="aod-tombstones"></div>
             </div>
         </div>
@@ -170,7 +170,10 @@
             function aodEsc(s) {
                 return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
             }
-            var aodPluginId = null;
+            // This plugin's own fixed GUID (Plugin.Id - unchanged since before the rename).
+            // The page is only ever served BY this plugin, so the id is known up front:
+            // no plugin discovery by name, no second lookup at save time.
+            var AOD_GUID = '7c9f2a1e-9b3d-4f6a-b8e1-2d5a8c4e9f17';
             var aodCfgLoaded = false;
             // Save stays disabled until the CURRENT settings have loaded: saving a
             // form that never loaded would silently overwrite every stored value
@@ -251,8 +254,9 @@
                 if (e.target.id === 'RadarrUrl' || e.target.id === 'RadarrApiKey' || e.target.id === 'SonarrUrl' || e.target.id === 'SonarrApiKey' || e.target.id === 'SeerrEnabled' || e.target.id === 'SeerrUrl' || e.target.id === 'SeerrApiKey') updateRestoreWording();
             });
 
-            // Play-to-restore promise is conditional: without a configured provider, pressing
-            // Play on an archived title does nothing - never promise a restoration that cannot run.
+            // Play-to-restore promise is conditional: never promise a restoration that cannot
+            // run - but a providerless setup CAN still detect the real file dropped back by
+            // hand at the recorded path, so the wording must not claim manual restore is blind.
             function updateRestoreWording() {
                 var el = document.getElementById('restorePromise');
                 if (!el) return;
@@ -260,26 +264,16 @@
                 var se = document.querySelector('[name="SeerrEnabled"]');
                 var seerrOn = !!(se && se.checked);
                 el.textContent = (cfgd('RadarrUrl', 'RadarrApiKey') || cfgd('SonarrUrl', 'SonarrApiKey'))
-                    ? 'pressing Play on an archived title queues its restoration in the background: the stub is removed and the provider re-marked (+ targeted search).' + (seerrOn ? ' Titles with no provider match can fall back to a Seerr request - movies by title, episodes by season (Seerr re-acquires the whole season, not one episode).' : '') + ' The play itself still fails on the stub until the real file arrives; only verified archives whose provider media still matches the recorded file are touched (moved or replaced titles stay archived), repeat plays never double-request, and with re-monitoring off a stub is never removed because nothing would re-acquire it.'
+                    ? 'pressing Play on an archived title re-requests its real file in the background (stub removed, provider re-marked' + (seerrOn ? '; no-match titles fall back to Seerr - movies by title, episodes by whole season' : '') + '). Titles with no provider match stay archived; repeat plays never double-request.'
                     : (seerrOn
-                        ? 'no direct provider is connected, so only Seerr can restore: pressing Play on an archived title with no provider match requests it through Seerr (if it knows the title and its rules allow it) - movies by title, episodes by season (a Seerr season request re-acquires the WHOLE season, not one episode); titles Seerr cannot restore are never touched - connect Radarr or Sonarr in section 1 for direct per-file restoration.'
-                        : 'no provider is connected yet, so pressing Play on an archived title does NOTHING - connect Radarr or Sonarr in section 1 first (or enable Seerr in section 1b for movies and episode seasons). Titles with no provider match (unmanaged videos) are never touched either way.');
+                        ? 'only Seerr can restore: pressing Play on an archived title with no provider match requests it through Seerr (movies by title, episodes by whole season). Connect Radarr or Sonarr in section 1 for direct per-file restoration.'
+                        : 'no provider is connected, so Play cannot re-request anything - dropping the real file back at the recorded path is still detected and restores the title. Connect Radarr or Sonarr in section 1 (or enable Seerr in 1b) for automatic restoration.');
             }
 
-            // config prefill
+            // config prefill (direct by GUID - the page is only ever served by this plugin)
             function aodPrefill() {
-                fetch(API + 'Plugins', { headers: aodHdr(false) })
+                fetch(API + 'Plugins/' + AOD_GUID + '/Configuration', { headers: aodHdr(false) })
                     .then(function (r) { return r.ok ? r.json() : null; })
-                    .then(function (list) {
-                        if (!list) { aodSaveBlocked('Could not reach the server - Save stays disabled.'); return null; }
-                        var arr = list.Items || list;
-                        var p = null;
-                        for (var i = 0; i < arr.length; i++) if ((arr[i].Name || '') === 'Archive on Delete') p = arr[i];
-                        if (!p) { aodSaveBlocked('Archive on Delete plugin not found on the server - Save stays disabled.'); return null; }
-                        aodPluginId = p.Id;
-                        return fetch(API + 'Plugins/' + p.Id + '/Configuration', { headers: aodHdr(false) });
-                    })
-                    .then(function (r) { return r && r.ok ? r.json() : null; })
                     .then(function (c) {
                         if (!c) { aodSaveBlocked('Current settings could not be loaded - Save stays disabled so stored values are not overwritten.'); return; }
                         Object.keys(c).forEach(function (k) {
@@ -303,16 +297,10 @@
                 document.querySelectorAll('#AodConfigForm [name]').forEach(function (el) {
                     body[el.getAttribute('name')] = el.type === 'checkbox' ? el.checked : el.value;
                 });
-                if (!aodPluginId) {
-                    fetch(API + 'Plugins', { headers: aodHdr(false) }).then(function (r) { return r.json(); }).then(function (list) {
-                        var arr = list.Items || list;
-                        for (var i = 0; i < arr.length; i++) if ((arr[i].Name || '') === 'Archive on Delete') aodPluginId = arr[i].Id;
-                        aodDoSave(body);
-                    }).catch(function () { aodMsg('Could not reach the server.', true); });
-                } else aodDoSave(body);
+                aodDoSave(body);
             });
             function aodDoSave(body) {
-                fetch(API + 'Plugins/' + aodPluginId + '/Configuration', { method: 'POST', headers: aodHdr(true), body: JSON.stringify(body) })
+                fetch(API + 'Plugins/' + AOD_GUID + '/Configuration', { method: 'POST', headers: aodHdr(true), body: JSON.stringify(body) })
                     .then(function (r) { aodMsg(r.ok ? 'Saved.' : 'Save failed (' + r.status + ').', !r.ok); })
                     .catch(function () { aodMsg('Save failed - could not reach the server.', true); });
             }
@@ -328,18 +316,18 @@
                     .then(function (d) {
                         var entries = (d && d.entries) || [];
                         var stubbed = entries.filter(function (e) { return e.State === 'stubbed' || e.State === 'awaiting-restoration'; });
-                        var gone = entries.filter(function (e) { return e.State === 'deleted' || e.State === 're-requested'; });
+                        var gone = entries.filter(function (e) { return e.State === 'deleted' || e.State === 'missing' || e.State === 're-requested'; });
                         var boxA = document.getElementById('aod-stubbed');
                         var boxD = document.getElementById('aod-tombstones');
-                        if (boxA) boxA.innerHTML = stubbed.length ? aodRows(stubbed, 'Unarchive') : '<p><i>Nothing archived yet.</i></p>';
-                        if (boxD) boxD.innerHTML = gone.length ? aodRows(gone, 'Request again') : '<p><i>Nothing here yet.</i></p>';
+                        if (boxA) boxA.innerHTML = stubbed.length ? aodRows(stubbed) : '<p><i>Nothing archived yet.</i></p>';
+                        if (boxD) boxD.innerHTML = gone.length ? aodRows(gone) : '<p><i>Nothing here yet.</i></p>';
                     })
                     .catch(function () {
                         var b = document.getElementById('aod-stubbed');
                         if (b) b.innerHTML = '<p><i>Could not load the archive list.</i></p>';
                     });
             }
-            function aodRows(rows, action) {
+            function aodRows(rows) {
                 var html = '<ul style="list-style:none;padding:0;margin:0">';
                 rows.forEach(function (e) {
                     html += '<li style="margin:0 0 12px 0;padding:10px;border:1px solid rgba(128,128,128,.35);border-radius:8px">';
@@ -350,12 +338,28 @@
                     if (e.WatchedBy) html += ', watched by ' + aodEsc(e.WatchedBy);
                     html += ')</small><br><small style="opacity:.7">' + aodEsc(e.Path || '') + '</small><br>';
                     if (e.ItemId) {
-                        var isStub = e.State === 'stubbed';
-                        var isAwaiting = e.State === 'awaiting-restoration';
-                        var url = (isStub || isAwaiting) ? 'ArchiveOnDelete/Unstub' : 'ArchiveOnDelete/Reacquire';
-                        var label = isStub ? 'Unarchive' : (isAwaiting ? 'Retry unarchive' : action);
-                        html += '<button type="button" style="margin-top:8px;padding:6px 14px;border-radius:6px;border:1px solid rgba(128,128,128,.5);background:rgba(128,128,128,.15);cursor:pointer" onclick="aodAct(\'' + aodEsc(url) + '\',\'' + aodEsc(e.ItemId) + '\')">' + label + '</button> ';
-                        if (isStub) html += '<button type="button" style="margin-top:8px;padding:6px 14px;border-radius:6px;border:1px solid rgba(229,57,53,.5);background:rgba(229,57,53,.12);cursor:pointer" onclick="aodAct(\'ArchiveOnDelete/Purge\',\'' + aodEsc(e.ItemId) + '\')">Purge (really delete)</button>';
+                        // one action per state, matching what the backend accepts:
+                        // stubbed -> Unarchive/Purge; awaiting -> Unarchive retry;
+                        // missing/deleted -> Reacquire; re-requested -> nothing (a request
+                        // is already outstanding - Reacquire would be rejected).
+                        var id = aodEsc(e.ItemId);
+                        var btn = 'margin-top:8px;padding:6px 14px;border-radius:6px;border:1px solid rgba(128,128,128,.5);background:rgba(128,128,128,.15);cursor:pointer';
+                        var hint = '';
+                        if (e.State === 'stubbed') {
+                            html += '<button type="button" style="' + btn + '" onclick="aodAct(\'ArchiveOnDelete/Unstub\',\'' + id + '\')">Unarchive</button> ';
+                            html += '<button type="button" style="' + btn + ';border:1px solid rgba(229,57,53,.5);background:rgba(229,57,53,.12)" onclick="aodAct(\'ArchiveOnDelete/Purge\',\'' + id + '\')">Purge (really delete)</button>';
+                        } else if (e.State === 'awaiting-restoration') {
+                            html += '<button type="button" style="' + btn + '" onclick="aodAct(\'ArchiveOnDelete/Unstub\',\'' + id + '\')">Retry unarchive</button> ';
+                            hint = 'Waiting for the real file at the original path and filename shown above - drop it back by hand, or let the provider re-grab it.';
+                        } else if (e.State === 'missing') {
+                            html += '<button type="button" style="' + btn + '" onclick="aodAct(\'ArchiveOnDelete/Reacquire\',\'' + id + '\')">Request again</button> ';
+                            hint = 'The file is gone and no placeholder remains. Request it again, or drop the real file back at the original path and filename shown above.';
+                        } else if (e.State === 'deleted') {
+                            html += '<button type="button" style="' + btn + '" onclick="aodAct(\'ArchiveOnDelete/Reacquire\',\'' + id + '\')">Request again</button>';
+                        } else if (e.State === 're-requested') {
+                            hint = 'A re-request is already outstanding - the title restores by itself once the file arrives.';
+                        }
+                        if (hint) html += '<br><small style="opacity:.7">' + hint + '</small>';
                     }
                     html += '</li>';
                 });

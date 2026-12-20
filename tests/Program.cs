@@ -122,25 +122,6 @@ void WriteStub(string path, string opId) => File.WriteAllBytes(path, StubFormat.
 string EntryState(StubRegistry reg, string path)
     => reg.Snapshot().FirstOrDefault(x => string.Equals(x.Path, path, StringComparison.OrdinalIgnoreCase))?.State;
 
-// Shared adoption fixture: data dir + replacement item + the library proxy wired to it +
-// the captured ItemAdded handler. Everything provider-specific (responses, read counts)
-// stays in the test - that IS the subject of the test.
-Env MakeAdoptEnv(BaseItem replacement, string data, Action<PluginConfiguration> cfg, out EventHandler<ItemChangeEventArgs> added, StubRegistry reg = null)
-{
-    EventHandler<ItemChangeEventArgs> captured = null;
-    var env = MakeEnv(item: replacement, data: data, cfg: cfg, reg: reg,
-        libOverride: (m, a) =>
-        {
-            if (m.Name == "add_ItemAdded") { captured = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
-            if (m.Name == "GetVirtualFolders") return VFs(data);
-            if (m.Name == "GetItemList") return new List<BaseItem> { replacement };
-            if (m.Name == "GetItemById") return a[0] is Guid g && g == replacement.Id ? replacement : null;
-            return null;
-        });
-    added = captured; // the ctor subscribes synchronously, so this is set by now
-    return env;
-}
-
 // ---- HTTP fakes ----
 HttpContext MakeHttpContext(StubService svc, string urlPath, string method, string queryIds = null, bool apiKey = false, bool authed = true, Guid? userId = null, string userName = "tester", bool nameIdOnly = false)
 {
@@ -177,7 +158,9 @@ VerdictBox Evaluate(StubService svc, HttpContext http, string itemId)
 List<string> BulkBlocked(StubService svc, HttpContext http)
 {
     var mi = typeof(StubOnDeleteFilter).GetMethod("BulkBlocked", BindingFlags.NonPublic | BindingFlags.Static);
-    return ((IEnumerable<string>)mi.Invoke(null, new object[] { svc, http })).ToList();
+    var ids = (http.Request.Query["ids"].ToString() ?? "")
+        .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    return ((IEnumerable<string>)mi.Invoke(null, new object[] { svc, http, ids })).ToList();
 }
 object RunBulk(StubService svc, HttpContext http, string[] ids) // drive the real batch pipeline
 {
@@ -235,26 +218,6 @@ Test("T1c unstub succeeds on verified matching stub", () =>
     Check("T1c ok", ok, msg);
     Check("T1c stub gone", !File.Exists(pth));
     Check("T1c awaiting restoration (unstub is NOT restoration)", EntryState(env.Reg, pth) == "awaiting-restoration", EntryState(env.Reg, pth) ?? "null");
-});
-Test("T2 MutateEntry persists to disk", () =>
-{
-    var env = MakeEnv();
-    var id = Guid.NewGuid().ToString();
-    var pth = Path.Combine(env.Data, "x.mkv");
-    PutEntry(env.Reg, id, pth, "stubbed", "op");
-    var ok = env.Reg.MutateEntry(id, null, e => { e.State = "deleted"; e.DeletedAt = DateTime.UtcNow.ToString("o"); });
-    Check("T2 mutate true", ok);
-    var reloaded = new StubRegistry(env.Data);
-    Check("T2 tombstone on disk", EntryState(reloaded, pth) == "deleted");
-});
-Test("T2b MutateEntry no-match false, nothing changed", () =>
-{
-    var env = MakeEnv();
-    var pth = Path.Combine(env.Data, "x.mkv");
-    PutEntry(env.Reg, Guid.NewGuid().ToString(), pth, "stubbed", "op");
-    var ok = env.Reg.MutateEntry(Guid.NewGuid().ToString(), null, e => e.State = "deleted");
-    Check("T2b false", !ok);
-    Check("T2b unchanged", EntryState(env.Reg, pth) == "stubbed");
 });
 Test("T3 journal failure reported (not swallowed)", () =>
 {
@@ -1006,7 +969,7 @@ System.Net.Http.HttpResponseMessage ArrOk(string json) =>
         var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
         var b = req.Content == null ? "" : req.Content.ReadAsStringAsync().GetAwaiter().GetResult();
         calls.Add(m + " " + q + " " + b);
-        if (m == "GET" && q.StartsWith("/api/v3/series?"))
+        if (m == "GET" && q == "/api/v3/series")
         {
             var sp = (seriesPath ?? showDir).Replace('\\', '/');
             return ArrOk("[{\"id\":3,\"path\":\"" + sp + "\"}]");
@@ -1061,7 +1024,7 @@ Test("R13 Radarr monitor PUT is the FULL movie object (no field wipe)", () =>
         var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
         var b = req.Content == null ? "" : req.Content.ReadAsStringAsync().GetAwaiter().GetResult();
         calls.Add(m + " " + q + " " + b);
-        if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[{\"id\":7,\"title\":\"Kept\",\"monitored\":true,\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
+        if (m == "GET" && q == "/api/v3/movie") return ArrOk("[{\"id\":7,\"title\":\"Kept\",\"monitored\":true,\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
         if (m == "GET" && q.StartsWith("/api/v3/movie/7")) return ArrOk("{\"id\":7,\"title\":\"Kept\",\"tmdbId\":123,\"monitored\":true,\"folder\":\"" + Path.Combine(data, "T").Replace('\\', '/') + "\"}");
         if (m == "PUT") return ArrOk("{\"id\":7}");
         return ArrOk("[]");
@@ -1085,7 +1048,7 @@ Test("R14/R15 re-request search is targeted with movieIds (and only when configu
             var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
             var b = req.Content == null ? "" : req.Content.ReadAsStringAsync().GetAwaiter().GetResult();
             calls.Add(m + " " + q + " " + b);
-            if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[{\"id\":7,\"title\":\"Kept\",\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
+            if (m == "GET" && q == "/api/v3/movie") return ArrOk("[{\"id\":7,\"title\":\"Kept\",\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
             if (m == "GET" && q.StartsWith("/api/v3/movie/7")) return ArrOk("{\"id\":7,\"title\":\"Kept\",\"monitored\":false}");
             if (m == "PUT") return ArrOk("{\"id\":7}");
             if (m == "POST") return ArrOk("{\"id\":1}");
@@ -1462,7 +1425,7 @@ Test("M24 the restore sentence is FIXED self-qualifying text - provider config n
     envB.Svc.Sender = req =>
     {
         var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
-        if (m == "GET" && q.StartsWith("/api/v3/movie?"))
+        if (m == "GET" && q == "/api/v3/movie")
             return ArrOk("[{\"id\":8,\"path\":\"" + Path.Combine(dataB, "T").Replace('\\', '/') + "\",\"movieFile\":{\"path\":\"" + Path.Combine(dataB, "T", "T.mkv").Replace('\\', '/') + "\"}}]");
         return ArrOk("[]");
     };
@@ -1518,6 +1481,19 @@ Test("H16 dashboard save keeps the stored selection when library discovery fails
     Check("H16 load failure keeps save blocked + explains", html != null && html.Contains("Save stays disabled") && html.Contains("aodSaveBlocked"));
     Check("H16 submit re-checks the load guard", html != null && html.Contains("if (!aodCfgLoaded)"));
 });
+Test("H16b dashboard list actions match what the backend accepts", () =>
+{
+    string html = FindConfigPage();
+    Check("H16b page found", html != null);
+    html ??= "";
+    // missing entries are re-requestable (Reacquire accepts them) - they must be listed
+    Check("H16b missing entries listed for re-request", html.Contains("e.State === 'missing'"));
+    // re-requested: a request is already outstanding - Reacquire would be rejected,
+    // so the row must carry guidance instead of a dead button
+    Check("H16b re-requested shows guidance, not a dead button", html.Contains("A re-request is already outstanding"));
+    // manual restoration guidance must name the original path and filename
+    Check("H16b manual guidance names the original path and filename", html.Contains("original path and filename shown above"));
+});
 
 // ================= restoration completion, marker policy, play-to-restore =================
 Test("S17 standard season-folder layout still matches the series (boundary-aware)", () =>
@@ -1544,7 +1520,7 @@ Test("S18 ambiguous series match refuses to guess (no provider link, archive ok)
     {
         var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
         calls.Add(m + " " + q);
-        if (m == "GET" && q.StartsWith("/api/v3/series?"))
+        if (m == "GET" && q == "/api/v3/series")
             return ArrOk("[{\"id\":3,\"path\":\"" + showDir.Replace('\\', '/') + "\"},{\"id\":9,\"path\":\"" + seasonDir.Replace('\\', '/') + "\"}]");
         return ArrOk("[]");
     };
@@ -1566,7 +1542,7 @@ Test("S19 episode-file path mismatch: series kept, episode refused (no unmonitor
     {
         var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
         calls.Add(m + " " + q);
-        if (m == "GET" && q.StartsWith("/api/v3/series?")) return ArrOk("[{\"id\":3,\"path\":\"" + showDir.Replace('\\', '/') + "\"}]");
+        if (m == "GET" && q == "/api/v3/series") return ArrOk("[{\"id\":3,\"path\":\"" + showDir.Replace('\\', '/') + "\"}]");
         if (m == "GET" && q.StartsWith("/api/v3/episode?")) return ArrOk("[{\"id\":11,\"seasonNumber\":1,\"episodeNumber\":2,\"episodeFileId\":21}]");
         if (m == "GET" && q.StartsWith("/api/v3/episodefile/21")) return ArrOk("{\"id\":21,\"path\":\"" + Path.Combine(showDir, "SomeOther.mkv").Replace('\\', '/') + "\"}");
         return ArrOk("[]");
@@ -1591,7 +1567,7 @@ Test("R16 Radarr identity: full file path wins; folder match needs NO competing 
         var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
         var b = req.Content == null ? "" : req.Content.ReadAsStringAsync().GetAwaiter().GetResult();
         calls.Add(m + " " + q + " " + b);
-        if (m == "GET" && q.StartsWith("/api/v3/movie?"))
+        if (m == "GET" && q == "/api/v3/movie")
             return ArrOk("[{\"id\":7,\"title\":\"Decoy\",\"movieFile\":{\"path\":\"" + Path.Combine(data, "Other", "Movie.mkv").Replace('\\', '/') + "\"}},{ \"id\":8,\"title\":\"Real\",\"path\":\"" + Path.Combine(data, "T").Replace('\\', '/') + "\"}]");
         if (m == "GET" && q.StartsWith("/api/v3/movie/8")) return ArrOk("{\"id\":8,\"title\":\"Real\",\"monitored\":true}");
         if (m == "PUT") return ArrOk("{\"id\":8}");
@@ -1614,7 +1590,7 @@ Test("R16 Radarr identity: full file path wins; folder match needs NO competing 
     env2.Svc.Sender = req =>
     {
         var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
-        if (m == "GET" && q.StartsWith("/api/v3/movie?"))
+        if (m == "GET" && q == "/api/v3/movie")
             return ArrOk("[{\"id\":8,\"title\":\"Real\",\"path\":\"" + Path.Combine(data2, "T").Replace('\\', '/') + "\"},{ \"id\":9,\"title\":\"Neighbour\",\"path\":\"" + Path.Combine(data2, "T").Replace('\\', '/') + "\",\"movieFile\":{\"path\":\"" + Path.Combine(data2, "T", "Z.mkv").Replace('\\', '/') + "\"}]}]");
         if (m == "PUT") { puts2++; return ArrOk("{\"id\":8}"); }
         return ArrOk("[]");
@@ -1633,7 +1609,7 @@ Test("R17 two movies claiming one folder: no provider link (archive ok)", () =>
     env.Svc.Sender = req =>
     {
         var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
-        if (m == "GET" && q.StartsWith("/api/v3/movie?"))
+        if (m == "GET" && q == "/api/v3/movie")
             return ArrOk("[{\"id\":7,\"path\":\"" + folder + "\"},{\"id\":8,\"path\":\"" + folder + "\"}]");
         return ArrOk("[]");
     };
@@ -1660,7 +1636,7 @@ Test("R18 Radarr unmonitor failure surfaces a warning; archive and identity surv
     env.Svc.Sender = req =>
     {
         var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
-        if (m == "GET" && q.StartsWith("/api/v3/movie?"))
+        if (m == "GET" && q == "/api/v3/movie")
             return ArrOk("[{\"id\":8,\"title\":\"Heat\",\"path\":\"" + folder + "\",\"movieFile\":{\"path\":\"" + file + "\"}}]");
         if (m == "GET" && q.StartsWith("/api/v3/movie/8")) return ArrOk("{\"id\":8,\"title\":\"Heat\",\"monitored\":true}");
         if (m == "PUT") { puts++; return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.InternalServerError) { Content = new System.Net.Http.StringContent("{}") }; }
@@ -1673,554 +1649,9 @@ Test("R18 Radarr unmonitor failure surfaces a warning; archive and identity surv
     Check("R18 warning surfaced, not swallowed", warns.Any(w => w.Contains("Radarr unmonitor failed") && w.Contains("Heat")), string.Join(" || ", warns));
 });
 
-// ---- RN: provider-evidence replacement adoption (Jellyfin replace-on-rename) ----
-// Shared shape: an archived entry whose recorded path is CONFIRMED GONE, a definitely-real
-// replacement file at a new path, and a provider record that follows the rename.
-
-Test("RN1 renamed movie: provider-verified replacement adopts the entry (new id/path, history kept, one record)", () =>
+Test("BG4 unparseable item id: a failed lookup keeps flags and stash (never disappearance)", () =>
 {
-    var data = Path.Combine(tmpRoot, "rn1-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(Path.Combine(data, "T"));
-    var oldPath = Path.Combine(data, "T", "Heat.1995.1080p.mkv"); // archived, now GONE (renamed away)
-    var newPath = Path.Combine(data, "T", "Heat.1995.REMASTERIZED.1080p.mkv");
-    BigFile(newPath, 400000); // the definitely-real replacement
-    var oldId = Guid.NewGuid();
-    var replacement = MovieFile(newPath, "Heat"); // fresh item: new id, clean metadata
-    var env = MakeAdoptEnv(replacement, data, c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; }, out var added);
-    var reg = env.Reg;
-    reg.Put(new StubEntry { ItemId = oldId.ToString(), Title = "Heat", Path = oldPath, Kind = "movie", State = "stubbed", OpId = "op-rn1", RadarrMovieId = 8, OriginalSize = 999, WatchedBy = "someone", StubbedAt = "2026-01-01T00:00:00Z", LastPlayed = "2025-12-31T00:00:00Z" });
-    reg.Save();
-    int gets = 0;
-    env.Svc.Sender = req =>
-    {
-        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
-        if (m == "GET" && q.StartsWith("/api/v3/movie/8")) { gets++; return ArrOk("{\"id\":8,\"title\":\"Heat\",\"movieFile\":{\"path\":\"" + newPath.Replace('\\', '/') + "\"}}"); }
-        return ArrOk("[]");
-    };
-    Check("RN1 entry starts stubbed under the old id", reg.FindByItem(oldId.ToString())?.State == "stubbed");
-    added?.Invoke(null, new ItemChangeEventArgs { Item = replacement });
-    var moved = reg.FindByItem(replacement.Id.ToString());
-    Check("RN1 entry moved onto the replacement", moved != null && moved.Path == newPath && moved.State == "restored", moved?.State ?? "null");
-    Check("RN1 old record gone - exactly one entry", reg.FindByItem(oldId.ToString()) == null && reg.Snapshot().Count == 1, "count=" + reg.Snapshot().Count);
-    Check("RN1 history kept (identity, size, watched, op)", moved != null && moved.RadarrMovieId == 8 && moved.OriginalSize == 999 && moved.WatchedBy == "someone" && moved.StubbedAt == "2026-01-01T00:00:00Z" && moved.OpId == "op-rn1");
-    Check("RN1 exactly one targeted provider read", gets == 1, "gets=" + gets);
-});
-
-Test("RN2 renamed episode: Sonarr file-path evidence adopts the entry", () =>
-{
-    var data = Path.Combine(tmpRoot, "rn2-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(Path.Combine(data, "Show"));
-    var oldPath = Path.Combine(data, "Show", "S01E01.mkv");
-    var newPath = Path.Combine(data, "Show", "S01E01 - Pilot.mkv");
-    BigFile(newPath, 400000);
-    var oldId = Guid.NewGuid();
-    var replacement = new FakeEpisode(); replacement.Id = Guid.NewGuid(); replacement.Name = "Pilot";
-    replacement.ParentIndexNumber = 1; replacement.IndexNumber = 1; replacement.Path = newPath;
-    var env = MakeAdoptEnv(replacement, data, c => { c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; }, out var added);
-    var reg = env.Reg;
-    reg.Put(new StubEntry { ItemId = oldId.ToString(), Title = "Pilot", Path = oldPath, Kind = "episode", State = "stubbed", OpId = "op-rn2", SonarrSeriesId = 3, SonarrEpisodeIds = "11", EpisodeText = "S01E01", StubbedAt = "2026-01-01T00:00:00Z" });
-    reg.Save();
-    env.Svc.Sender = req =>
-    {
-        var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
-        if (m == "GET" && q.StartsWith("/api/v3/episode/11"))
-            return ArrOk("{\"id\":11,\"series\":{\"id\":3},\"seasonNumber\":1,\"episodeNumber\":1,\"episodeFile\":{\"path\":\"" + newPath.Replace('\\', '/') + "\"}}");
-        return ArrOk("[]");
-    };
-    added?.Invoke(null, new ItemChangeEventArgs { Item = replacement });
-    var moved = reg.FindByItem(replacement.Id.ToString());
-    Check("RN2 entry moved onto the replacement", moved != null && moved.Path == newPath && moved.State == "restored" && moved.SonarrEpisodeIds == "11", moved?.State ?? "null");
-    Check("RN2 one record", reg.Snapshot().Count == 1);
-});
-
-Test("RN3 conflict: two entries claim the same replacement - neither adopts", () =>
-{
-    var data = Path.Combine(tmpRoot, "rn3-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(Path.Combine(data, "T"));
-    var old1 = Path.Combine(data, "T", "A.mkv"); var old2 = Path.Combine(data, "T", "B.mkv");
-    var newPath = Path.Combine(data, "T", "A-renamed.mkv");
-    BigFile(newPath, 400000);
-    var id1 = Guid.NewGuid(); var id2 = Guid.NewGuid();
-    var replacement = MovieFile(newPath, "A");
-    var env = MakeAdoptEnv(replacement, data, c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; }, out var added);
-    var reg = env.Reg;
-    // both claimants pass the identity check (same recorded title, same movie): the
-    // conflict rule - not the identity rule - is what refuses adoption here
-    reg.Put(new StubEntry { ItemId = id1.ToString(), Title = "A", Path = old1, Kind = "movie", State = "stubbed", OpId = "o1", RadarrMovieId = 8 });
-    reg.Put(new StubEntry { ItemId = id2.ToString(), Title = "A", Path = old2, Kind = "movie", State = "stubbed", OpId = "o2", RadarrMovieId = 8 });
-    reg.Save();
-    env.Svc.Sender = req => req.Method.ToString() == "GET" && req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie/8")
-        ? ArrOk("{\"id\":8,\"title\":\"A\",\"movieFile\":{\"path\":\"" + newPath.Replace('\\', '/') + "\"}}") : ArrOk("[]");
-    added?.Invoke(null, new ItemChangeEventArgs { Item = replacement });
-    Check("RN3 neither entry adopted", reg.FindByItem(replacement.Id.ToString()) == null && reg.FindByItem(id1.ToString())?.State == "stubbed" && reg.FindByItem(id2.ToString())?.State == "stubbed");
-    Check("RN3 both records kept", reg.Snapshot().Count == 2);
-});
-
-Test("RN4 ambiguity: several different provider files, or identity drift, refuse adoption", () =>
-{
-    // (a) two stored episode ids pointing at DIFFERENT new files
-    var data = Path.Combine(tmpRoot, "rn4-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(Path.Combine(data, "Show"));
-    var oldPath = Path.Combine(data, "Show", "S01E01.mkv");
-    var newA = Path.Combine(data, "Show", "A.mkv"); var newB = Path.Combine(data, "Show", "B.mkv");
-    BigFile(newA, 400000); BigFile(newB, 400000);
-    var rep = new FakeEpisode(); rep.Id = Guid.NewGuid(); rep.Name = "A"; rep.Path = newA; rep.ParentIndexNumber = 1; rep.IndexNumber = 1;
-    var env = MakeAdoptEnv(rep, data, c => { c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; }, out var added);
-    // both stored ids pass the identity check (recorded S01E01 matches both resources):
-    // the AMBIGUITY rule - two different files - is what refuses adoption here
-    env.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "A", Path = oldPath, Kind = "episode", State = "stubbed", OpId = "o", SonarrSeriesId = 3, SonarrEpisodeIds = "11,12", EpisodeText = "S01E01" });
-    env.Reg.Save();
-    env.Svc.Sender = req =>
-    {
-        var q = req.RequestUri.PathAndQuery;
-        if (q.StartsWith("/api/v3/episode/11")) return ArrOk("{\"id\":11,\"series\":{\"id\":3},\"seasonNumber\":1,\"episodeNumber\":1,\"episodeFile\":{\"path\":\"" + newA.Replace('\\', '/') + "\"}}");
-        if (q.StartsWith("/api/v3/episode/12")) return ArrOk("{\"id\":12,\"series\":{\"id\":3},\"seasonNumber\":1,\"episodeNumber\":1,\"episodeFile\":{\"path\":\"" + newB.Replace('\\', '/') + "\"}}");
-        return ArrOk("[]");
-    };
-    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
-    Check("RN4a ambiguous file evidence refuses", env.Reg.FindByItem(rep.Id.ToString()) == null && env.Reg.Snapshot().Count == 1);
-    // (b) series identity drift: the episode resource belongs to ANOTHER series
-    var data2 = Path.Combine(tmpRoot, "rn4b-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(Path.Combine(data2, "Show"));
-    var old2 = Path.Combine(data2, "Show", "S01E01.mkv");
-    var new2 = Path.Combine(data2, "Show", "S01E01 - Pilot.mkv");
-    BigFile(new2, 400000);
-    var rep2 = new FakeEpisode(); rep2.Id = Guid.NewGuid(); rep2.Name = "Pilot"; rep2.Path = new2; rep2.ParentIndexNumber = 1; rep2.IndexNumber = 1;
-    var env2 = MakeAdoptEnv(rep2, data2, c => { c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; }, out var added2);
-    env2.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "Pilot", Path = old2, Kind = "episode", State = "stubbed", OpId = "o", SonarrSeriesId = 3, SonarrEpisodeIds = "11", EpisodeText = "S01E01" });
-    env2.Reg.Save();
-    env2.Svc.Sender = req => req.RequestUri.PathAndQuery.StartsWith("/api/v3/episode/11")
-        ? ArrOk("{\"id\":11,\"series\":{\"id\":99},\"episodeFile\":{\"path\":\"" + new2.Replace('\\', '/') + "\"}}") : ArrOk("[]");
-    added2?.Invoke(null, new ItemChangeEventArgs { Item = rep2 });
-    Check("RN4b series drift refuses", env2.Reg.FindByItem(rep2.Id.ToString()) == null);
-});
-
-Test("RN5 shared multi-episode file: never a candidate, provider never consulted", () =>
-{
-    var data = Path.Combine(tmpRoot, "rn5-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(Path.Combine(data, "Show"));
-    var oldPath = Path.Combine(data, "Show", "S01E01-E02.mkv");
-    var newPath = Path.Combine(data, "Show", "S01E01-E02 - Pilot.mkv");
-    BigFile(newPath, 400000);
-    var rep = new FakeEpisode(); rep.Id = Guid.NewGuid(); rep.Name = "Pilot"; rep.Path = newPath; rep.ParentIndexNumber = 1; rep.IndexNumber = 1;
-    EventHandler<ItemChangeEventArgs> added = null;
-    var env = MakeEnv(item: rep, data: data,
-        cfg: c => { c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; },
-        libOverride: (m, a) =>
-        {
-            if (m.Name == "add_ItemAdded") { added = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
-            if (m.Name == "GetVirtualFolders") return VFs(data);
-            if (m.Name == "GetItemList") return new List<BaseItem> { rep };
-            if (m.Name == "GetItemById") return a[0] is Guid g && g == rep.Id ? rep : null;
-            return null;
-        });
-    env.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "Pilot", Path = oldPath, Kind = "episode", State = "stubbed", OpId = "o", SonarrSeriesId = 3, SonarrEpisodeIds = "11,12", SonarrSharedFile = true });
-    env.Reg.Save();
-    int gets = 0;
-    env.Svc.Sender = req => { if (req.RequestUri.PathAndQuery.Contains("/episode/")) gets++; return ArrOk("[]"); };
-    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
-    Check("RN5 shared file not adopted, no provider read", env.Reg.FindByItem(rep.Id.ToString()) == null && gets == 0, "gets=" + gets);
-});
-
-Test("RN6 stale provider record (still points home) is NOT evidence", () =>
-{
-    var data = Path.Combine(tmpRoot, "rn6-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(Path.Combine(data, "T"));
-    var oldPath = Path.Combine(data, "T", "Heat.mkv");
-    var newPath = Path.Combine(data, "T", "Heat-renamed.mkv");
-    BigFile(newPath, 400000);
-    var rep = MovieFile(newPath, "Heat");
-    var env = MakeAdoptEnv(rep, data, c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; }, out var added);
-    env.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "Heat", Path = oldPath, Kind = "movie", State = "stubbed", OpId = "o", RadarrMovieId = 8 });
-    env.Reg.Save();
-    env.Svc.Sender = req => req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie/8")
-        ? ArrOk("{\"id\":8,\"title\":\"Heat\",\"movieFile\":{\"path\":\"" + oldPath.Replace('\\', '/') + "\"}}") : ArrOk("[]");
-    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
-    Check("RN6 stale record refused; state kept", env.Reg.FindByItem(rep.Id.ToString()) == null && env.Reg.Snapshot().Count == 1 && env.Reg.Snapshot()[0].State == "stubbed");
-});
-
-Test("RN7 provider unavailable: adoption refuses, nothing crashes, state kept", () =>
-{
-    var data = Path.Combine(tmpRoot, "rn7-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(Path.Combine(data, "T"));
-    var oldPath = Path.Combine(data, "T", "Heat.mkv");
-    var newPath = Path.Combine(data, "T", "Heat-renamed.mkv");
-    BigFile(newPath, 400000);
-    var rep = MovieFile(newPath, "Heat");
-    var env = MakeAdoptEnv(rep, data, c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; }, out var added);
-    env.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "Heat", Path = oldPath, Kind = "movie", State = "stubbed", OpId = "o", RadarrMovieId = 8 });
-    env.Reg.Save();
-    env.Svc.Sender = req => throw new InvalidOperationException("provider down");
-    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
-    Check("RN7 refused on provider failure", env.Reg.FindByItem(rep.Id.ToString()) == null && env.Reg.Snapshot()[0].State == "stubbed");
-});
-
-Test("RN8 uncertain storage: absence not CONFIRMED - no adoption", () =>
-{
-    var data = Path.Combine(tmpRoot, "rn8-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(Path.Combine(data, "T"));
-    var oldPath = Path.Combine(data, "T", "Heat.mkv");
-    var newPath = Path.Combine(data, "T", "Heat-renamed.mkv");
-    BigFile(newPath, 400000);
-    var rep = MovieFile(newPath, "Heat");
-    var env = MakeAdoptEnv(rep, data, c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; }, out var added);
-    env.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "Heat", Path = oldPath, Kind = "movie", State = "stubbed", OpId = "o", RadarrMovieId = 8 });
-    env.Reg.Save();
-    env.Svc.Sender = req => req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie/8")
-        ? ArrOk("{\"id\":8,\"title\":\"Heat\",\"movieFile\":{\"path\":\"" + newPath.Replace('\\', '/') + "\"}}") : ArrOk("[]");
-    try
-    {
-        Jellyfin.Plugin.ArchiveOnDelete.ArchiveFileProbe.TestSeam = _ => Jellyfin.Plugin.ArchiveOnDelete.ArchiveFileState.Uncertain;
-        added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
-    }
-    finally { Jellyfin.Plugin.ArchiveOnDelete.ArchiveFileProbe.TestSeam = null; }
-    Check("RN8 uncertain storage refuses", env.Reg.FindByItem(rep.Id.ToString()) == null && env.Reg.Snapshot()[0].State == "stubbed");
-});
-
-Test("RN9 concurrency: a busy path defers adoption; the next event commits it", () =>
-{
-    var data = Path.Combine(tmpRoot, "rn9-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(Path.Combine(data, "T"));
-    var oldPath = Path.Combine(data, "T", "Heat.mkv");
-    var newPath = Path.Combine(data, "T", "Heat-renamed.mkv");
-    BigFile(newPath, 400000);
-    var rep = MovieFile(newPath, "Heat");
-    var env = MakeAdoptEnv(rep, data, c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; }, out var added);
-    env.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "Heat", Path = oldPath, Kind = "movie", State = "stubbed", OpId = "o", RadarrMovieId = 8 });
-    env.Reg.Save();
-    env.Svc.Sender = req => req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie/8")
-        ? ArrOk("{\"id\":8,\"title\":\"Heat\",\"movieFile\":{\"path\":\"" + newPath.Replace('\\', '/') + "\"}}") : ArrOk("[]");
-    var lk = StubRegistry.PathLock(oldPath);
-    var entered = new System.Threading.ManualResetEventSlim(false);
-    var th = new System.Threading.Thread(() =>
-    {
-        System.Threading.Monitor.Enter(lk); entered.Set();
-        System.Threading.Thread.Sleep(400);
-        System.Threading.Monitor.Exit(lk);
-    });
-    th.IsBackground = true; th.Start();
-    Check("RN9 lock holder signalled", entered.Wait(3000));
-    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
-    Check("RN9 deferred while the path is busy", env.Reg.FindByItem(rep.Id.ToString()) == null && env.Reg.Snapshot()[0].State == "stubbed");
-    th.Join(5000);
-    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
-    Check("RN9 adopted once the path is free", env.Reg.FindByItem(rep.Id.ToString())?.State == "restored");
-});
-
-Test("RN10 tombstone (deleted): never adopted, Reacquire stays the path", () =>
-{
-    var data = Path.Combine(tmpRoot, "rn10-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(Path.Combine(data, "T"));
-    var oldPath = Path.Combine(data, "T", "Heat.mkv");
-    var newPath = Path.Combine(data, "T", "Heat-renamed.mkv");
-    BigFile(newPath, 400000);
-    var rep = MovieFile(newPath, "Heat");
-    var env = MakeAdoptEnv(rep, data, c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; }, out var added);
-    env.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "Heat", Path = oldPath, Kind = "movie", State = "deleted", OpId = "o", RadarrMovieId = 8, DeletedAt = "2026-01-02T00:00:00Z" });
-    env.Reg.Save();
-    int gets = 0;
-    env.Svc.Sender = req => { if (req.RequestUri.PathAndQuery.Contains("/movie/8")) gets++; return ArrOk("[]"); };
-    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
-    Check("RN10 tombstone untouched, provider never read", env.Reg.FindByItem(rep.Id.ToString()) == null && env.Reg.Snapshot()[0].State == "deleted" && gets == 0);
-});
-
-Test("RN11 reconcile path: missed event (server was down) - Reconcile adopts from the provider record", () =>
-{
-    var data = Path.Combine(tmpRoot, "rn11-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(Path.Combine(data, "T"));
-    var oldPath = Path.Combine(data, "T", "Heat.mkv");
-    var newPath = Path.Combine(data, "T", "Heat-renamed.mkv");
-    BigFile(newPath, 400000);
-    var rep = MovieFile(newPath, "Heat");
-    var env = MakeAdoptEnv(rep, data, c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; }, out _);
-    env.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "Heat", Path = oldPath, Kind = "movie", State = "stubbed", OpId = "o", RadarrMovieId = 8 });
-    env.Reg.Save();
-    env.Svc.Sender = req => req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie/8")
-        ? ArrOk("{\"id\":8,\"title\":\"Heat\",\"movieFile\":{\"path\":\"" + newPath.Replace('\\', '/') + "\"}}") : ArrOk("[]");
-    env.Svc.Reconcile();
-    Check("RN11 Reconcile adopted the replacement", env.Reg.FindByItem(rep.Id.ToString())?.State == "restored" && env.Reg.Snapshot().Count == 1);
-});
-
-Test("RN12 repeated rename cycles: adopt -> re-archive -> rename again stays ONE record with history", () =>
-{
-    var data = Path.Combine(tmpRoot, "rn12-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(Path.Combine(data, "T"));
-    var p1 = Path.Combine(data, "T", "H1.mkv");
-    var p2 = Path.Combine(data, "T", "H2.mkv");
-    var p3 = Path.Combine(data, "T", "H3.mkv");
-    BigFile(p2, 400000); // p3 is the MOVE destination in cycle 2 - it must not exist yet
-    var rep1 = MovieFile(p2, "H"); var rep2 = MovieFile(p3, "H");
-    EventHandler<ItemChangeEventArgs> added = null;
-    var env = MakeEnv(item: rep1, data: data,
-        cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; },
-        libOverride: (m, a) =>
-        {
-            if (m.Name == "add_ItemAdded") { added = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
-            if (m.Name == "GetVirtualFolders") return VFs(data);
-            if (m.Name == "GetItemList") return new List<BaseItem> { rep1, rep2 };
-            if (m.Name == "GetItemById") return a[0] is Guid g ? (g == rep1.Id ? rep1 : g == rep2.Id ? rep2 : null) : null;
-            return null;
-        });
-    var oldId = Guid.NewGuid();
-    env.Reg.Put(new StubEntry { ItemId = oldId.ToString(), Title = "H", Path = p1, Kind = "movie", State = "stubbed", OpId = "op1", RadarrMovieId = 8, StubbedAt = "2026-01-01T00:00:00Z" });
-    env.Reg.Save();
-    int movieGets = 0;
-    env.Svc.Sender = req => req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie/8")
-        ? ArrOk("{\"id\":8,\"title\":\"H\",\"movieFile\":{\"path\":\"" + (++movieGets == 1 ? p2 : p3).Replace('\\', '/') + "\"}}") : ArrOk("[]");
-    added?.Invoke(null, new ItemChangeEventArgs { Item = rep1 });
-    Check("RN12 cycle 1 adopted", env.Reg.FindByItem(rep1.Id.ToString())?.State == "restored" && env.Reg.Snapshot().Count == 1);
-    // re-archive at p2 (new op), then the re-fetched file is renamed again p2 -> p3
-    env.Reg.Mutate(rep1.Id.ToString(), x => { x.State = "stubbed"; x.OpId = "op2"; });
-    env.Reg.Save();
-    File.Move(p2, p3); // confirmed absence at p2, definitely real at p3
-    added?.Invoke(null, new ItemChangeEventArgs { Item = rep2 });
-    var moved = env.Reg.FindByItem(rep2.Id.ToString());
-    Check("RN12 cycle 2 adopted; ONE record; history kept", moved != null && moved.Path == p3 && moved.State == "restored" && env.Reg.Snapshot().Count == 1 && moved.OpId == "op2" && moved.StubbedAt == "2026-01-01T00:00:00Z", "count=" + env.Reg.Snapshot().Count);
-});
-
-Test("RN13 standalone (no provider configured): adoption never fires, no crash", () =>
-{
-    var data = Path.Combine(tmpRoot, "rn13-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(Path.Combine(data, "T"));
-    var oldPath = Path.Combine(data, "T", "Heat.mkv");
-    var newPath = Path.Combine(data, "T", "Heat-renamed.mkv");
-    BigFile(newPath, 400000);
-    var rep = MovieFile(newPath, "Heat");
-    var env = MakeAdoptEnv(rep, data, null, out var added);
-    env.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "Heat", Path = oldPath, Kind = "movie", State = "stubbed", OpId = "o", RadarrMovieId = 8 });
-    env.Reg.Save();
-    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
-    Check("RN13 untouched without a provider", env.Reg.FindByItem(rep.Id.ToString()) == null && env.Reg.Snapshot()[0].State == "stubbed");
-});
-
-Test("RN14 container consistency: an adopted replacement episode strips a marked series", () =>
-{
-    var data = Path.Combine(tmpRoot, "rn14-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(Path.Combine(data, "Show"));
-    var oldPath = Path.Combine(data, "Show", "S01E01.mkv");
-    var newPath = Path.Combine(data, "Show", "S01E01 - Pilot.mkv");
-    BigFile(newPath, 400000);
-    var series = new FakeSeries(); series.Id = Guid.NewGuid(); series.Name = "ShowSeries";
-    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.ParentId = series.Id; season.Path = Path.Combine(data, "Show");
-    var rep = new FakeEpisode(); rep.Id = Guid.NewGuid(); rep.Name = "Pilot"; rep.ParentId = season.Id; rep.SeriesId = series.Id; rep.Path = newPath;
-    rep.ParentIndexNumber = 1; rep.IndexNumber = 1;
-    EventHandler<ItemChangeEventArgs> added = null;
-    var env = MakeEnv(item: rep, data: data,
-        cfg: c => { c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; },
-        libOverride: (m, a) =>
-        {
-            if (m.Name == "add_ItemAdded") { added = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
-            if (m.Name == "GetVirtualFolders") return VFs(data);
-            if (m.Name == "GetItemList") return new List<BaseItem> { rep };
-            if (m.Name == "GetItemById") return a[0] is Guid g ? (g == series.Id ? series : g == season.Id ? season : g == rep.Id ? rep : null) : null;
-            return null;
-        });
-    // containers already marked by an earlier full-archive pass (sidecar + suffix)
-    series.Name = "ShowSeries [Archived]"; season.Name = "Season 1 [Archived]";
-    File.WriteAllText(Path.Combine(data, "container-tag-" + series.Id), "name");
-    File.WriteAllText(Path.Combine(data, "container-tag-" + season.Id), "name");
-    env.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "Pilot", Path = oldPath, Kind = "episode", State = "stubbed", OpId = "o", SonarrSeriesId = 3, SonarrEpisodeIds = "11", EpisodeText = "S01E01" });
-    env.Reg.Save();
-    env.Svc.Sender = req => req.RequestUri.PathAndQuery.StartsWith("/api/v3/episode/11")
-        ? ArrOk("{\"id\":11,\"series\":{\"id\":3},\"seasonNumber\":1,\"episodeNumber\":1,\"episodeFile\":{\"path\":\"" + newPath.Replace('\\', '/') + "\"}}") : ArrOk("[]");
-    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
-    Check("RN14 replacement adopted", env.Reg.FindByItem(rep.Id.ToString())?.State == "restored" && env.Reg.Snapshot().Count == 1);
-    Check("RN14 marked containers stripped (no stale fully-archived indicators)", season.Name == "Season 1" && series.Name == "ShowSeries", season.Name + " / " + series.Name);
-});
-
-Test("RN15 restored entries are NOT followed: a completed restoration is not tracked through later renames (scope pin)", () =>
-{
-    var data = Path.Combine(tmpRoot, "rn15-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(Path.Combine(data, "T"));
-    var oldPath = Path.Combine(data, "T", "Heat.mkv");      // restored file, renamed away
-    var newPath = Path.Combine(data, "T", "Heat (Remastered).mkv");
-    BigFile(newPath, 400000);
-    var oldId = Guid.NewGuid();
-    var rep = MovieFile(newPath, "Heat");
-    var env = MakeAdoptEnv(rep, data, c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; }, out var added);
-    env.Reg.Put(new StubEntry { ItemId = oldId.ToString(), Title = "Heat", Path = oldPath, Kind = "movie", State = "restored", OpId = "o", RadarrMovieId = 8, StubbedAt = "2026-01-01T00:00:00Z", WatchedBy = "someone" });
-    env.Reg.Save();
-    int gets = 0;
-    env.Svc.Sender = req => { if (req.RequestUri.PathAndQuery.Contains("/movie/8")) gets++; return ArrOk("{\"id\":8,\"title\":\"Heat\",\"movieFile\":{\"path\":\"" + newPath.Replace('\\', '/') + "\"}}"); };
-    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
-    Check("RN15 restored entry never adopted", env.Reg.FindByItem(rep.Id.ToString()) == null && env.Reg.FindByItem(oldId.ToString())?.State == "restored" && env.Reg.Snapshot().Count == 1, "count=" + env.Reg.Snapshot().Count);
-    Check("RN15 provider never consulted for a restored entry", gets == 0, "gets=" + gets);
-});
-
-Test("RN16 rename while down: Reconcile does NOT follow a restored entry (scope pin)", () =>
-{
-    var data = Path.Combine(tmpRoot, "rn16-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(Path.Combine(data, "T"));
-    var oldPath = Path.Combine(data, "T", "Heat.mkv");
-    var newPath = Path.Combine(data, "T", "Heat (Remastered).mkv");
-    BigFile(newPath, 400000);
-    var oldId = Guid.NewGuid();
-    var rep = MovieFile(newPath, "Heat");
-    var env = MakeAdoptEnv(rep, data, c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; }, out _);
-    env.Reg.Put(new StubEntry { ItemId = oldId.ToString(), Title = "Heat", Path = oldPath, Kind = "movie", State = "restored", OpId = "o", RadarrMovieId = 8 });
-    env.Reg.Save();
-    int gets = 0;
-    env.Svc.Sender = req => { if (req.RequestUri.PathAndQuery.Contains("/movie/8")) gets++; return ArrOk("{\"id\":8,\"title\":\"Heat\",\"movieFile\":{\"path\":\"" + newPath.Replace('\\', '/') + "\"}}"); };
-    env.Svc.Reconcile();
-    Check("RN16 restored entry untouched by Reconcile", env.Reg.FindByItem(rep.Id.ToString()) == null && env.Reg.FindByItem(oldId.ToString())?.State == "restored");
-    Check("RN16 provider never consulted", gets == 0, "gets=" + gets);
-});
-
-// ---- review corrections: conflict parity, provider identity, lock hygiene, persistence ----
-
-Test("RN17 reconcile conflict: two entries claim one replacement - neither adopts (same rule as the event path)", () =>
-{
-    var data = Path.Combine(tmpRoot, "rn17-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(Path.Combine(data, "T"));
-    var old1 = Path.Combine(data, "T", "A.mkv"); var old2 = Path.Combine(data, "T", "B.mkv");
-    var newPath = Path.Combine(data, "T", "A-renamed.mkv");
-    BigFile(newPath, 400000);
-    var id1 = Guid.NewGuid(); var id2 = Guid.NewGuid();
-    var replacement = MovieFile(newPath, "A");
-    var env = MakeAdoptEnv(replacement, data, c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; }, out _);
-    env.Reg.Put(new StubEntry { ItemId = id1.ToString(), Title = "A", Path = old1, Kind = "movie", State = "stubbed", OpId = "o1", RadarrMovieId = 8 });
-    env.Reg.Put(new StubEntry { ItemId = id2.ToString(), Title = "A", Path = old2, Kind = "movie", State = "stubbed", OpId = "o2", RadarrMovieId = 8 });
-    env.Reg.Save();
-    env.Svc.Sender = req => req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie/8")
-        ? ArrOk("{\"id\":8,\"title\":\"A\",\"movieFile\":{\"path\":\"" + newPath.Replace('\\', '/') + "\"}}") : ArrOk("[]");
-    env.Svc.Reconcile();
-    Check("RN17 neither entry adopted via reconcile", env.Reg.FindByItem(replacement.Id.ToString()) == null && env.Reg.Snapshot().Count == 2 && env.Reg.Snapshot().All(x => x.State != "restored"), string.Join(",", env.Reg.Snapshot().Select(x => x.State)));
-});
-
-Test("RN18 reused Radarr id: a DIFFERENT movie at the stored id refuses adoption", () =>
-{
-    // (a) title mismatch: the movie at the stored id is no longer the recorded one
-    var data = Path.Combine(tmpRoot, "rn18-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(Path.Combine(data, "T"));
-    var oldPath = Path.Combine(data, "T", "Heat.mkv");
-    var newPath = Path.Combine(data, "T", "Heat-renamed.mkv");
-    BigFile(newPath, 400000);
-    var rep = MovieFile(newPath, "Heat");
-    var env = MakeAdoptEnv(rep, data, c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; }, out var added);
-    env.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "Heat", Path = oldPath, Kind = "movie", State = "stubbed", OpId = "o", RadarrMovieId = 8 });
-    env.Reg.Save();
-    env.Svc.Sender = req => req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie/8")
-        ? ArrOk("{\"id\":8,\"title\":\"Unrelated\",\"movieFile\":{\"path\":\"" + newPath.Replace('\\', '/') + "\"}}") : ArrOk("[]");
-    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
-    Check("RN18a title mismatch refuses", env.Reg.FindByItem(rep.Id.ToString()) == null && env.Reg.Snapshot()[0].State == "stubbed");
-    // (b) the recorded TMDb id disagrees with the provider's
-    var data2 = Path.Combine(tmpRoot, "rn18b-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(Path.Combine(data2, "T"));
-    var old2 = Path.Combine(data2, "T", "Heat.mkv");
-    var new2 = Path.Combine(data2, "T", "Heat-renamed.mkv");
-    BigFile(new2, 400000);
-    var rep2 = MovieFile(new2, "Heat");
-    var env2 = MakeAdoptEnv(rep2, data2, c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; }, out var added2);
-    env2.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "Heat", Path = old2, Kind = "movie", State = "stubbed", OpId = "o", RadarrMovieId = 8, SeerrTmdbId = "123" });
-    env2.Reg.Save();
-    env2.Svc.Sender = req => req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie/8")
-        ? ArrOk("{\"id\":8,\"title\":\"Heat\",\"tmdbId\":999,\"movieFile\":{\"path\":\"" + new2.Replace('\\', '/') + "\"}}") : ArrOk("[]");
-    added2?.Invoke(null, new ItemChangeEventArgs { Item = rep2 });
-    Check("RN18b tmdb mismatch refuses", env2.Reg.FindByItem(rep2.Id.ToString()) == null && env2.Reg.Snapshot()[0].State == "stubbed");
-});
-
-Test("RN19 reassigned Sonarr episode id: the recorded SxxEyy must match the episode at the stored id", () =>
-{
-    // (a) recorded S01E02, but the episode at the stored id is now S01E01
-    var data = Path.Combine(tmpRoot, "rn19-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(Path.Combine(data, "Show"));
-    var oldPath = Path.Combine(data, "Show", "S01E02.mkv");
-    var newPath = Path.Combine(data, "Show", "S01E01 - Pilot.mkv");
-    BigFile(newPath, 400000);
-    var rep = new FakeEpisode(); rep.Id = Guid.NewGuid(); rep.Name = "Pilot"; rep.Path = newPath; rep.ParentIndexNumber = 1; rep.IndexNumber = 1;
-    var env = MakeAdoptEnv(rep, data, c => { c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; }, out var added);
-    env.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "Pilot", Path = oldPath, Kind = "episode", State = "stubbed", OpId = "o", SonarrSeriesId = 3, SonarrEpisodeIds = "11", EpisodeText = "S01E02" });
-    env.Reg.Save();
-    env.Svc.Sender = req => req.RequestUri.PathAndQuery.StartsWith("/api/v3/episode/11")
-        ? ArrOk("{\"id\":11,\"series\":{\"id\":3},\"seasonNumber\":1,\"episodeNumber\":1,\"episodeFile\":{\"path\":\"" + newPath.Replace('\\', '/') + "\"}}") : ArrOk("[]");
-    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
-    Check("RN19a episode number mismatch refuses", env.Reg.FindByItem(rep.Id.ToString()) == null && env.Reg.Snapshot()[0].State == "stubbed");
-    // (b) the episode resource carries no numbers at all: unverifiable - defer
-    var data2 = Path.Combine(tmpRoot, "rn19b-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(Path.Combine(data2, "Show"));
-    var old2 = Path.Combine(data2, "Show", "S01E01.mkv");
-    var new2 = Path.Combine(data2, "Show", "S01E01 - Pilot.mkv");
-    BigFile(new2, 400000);
-    var rep2 = new FakeEpisode(); rep2.Id = Guid.NewGuid(); rep2.Name = "Pilot"; rep2.Path = new2; rep2.ParentIndexNumber = 1; rep2.IndexNumber = 1;
-    var env2 = MakeAdoptEnv(rep2, data2, c => { c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; }, out var added2);
-    env2.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "Pilot", Path = old2, Kind = "episode", State = "stubbed", OpId = "o", SonarrSeriesId = 3, SonarrEpisodeIds = "11", EpisodeText = "S01E01" });
-    env2.Reg.Save();
-    env2.Svc.Sender = req => req.RequestUri.PathAndQuery.StartsWith("/api/v3/episode/11")
-        ? ArrOk("{\"id\":11,\"series\":{\"id\":3},\"episodeFile\":{\"path\":\"" + new2.Replace('\\', '/') + "\"}}") : ArrOk("[]");
-    added2?.Invoke(null, new ItemChangeEventArgs { Item = rep2 });
-    Check("RN19b missing episode numbers refuse", env2.Reg.FindByItem(rep2.Id.ToString()) == null && env2.Reg.Snapshot()[0].State == "stubbed");
-});
-
-Test("RN20 newly shared file: the file GAINED episodes since the archive - adoption refuses", () =>
-{
-    var data = Path.Combine(tmpRoot, "rn20-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(Path.Combine(data, "Show"));
-    var oldPath = Path.Combine(data, "Show", "S01E01.mkv");
-    var newPath = Path.Combine(data, "Show", "S01E01-E02.mkv");
-    BigFile(newPath, 400000);
-    var rep = new FakeEpisode(); rep.Id = Guid.NewGuid(); rep.Name = "Pilot"; rep.Path = newPath; rep.ParentIndexNumber = 1; rep.IndexNumber = 1;
-    var env = MakeAdoptEnv(rep, data, c => { c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; }, out var added);
-    env.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "Pilot", Path = oldPath, Kind = "episode", State = "stubbed", OpId = "o", SonarrSeriesId = 3, SonarrEpisodeIds = "11", EpisodeText = "S01E01" });
-    env.Reg.Save();
-    env.Svc.Sender = req =>
-    {
-        var q = req.RequestUri.PathAndQuery;
-        if (q.StartsWith("/api/v3/episode/11"))
-            return ArrOk("{\"id\":11,\"series\":{\"id\":3},\"seasonNumber\":1,\"episodeNumber\":1,\"episodeFileId\":5,\"episodeFile\":{\"id\":5,\"path\":\"" + newPath.Replace('\\', '/') + "\"}}");
-        if (q.StartsWith("/api/v3/episode?seriesId=3"))
-            return q.Contains("page=2") ? ArrOk("[]")
-                : ArrOk("[{\"id\":11,\"seasonNumber\":1,\"episodeNumber\":1,\"episodeFileId\":5},{\"id\":12,\"seasonNumber\":1,\"episodeNumber\":2,\"episodeFileId\":5}]");
-        return ArrOk("[]");
-    };
-    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
-    Check("RN20 newly shared file refuses", env.Reg.FindByItem(rep.Id.ToString()) == null && env.Reg.Snapshot()[0].State == "stubbed");
-});
-
-Test("RN21 failed registry commit: the move rolls back - no cleanup, no success claim", () =>
-{
-    var data = Path.Combine(tmpRoot, "rn21-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(Path.Combine(data, "T"));
-    var oldPath = Path.Combine(data, "T", "Heat.mkv");
-    var newPath = Path.Combine(data, "T", "Heat-renamed.mkv");
-    BigFile(newPath, 400000);
-    var oldId = Guid.NewGuid();
-    var stash = StubBadge.ImagesFolder(data, oldId.ToString());
-    Directory.CreateDirectory(stash); File.WriteAllText(Path.Combine(stash, "orig-poster.jpg"), "x");
-    var rep = MovieFile(newPath, "Heat");
-    var env = MakeAdoptEnv(rep, data, c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; }, out var added, new FailingSaveRegistry(data));
-    env.Reg.Put(new StubEntry { ItemId = oldId.ToString(), Title = "Heat", Path = oldPath, Kind = "movie", State = "stubbed", OpId = "o", RadarrMovieId = 8 });
-    env.Svc.Sender = req => req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie/8")
-        ? ArrOk("{\"id\":8,\"title\":\"Heat\",\"movieFile\":{\"path\":\"" + newPath.Replace('\\', '/') + "\"}}") : ArrOk("[]");
-    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
-    var rolled = env.Reg.FindByItem(oldId.ToString());
-    Check("RN21 move rolled back to the old record", rolled != null && rolled.State == "stubbed" && rolled.Path == oldPath && env.Reg.FindByItem(rep.Id.ToString()) == null, rolled?.State ?? "null");
-    Check("RN21 recovery artwork untouched", Directory.Exists(stash) && File.Exists(Path.Combine(stash, "orig-poster.jpg")));
-});
-
-Test("RN22 marker ownership does not transfer: the replacement's own markers stay the user's", () =>
-{
-    var data = Path.Combine(tmpRoot, "rn22-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(Path.Combine(data, "T"));
-    var oldPath = Path.Combine(data, "T", "Heat.mkv");
-    var newPath = Path.Combine(data, "T", "Heat-renamed.mkv");
-    BigFile(newPath, 400000);
-    var rep = MovieFile(newPath, "Heat");
-    rep.Tags = new[] { "Archived" };          // user-authored on the REPLACEMENT...
-    rep.Name = "Heat [Archived]";             // ... and a user-authored suffix
-    var env = MakeAdoptEnv(rep, data, c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; }, out var added);
-    env.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "Heat", Path = oldPath, Kind = "movie", State = "stubbed", OpId = "o", RadarrMovieId = 8, TagAdded = true, MarkersPending = true, ApplyPending = true });
-    env.Reg.Save();
-    env.Svc.Sender = req => req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie/8")
-        ? ArrOk("{\"id\":8,\"title\":\"Heat\",\"movieFile\":{\"path\":\"" + newPath.Replace('\\', '/') + "\"}}") : ArrOk("[]");
-    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
-    Check("RN22 replacement kept its own tag and suffix", rep.Tags.Contains("Archived") && rep.Name == "Heat [Archived]", rep.Name + " / " + string.Join(",", rep.Tags));
-    var moved = env.Reg.FindByItem(rep.Id.ToString());
-    Check("RN22 ownership flags cleared, not carried", moved != null && moved.State == "restored" && !moved.TagAdded && !moved.MarkersPending && !moved.ApplyPending);
-});
-
-Test("RN23 unparseable item id: a failed lookup keeps flags and stash (never disappearance)", () =>
-{
-    var data = Path.Combine(tmpRoot, "rn23-" + Guid.NewGuid().ToString("N"));
+    var data = Path.Combine(tmpRoot, "bg4-" + Guid.NewGuid().ToString("N"));
     Directory.CreateDirectory(data);
     var stash = StubBadge.ImagesFolder(data, "not-a-guid");
     Directory.CreateDirectory(stash); File.WriteAllText(Path.Combine(stash, "orig-poster.jpg"), "x");
@@ -2234,57 +1665,7 @@ Test("RN23 unparseable item id: a failed lookup keeps flags and stash (never dis
     env.Reg.Save();
     env.Svc.Reconcile();
     var e = env.Reg.FindByItem("not-a-guid");
-    Check("RN23 flags kept + stash kept on unparseable id", e != null && e.MarkersPending && Directory.Exists(stash) && File.Exists(Path.Combine(stash, "orig-poster.jpg")), "pending=" + e?.MarkersPending);
-});
-
-Test("RN24 bounded provider reads: one library addition cannot trigger an unbounded lookup storm", () =>
-{
-    var data = Path.Combine(tmpRoot, "rn24-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(Path.Combine(data, "T"));
-    var newPath = Path.Combine(data, "T", "H-renamed.mkv");
-    BigFile(newPath, 400000);
-    var rep = MovieFile(newPath, "H");
-    var env = MakeAdoptEnv(rep, data, c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; }, out var added);
-    for (var i = 1; i <= 8; i++)
-        env.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "H", Path = Path.Combine(data, "T", "old" + i + ".mkv"), Kind = "movie", State = "stubbed", OpId = "o" + i, RadarrMovieId = i });
-    env.Reg.Save();
-    int gets = 0;
-    env.Svc.Sender = req =>
-    {
-        if (req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie/")) { gets++; return ArrOk("{\"id\":1,\"title\":\"H\",\"movieFile\":{\"path\":\"" + newPath.Replace('\\', '/') + "\"}}"); }
-        return ArrOk("[]");
-    };
-    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
-    Check("RN24 reads capped at the budget", gets == 5, "gets=" + gets);
-    Check("RN24 nothing adopted on a truncated scan", env.Reg.FindByItem(rep.Id.ToString()) == null && env.Reg.Snapshot().All(x => x.State == "stubbed"));
-});
-
-Test("RN25 reconcile reads the provider OUTSIDE the path lock: a busy path defers, never skips the evidence", () =>
-{
-    var data = Path.Combine(tmpRoot, "rn25-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(Path.Combine(data, "T"));
-    var oldPath = Path.Combine(data, "T", "Heat.mkv");
-    var newPath = Path.Combine(data, "T", "Heat-renamed.mkv");
-    BigFile(newPath, 400000);
-    var rep = MovieFile(newPath, "Heat");
-    var env = MakeAdoptEnv(rep, data, c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; }, out _);
-    env.Reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "Heat", Path = oldPath, Kind = "movie", State = "stubbed", OpId = "o", RadarrMovieId = 8 });
-    env.Reg.Save();
-    int gets = 0;
-    env.Svc.Sender = req => { if (req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie/8")) { gets++; return ArrOk("{\"id\":8,\"title\":\"Heat\",\"movieFile\":{\"path\":\"" + newPath.Replace('\\', '/') + "\"}}"); } return ArrOk("[]"); };
-    var lk = StubRegistry.PathLock(oldPath);
-    var entered = new System.Threading.ManualResetEventSlim(false);
-    var th = new System.Threading.Thread(() =>
-    {
-        System.Threading.Monitor.Enter(lk); entered.Set();
-        System.Threading.Thread.Sleep(400);
-        System.Threading.Monitor.Exit(lk);
-    });
-    th.IsBackground = true; th.Start();
-    Check("RN25 lock holder signalled", entered.Wait(3000));
-    env.Svc.Reconcile();
-    Check("RN25 evidence read without the lock; adoption deferred", gets >= 1 && env.Reg.FindByItem(rep.Id.ToString()) == null && env.Reg.Snapshot()[0].State == "stubbed", "gets=" + gets);
-    th.Join(5000);
+    Check("BG4 flags kept + stash kept on unparseable id", e != null && e.MarkersPending && Directory.Exists(stash) && File.Exists(Path.Combine(stash, "orig-poster.jpg")), "pending=" + e?.MarkersPending);
 });
 
 // ---- BG: orphaned badge stash is dropped ONLY on positively-established disappearance ----
@@ -2325,53 +1706,6 @@ Test("BG2 a POSITIVELY vanished item drops the orphaned stash; the record and hi
     Check("BG2 record + history kept", e != null && e.State == "restored" && e.OpId == "o" && e.StubbedAt == "2026-01-01T00:00:00Z");
 });
 
-Test("BG3 adoption retires the old item's stash only when the old item is positively gone", () =>
-{
-    // (a) old item positively gone -> stash dropped on adoption
-    var data = Path.Combine(tmpRoot, "bg3-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(Path.Combine(data, "T"));
-    var oldPath = Path.Combine(data, "T", "Heat.mkv");
-    var newPath = Path.Combine(data, "T", "Heat-renamed.mkv");
-    BigFile(newPath, 400000);
-    var oldId = Guid.NewGuid();
-    var stash = StubBadge.ImagesFolder(data, oldId.ToString());
-    Directory.CreateDirectory(stash); File.WriteAllText(Path.Combine(stash, "orig-poster.jpg"), "x");
-    var rep = MovieFile(newPath, "Heat");
-    var env = MakeAdoptEnv(rep, data, c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; }, out var added);
-    env.Reg.Put(new StubEntry { ItemId = oldId.ToString(), Title = "Heat", Path = oldPath, Kind = "movie", State = "stubbed", OpId = "o", RadarrMovieId = 8 });
-    env.Reg.Save();
-    env.Svc.Sender = req => req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie/8")
-        ? ArrOk("{\"id\":8,\"title\":\"Heat\",\"movieFile\":{\"path\":\"" + newPath.Replace('\\', '/') + "\"}}") : ArrOk("[]");
-    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
-    Check("BG3a old stash dropped with the retired item", env.Reg.FindByItem(rep.Id.ToString())?.State == "restored" && !Directory.Exists(stash), "stash=" + Directory.Exists(stash));
-    // (b) old-item lookup FAILS -> stash stays
-    var data2 = Path.Combine(tmpRoot, "bg3b-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(Path.Combine(data2, "T"));
-    var old2 = Path.Combine(data2, "T", "Heat.mkv");
-    var new2 = Path.Combine(data2, "T", "Heat-renamed.mkv");
-    BigFile(new2, 400000);
-    var oldId2 = Guid.NewGuid();
-    var stash2 = StubBadge.ImagesFolder(data2, oldId2.ToString());
-    Directory.CreateDirectory(stash2); File.WriteAllText(Path.Combine(stash2, "orig-poster.jpg"), "x");
-    var rep2 = MovieFile(new2, "Heat");
-    EventHandler<ItemChangeEventArgs> added2 = null;
-    var env2 = MakeEnv(item: rep2, data: data2,
-        cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; },
-        libOverride: (m, a) =>
-        {
-            if (m.Name == "add_ItemAdded") { added2 = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
-            if (m.Name == "GetVirtualFolders") return VFs(data2);
-            if (m.Name == "GetItemList") return new List<BaseItem> { rep2 };
-            if (m.Name == "GetItemById") throw new InvalidOperationException("db busy");
-            return null;
-        });
-    env2.Reg.Put(new StubEntry { ItemId = oldId2.ToString(), Title = "Heat", Path = old2, Kind = "movie", State = "stubbed", OpId = "o", RadarrMovieId = 8 });
-    env2.Reg.Save();
-    env2.Svc.Sender = req => req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie/8")
-        ? ArrOk("{\"id\":8,\"title\":\"Heat\",\"movieFile\":{\"path\":\"" + new2.Replace('\\', '/') + "\"}}") : ArrOk("[]");
-    added2?.Invoke(null, new ItemChangeEventArgs { Item = rep2 });
-    Check("BG3b stash kept when the old-item lookup fails", env2.Reg.FindByItem(rep2.Id.ToString())?.State == "restored" && Directory.Exists(stash2), "stash=" + Directory.Exists(stash2));
-});
 // ---- restore & maintenance regressions ----
 Test("SW1 missing state: Unstub refuses honestly with guidance, state untouched", () =>
 {
@@ -2414,7 +1748,7 @@ Test("SW3 dead-end fix e2e: commit save fails -> restart -> file gone -> missing
     // 1. archive with the POST-SWAP registry commit failing (FailFrom 2: intent ok, commit fails)
     var reg1 = new FailAfterSave(data) { FailFrom = 2 };
     var env1 = MakeEnv(item: item, data: data, reg: reg1, cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; });
-    env1.Svc.Sender = req => req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie?") ? ArrOk(listing) : ArrOk(fileJson);
+    env1.Svc.Sender = req => req.RequestUri.PathAndQuery == "/api/v3/movie" ? ArrOk(listing) : ArrOk(fileJson);
     var r1 = env1.Svc.StubItemCore(item);
     Check("SW3 honest recovery-pending verdict", r1.ok && r1.message.Contains("recovery"), r1.message);
     // 2. restart: startup recovery finishes the interrupted commit
@@ -2428,7 +1762,7 @@ Test("SW3 dead-end fix e2e: commit save fails -> restart -> file gone -> missing
     Check("SW3 confirmed absence -> missing (never 'restored')", EntryState(reg3, pth) == "missing", EntryState(reg3, pth) ?? "null");
     // 4. THE DEAD END: Reacquire must accept the re-request (nothing to lose - no file)
     var puts = new List<string>();
-    env3.Svc.Sender = req => { var q = req.RequestUri.PathAndQuery; puts.Add(req.Method.ToString() + " " + q); return q.StartsWith("/api/v3/movie?") ? ArrOk(listing) : ArrOk(fileJson); };
+    env3.Svc.Sender = req => { var q = req.RequestUri.PathAndQuery; puts.Add(req.Method.ToString() + " " + q); return q == "/api/v3/movie" ? ArrOk(listing) : ArrOk(fileJson); };
     var (okR, msgR) = env3.Svc.Reacquire(item.Id.ToString());
     Check("SW3 Reacquire accepted from missing", okR && msgR.Contains("accepted"), msgR);
     Check("SW3 state re-requested", EntryState(reg3, pth) == "re-requested", EntryState(reg3, pth) ?? "null");
@@ -2568,7 +1902,7 @@ Test("M16 re-request keeps markers until the provider's file verifiably lands", 
     env.Svc.Sender = req =>
     {
         var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
-        if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[{\"id\":7,\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
+        if (m == "GET" && q == "/api/v3/movie") return ArrOk("[{\"id\":7,\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
         if (m == "GET" && q.StartsWith("/api/v3/movie/7")) return ArrOk("{\"id\":7,\"monitored\":false}");
         if (m == "PUT") return ArrOk("{\"id\":7}");
         return ArrOk("[]");
@@ -2606,7 +1940,7 @@ Test("P1 play-triggered restoration chain end-to-end (mocked provider)", () =>
         var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
         var b = req.Content == null ? "" : req.Content.ReadAsStringAsync().GetAwaiter().GetResult();
         calls.Add(m + " " + q + " " + b);
-        if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[{\"id\":7,\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
+        if (m == "GET" && q == "/api/v3/movie") return ArrOk("[{\"id\":7,\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
         if (m == "GET" && q.StartsWith("/api/v3/movie/7")) return ArrOk("{\"id\":7,\"monitored\":false}");
         if (m == "PUT") return ArrOk("{\"id\":8}");
         if (m == "POST") return ArrOk("{\"id\":1}");
@@ -2707,7 +2041,7 @@ Test("PR2 play on a stubbed movie drives the normal restoration workflow (re-mar
     {
         var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
         calls.Add(m + " " + q);
-        if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[{\"id\":7,\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
+        if (m == "GET" && q == "/api/v3/movie") return ArrOk("[{\"id\":7,\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
         if (m == "GET" && q.StartsWith("/api/v3/movie/7")) return ArrOk("{\"id\":7,\"monitored\":false,\"path\":\"" + Path.Combine(data, "T").Replace('\\', '/') + "\"}");
         if (m == "PUT") return ArrOk("{\"id\":7}");
         if (m == "POST") return ArrOk("{\"id\":1}");
@@ -2784,7 +2118,7 @@ Test("PR4 duplicate play attempts never double-request (in-flight guard)", () =>
     {
         var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
         calls.Add(m + " " + q);
-        if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[{\"id\":7,\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
+        if (m == "GET" && q == "/api/v3/movie") return ArrOk("[{\"id\":7,\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
         if (m == "GET" && q.StartsWith("/api/v3/movie/7")) { gate.Wait(5000); return ArrOk("{\"id\":7,\"monitored\":false,\"path\":\"" + Path.Combine(data, "T").Replace('\\', '/') + "\"}"); }
         if (m == "PUT") return ArrOk("{\"id\":7}");
         return ArrOk("[]");
@@ -2938,7 +2272,7 @@ Test("PR10 background Reconcile running concurrently with a play restore never c
     {
         var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
         calls.Add(m + " " + q);
-        if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[{\"id\":7,\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
+        if (m == "GET" && q == "/api/v3/movie") return ArrOk("[{\"id\":7,\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
         if (m == "GET" && q.StartsWith("/api/v3/movie/7")) { gate.Wait(5000); return ArrOk("{\"id\":7,\"path\":\"" + Path.Combine(data, "T").Replace('\\', '/') + "\"}"); }
         if (m == "PUT") return ArrOk("{\"id\":7}");
         return ArrOk("[]");
@@ -2970,7 +2304,7 @@ Test("PR11 play on a tombstoned (deleted) title re-requests instead of unstubbin
     {
         var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
         calls.Add(m + " " + q);
-        if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[{\"id\":7,\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
+        if (m == "GET" && q == "/api/v3/movie") return ArrOk("[{\"id\":7,\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
         if (m == "GET" && q.StartsWith("/api/v3/movie/7")) return ArrOk("{\"id\":7,\"monitored\":false}");
         if (m == "PUT") return ArrOk("{\"id\":7}");
         return ArrOk("[]");
@@ -3142,7 +2476,7 @@ Test("PR18 archive notice carries the fixed play sentence; it strips on restore 
     env.Svc.Sender = req =>
     {
         var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
-        if (m == "GET" && q.StartsWith("/api/v3/movie?"))
+        if (m == "GET" && q == "/api/v3/movie")
             return ArrOk("[{\"id\":8,\"path\":\"" + Path.Combine(data, "T").Replace('\\', '/') + "\",\"movieFile\":{\"path\":\"" + Path.Combine(data, "T", "T.mkv").Replace('\\', '/') + "\"}}]");
         return ArrOk("[]");
     };
@@ -3344,7 +2678,7 @@ Test("PR25 config page: all-library default + exclusion picker + honest delete/b
     Check("PR25 auto-include stated", html.Contains("New libraries are included automatically"));
     Check("PR25 excluded-library delete explained", html.Contains("normal Jellyfin delete") && html.Contains("excluded"));
     Check("PR25 not-a-backup stated", html.Contains("not a backup"));
-    Check("PR25 restore promise conditional on provider", html.Contains("restorePromise") && html.Contains("does NOTHING"));
+    Check("PR25 restore promise conditional on provider", html.Contains("restorePromise") && html.Contains("Play cannot re-request"));
     Check("PR25 checkbox phrase kept", html.Contains("Request restoration when playing archived videos"));
 });
 
@@ -4398,7 +3732,7 @@ Test("U1 unarchive presses the TARGETED Radarr search when configured", () =>
         var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
         var b = req.Content == null ? "" : req.Content.ReadAsStringAsync().GetAwaiter().GetResult();
         calls.Add(m + " " + q + " " + b);
-        if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[{\"id\":7,\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
+        if (m == "GET" && q == "/api/v3/movie") return ArrOk("[{\"id\":7,\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
         if (m == "GET" && q.StartsWith("/api/v3/movie/7")) return ArrOk("{\"id\":7,\"monitored\":false}");
         if (m == "PUT") return ArrOk("{\"id\":7}");
         if (m == "POST") return ArrOk("{\"id\":1}");
@@ -4436,7 +3770,7 @@ Test("U3 unarchive with failing provider side is retryable (placeholder removal 
     env.Svc.Sender = req =>
     {
         var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
-        if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[{\"id\":7,\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
+        if (m == "GET" && q == "/api/v3/movie") return ArrOk("[{\"id\":7,\"movieFile\":{\"path\":\"" + pth.Replace('\\', '/') + "\"}}]");
         if (m == "GET" && q.StartsWith("/api/v3/movie/7")) return ArrOk("{\"id\":7,\"monitored\":false}");
         if (m == "PUT") { puts++; if (failNextPut) { failNextPut = false; return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.InternalServerError); } return ArrOk("{\"id\":7}"); }
         return ArrOk("[]");
@@ -4981,7 +4315,7 @@ Test("identity163a stale Radarr id is never trusted - the Seerr retry picks the 
         var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
         calls.Add(m + " " + q);
         if (m == "GET" && q.StartsWith("/api/v3/movie/99")) return ArrOk("{\"id\":99,\"path\":\"C:/elsewhere\",\"movieFile\":{\"path\":\"C:/elsewhere/other.mkv\"}}");
-        if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[]");
+        if (m == "GET" && q == "/api/v3/movie") return ArrOk("[]");
         if (m == "PUT") return ArrOk("{\"id\":99}");
         return ArrOk("[]");
     };
@@ -5023,7 +4357,7 @@ Test("identity163b Sonarr verifies the EXACT episode; stale matches refuse every
         calls.Add(m + " " + q);
         if (m == "GET" && q.StartsWith("/api/v3/episode/11")) return ArrOk(epJson);
         if (m == "GET" && q.StartsWith("/api/v3/episodefile/21")) return ArrOk("{\"id\":21,\"path\":\"C:/other/S01E02.mkv\"}"); // NOT the recorded file
-        if (m == "GET" && q.StartsWith("/api/v3/series?")) return ArrOk("[{\"id\":7,\"path\":\"" + folder + "\"}]");
+        if (m == "GET" && q == "/api/v3/series") return ArrOk("[{\"id\":7,\"path\":\"" + folder + "\"}]");
         if (m == "GET" && q.StartsWith("/api/v3/episode?")) return ArrOk("[{\"id\":11,\"seasonNumber\":1,\"episodeNumber\":2,\"episodeFileId\":21}]");
         if (m == "PUT") return ArrOk("{\"id\":11}");
         return ArrOk("[]");
@@ -5050,7 +4384,7 @@ Test("identity163b Sonarr verifies the EXACT episode; stale matches refuse every
         var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
         calls.Add(m + " " + q);
         if (m == "GET" && q.StartsWith("/api/v3/movie/99")) return ArrOk("{\"id\":99,\"path\":\"C:/elsewhere\",\"movieFile\":{\"path\":\"C:/elsewhere/other.mkv\"}}");
-        if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[]");
+        if (m == "GET" && q == "/api/v3/movie") return ArrOk("[]");
         if (m == "PUT") return ArrOk("{\"id\":99}");
         return ArrOk("[]");
     };
@@ -5257,7 +4591,7 @@ Test("identity164 Sonarr without a file record stays restorable (stable identity
         var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
         calls.Add(m + " " + q);
         if (m == "GET" && q.StartsWith("/api/v3/episode/11")) return ArrOk(wrong ? epWrong : epJson);
-        if (m == "GET" && q.StartsWith("/api/v3/series?")) return ArrOk("[{\"id\":7,\"path\":\"" + folder + "\"}]");
+        if (m == "GET" && q == "/api/v3/series") return ArrOk("[{\"id\":7,\"path\":\"" + folder + "\"}]");
         if (m == "GET" && q.StartsWith("/api/v3/episode?")) return ArrOk(wrong ? listWrong : listJson);
         if (m == "PUT") return ArrOk("{\"id\":11}");
         return ArrOk("[]");
@@ -5299,7 +4633,7 @@ Test("identity164 Sonarr without a file record stays restorable (stable identity
         calls.Add(m + " " + q);
         if (m == "GET" && q.StartsWith("/api/v3/movie/39")) return ArrOk("{\"id\":39,\"path\":\"C:/elsewhere\",\"movieFile\":{\"path\":\"C:/elsewhere/other.mkv\"}}");
         if (m == "GET" && q.StartsWith("/api/v3/movie/40")) return ArrOk("{\"id\":40,\"path\":\"" + mfolder + "\",\"movieFile\":{\"path\":\"" + mfolder + "/other.mkv\"}}");
-        if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[{\"id\":40,\"path\":\"" + mfolder + "\",\"movieFile\":{\"path\":\"" + mfolder + "/other.mkv\"}}]");
+        if (m == "GET" && q == "/api/v3/movie") return ArrOk("[{\"id\":40,\"path\":\"" + mfolder + "\",\"movieFile\":{\"path\":\"" + mfolder + "/other.mkv\"}}]");
         if (m == "PUT") return ArrOk("{\"id\":40}");
         return ArrOk("[]");
     };
@@ -5317,7 +4651,7 @@ Test("identity164 Sonarr without a file record stays restorable (stable identity
         calls.Add(m + " " + q);
         if (m == "GET" && q.StartsWith("/api/v3/movie/39")) return ArrOk("{\"id\":39,\"path\":\"C:/elsewhere\",\"movieFile\":{\"path\":\"C:/elsewhere/other.mkv\"}}");
         if (m == "GET" && q.StartsWith("/api/v3/movie/41")) return ArrOk("{\"id\":41,\"path\":\"" + mfolder + "\"}");
-        if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[{\"id\":41,\"path\":\"" + mfolder + "\"}]");
+        if (m == "GET" && q == "/api/v3/movie") return ArrOk("[{\"id\":41,\"path\":\"" + mfolder + "\"}]");
         if (m == "PUT") return ArrOk("{\"id\":41}");
         return ArrOk("[]");
     };
@@ -6406,7 +5740,7 @@ Test("SR170d a FAILED Sonarr lookup is never a verified non-shared verdict (fail
     env2.Svc.Sender = req =>
     {
         var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
-        if (m == "GET" && q.StartsWith("/api/v3/series?")) return ArrOk("[{\"id\":3,\"path\":\"" + folder2 + "\"}]");
+        if (m == "GET" && q == "/api/v3/series") return ArrOk("[{\"id\":3,\"path\":\"" + folder2 + "\"}]");
         if (m == "GET" && q.StartsWith("/api/v3/episode?")) return ArrOk("[{\"id\":11,\"seasonNumber\":1,\"episodeNumber\":1,\"episodeFileId\":22}]");
         if (m == "GET" && q.StartsWith("/api/v3/episodefile/22")) return ArrOk("{\"id\":22,\"path\":\"" + folder2 + "/Other.mkv\"}"); // NOT the recorded file -> direct fails
         return ArrOk("[]");
@@ -6800,7 +6134,7 @@ Test("AC6 Seerr archive-time advisory runs ONLY when the restore promise depends
     env.Svc.Sender = req =>
     {
         var q = req.RequestUri.PathAndQuery; var m = req.Method.ToString();
-        if (m == "GET" && q.StartsWith("/api/v3/movie?")) return ArrOk("[{\"id\":5,\"path\":\"C:/m5\",\"movieFile\":{\"path\":\"" + fwd + "\"}}]");
+        if (m == "GET" && q == "/api/v3/movie") return ArrOk("[{\"id\":5,\"path\":\"C:/m5\",\"movieFile\":{\"path\":\"" + fwd + "\"}}]");
         if (m == "GET") return ArrOk("[]");
         return ArrOk("{\"id\":5}");
     };
@@ -6814,7 +6148,7 @@ Test("AC6 Seerr archive-time advisory runs ONLY when the restore promise depends
     var pth2 = BigFile(Path.Combine(data2, "Movie", "movie.mkv"), 400000);
     var mv2 = MovieFile(pth2, "AC6b");
     var env2 = MakeEnv(item: mv2, data: data2, cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; c.SeerrEnabled = true; c.SeerrUrl = "http://seerr.test"; c.SeerrApiKey = "sk"; });
-    env2.Svc.Sender = req => req.Method.ToString() == "GET" && req.RequestUri.PathAndQuery.StartsWith("/api/v3/movie?") ? ArrOk("[]") : ArrOk("[]");
+    env2.Svc.Sender = req => req.Method.ToString() == "GET" && req.RequestUri.PathAndQuery == "/api/v3/movie" ? ArrOk("[]") : ArrOk("[]");
     int seerrFactory2 = 0;
     env2.Svc.SeerrClientFactory = (u, k) => { seerrFactory2++; var c = new SeerrClient(u, k); c.Sender = req => ArrOk("{\"title\":\"x\",\"mediaInfo\":{\"status\":4,\"requests\":[]}}"); return c; };
     Check("AC6b archived without a provider link", env2.Svc.StubItemCore(mv2).ok && env2.Reg.FindByItem(mv2.Id.ToString()).RadarrMovieId == null);
@@ -6922,15 +6256,15 @@ Test("AC8 batch provider caches: one listing scan per batch, not per child", () 
     env.Svc.Sender = req =>
     {
         var q = req.RequestUri.PathAndQuery; var m = req.Method.ToString();
-        if (m == "GET" && q.StartsWith("/api/v3/series?")) { seriesGets++; return ArrOk(new Newtonsoft.Json.Linq.JArray(seriesJson.Skip((PageNum(q) - 1) * 500).Take(500)).ToString()); }
-        if (m == "GET" && q.StartsWith("/api/v3/episode?")) { epGets++; return ArrOk(new Newtonsoft.Json.Linq.JArray(epsJson.Skip((PageNum(q) - 1) * 500).Take(500)).ToString()); }
+        if (m == "GET" && q == "/api/v3/series") { seriesGets++; return ArrOk(seriesJson.ToString()); }
+        if (m == "GET" && q.StartsWith("/api/v3/episode?")) { epGets++; return ArrOk(epsJson.ToString()); }
         if (m == "PUT") return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.NoContent);
         return ArrOk("[]");
     };
     var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString());
     Check("AC8a all three episodes archived", a == 3 && fl.Count == 0, "a=" + a + " fl=" + string.Join("|", fl));
-    Check("AC8a series listing scanned once for the batch", seriesGets <= 3, "seriesGets=" + seriesGets);
-    Check("AC8a episode listing scanned once per series", epGets <= 2, "epGets=" + epGets);
+    Check("AC8a series listing scanned exactly once for the batch", seriesGets == 1, "seriesGets=" + seriesGets);
+    Check("AC8a episode listing scanned exactly once per series", epGets == 1, "epGets=" + epGets);
     // bulk 8 movies through the real RunBulk pipeline: the movie listing is scanned once
     var data2 = Path.Combine(tmpRoot, "ac8b-" + Guid.NewGuid().ToString("N"));
     var movies = new List<FakeMovie>();
@@ -6963,7 +6297,7 @@ Test("AC8 batch provider caches: one listing scan per batch, not per child", () 
     env2.Svc.Sender = req =>
     {
         var q = req.RequestUri.PathAndQuery; var m = req.Method.ToString();
-        if (m == "GET" && q.StartsWith("/api/v3/movie?")) { radarrGets++; return ArrOk(new Newtonsoft.Json.Linq.JArray(moviesJson.Skip((PageNum(q) - 1) * 500).Take(500)).ToString()); }
+        if (m == "GET" && q == "/api/v3/movie") { radarrGets++; return ArrOk(moviesJson.ToString()); }
         if (m == "GET") { radarrGets++; return ArrOk("[]"); }
         radarrGets++;
         return ArrOk("{\"id\":1}");
@@ -6971,16 +6305,8 @@ Test("AC8 batch provider caches: one listing scan per batch, not per child", () 
     var http = MakeHttpContext(env2.Svc, "/Items/Delete", "DELETE", string.Join(",", movies.Select(x => x.Id)), userId: env2.User.Id);
     var res = RunBulk(env2.Svc, http, movies.Select(x => x.Id.ToString()).ToArray());
     Check("AC8b bulk archived all eight", BulkStatus(res) == 204, res.GetType().Name + " | " + BulkText(res));
-    Check("AC8b movie listing scanned once for the bulk selection", radarrGets <= 4, "radarrGets=" + radarrGets);
+    Check("AC8b movie listing scanned exactly once for the bulk selection", radarrGets == 1, "radarrGets=" + radarrGets);
 });
-int PageNum(string q)
-{
-    var i = q.IndexOf("page=");
-    if (i < 0) return 1;
-    var s = q.Substring(i + 5);
-    var j = s.IndexOf('&');
-    return int.Parse(j < 0 ? s : s.Substring(0, j));
-}
 
 // ================= batch-scoped caches, Mutate identity, notice corrections =================
 Test("SW9a batch provider caches belong to the batch's own async flow (concurrent batches never share; non-batch paths always read fresh)", () =>
@@ -7006,10 +6332,9 @@ Test("SW9a batch provider caches belong to the batch's own async flow (concurren
     env.Svc.Sender = req =>
     {
         var q = req.RequestUri.PathAndQuery;
-        if (req.Method.ToString() == "GET" && q.StartsWith("/api/v3/movie?"))
+        if (req.Method.ToString() == "GET" && q == "/api/v3/movie")
         {
             listingGets++;
-            if (PageNum(q) > 1) return ArrOk("[]"); // a 2-movie library: page 1 only
             var arr = new Newtonsoft.Json.Linq.JArray();
             arr.Add(Newtonsoft.Json.Linq.JObject.Parse("{\"id\":1,\"path\":\"" + dir1f + "\",\"movieFile\":{\"path\":\"" + fwd1 + "\"}}"));
             if (m2InListing[0]) arr.Add(Newtonsoft.Json.Linq.JObject.Parse("{\"id\":2,\"path\":\"" + dir2f + "\",\"movieFile\":{\"path\":\"" + fwd2 + "\"}}"));
@@ -7050,9 +6375,9 @@ Test("SW9a batch provider caches belong to the batch's own async flow (concurren
     var e2 = env.Reg.FindByItem(m2.Id.ToString());
     Check("SW9a batch A linked its movie", e1 != null && e1.RadarrMovieId == 1, e1?.RadarrMovieId?.ToString() ?? "null");
     Check("SW9a non-batch flow B saw the FRESH listing (no stale-cache link)", e2 != null && e2.RadarrMovieId == null, e2?.RadarrMovieId?.ToString() ?? "null");
-    // A's scan = 2 pages (2 movies, then empty); B's fresh scan = 1 page (1 movie, early exit).
-    // A shared cache would leave B at 0 extra pages.
-    Check("SW9a flow B re-scanned instead of reusing A's listing", listingGets == 3, "listingGets=" + listingGets);
+    // A's scan = 1 request (the full listing); B's fresh scan = 1 request.
+    // A shared cache would leave B at 0 extra requests.
+    Check("SW9a flow B re-scanned instead of reusing A's listing", listingGets == 2, "listingGets=" + listingGets);
 });
 
 Test("SW9b provider identity writes reload under the registry lock (a concurrent entry change is never clobbered)", () =>
@@ -7067,7 +6392,7 @@ Test("SW9b provider identity writes reload under the registry lock (a concurrent
     env.Svc.Sender = req =>
     {
         var q = req.RequestUri.PathAndQuery;
-        if (req.Method.ToString() == "GET" && q.StartsWith("/api/v3/movie?"))
+        if (req.Method.ToString() == "GET" && q == "/api/v3/movie")
         {
             // MID-LOOKUP: something else changes the live entry (watch state, a marker
             // flag, an identity). The archive-time identity write must reload under the
@@ -8067,13 +7392,6 @@ class TestStubService : StubService
     public TestStubService(ILibraryManager lib, IUserDataManager ud, IUserManager users, StubRegistry reg, ISessionManager sessions, ILogger<StubService> log, bool persist)
         : base(lib, ud, users, reg, sessions, log) { }
     protected override bool PersistItem(BaseItem item) => PersistPinned ?? base.PersistItem(item);
-}
-// A registry whose commit ALWAYS fails: adoption's persistence-failure path needs a
-// real false from Save (the in-memory list still mutates - that is exactly the point).
-class FailingSaveRegistry : StubRegistry
-{
-    public FailingSaveRegistry(string data) : base(data) { }
-    public override bool Save() => false;
 }
 sealed class TestActionDescriptor : Microsoft.AspNetCore.Mvc.Abstractions.ActionDescriptor { }
 

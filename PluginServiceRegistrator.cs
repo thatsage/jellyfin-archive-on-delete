@@ -15,8 +15,6 @@ namespace Jellyfin.Plugin.ArchiveOnDelete;
 /// <summary>Instantiated parameterless by PluginManager; wires DI singletons.</summary>
 public class PluginServiceRegistrator : IPluginServiceRegistrator
 {
-    public static StubRegistry RegistryInstance { get; private set; }
-
     public void RegisterServices(IServiceCollection serviceCollection, IServerApplicationHost applicationHost)
     {
         // The registry/journal folder is resolved LAZILY, at first use: PluginManager has
@@ -26,11 +24,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         // and the delete filter are ready before any request - and the folder is Jellyfin's
         // writable, persistent data dir on EVERY platform (ProgramData on Windows, /config
         // in Docker, /var/lib/jellyfin on Linux), never the install directory.
-        serviceCollection.AddSingleton<StubRegistry>(sp =>
-        {
-            RegistryInstance = new StubRegistry(ResolveDataFolder(sp.GetService<IApplicationPaths>()));
-            return RegistryInstance;
-        });
+        serviceCollection.AddSingleton<StubRegistry>(sp => new StubRegistry(ResolveDataFolder(sp.GetService<IApplicationPaths>())));
         serviceCollection.AddSingleton<StubService>();
         // Cold-start guarantee: DI constructs singletons LAZILY, so the PlaybackStart
         // subscription in StubService's ctor would otherwise only exist after the first
