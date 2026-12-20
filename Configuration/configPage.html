@@ -6,7 +6,7 @@
         <div data-role="content">
             <div class="content-primary">
                 <form id="AodConfigForm">
-                    <p><b>Archive on Delete</b> frees disk space without losing your library: deleting a video replaces its file with a tiny stub at the same path - the Jellyfin item, metadata and watch history survive. Delete it again and the verified stub is purged (tombstoned, so the title can be re-requested); real media is never purged. A delayed HTTP retry of the first delete can trigger that purge, so delete once and wait for the success response. Deleting a season, series or a multi-item selection decides the mode BEFORE any file is touched: everything regular archives; existing stubs are kept - they are purged only when the WHOLE selection is already archived. Restoration is <b>on by default</b>: with a provider connected (section 1), pressing Play on an archived title re-requests its real file. Without one, Play cannot re-request - but dropping the real file back at the recorded path is detected automatically and restores the title. Archiving is <b>not a backup</b>: keep backups of anything irreplaceable.</p>
+                    <p><b>Archive on Delete</b> frees disk space without losing your library: deleting a video replaces its file with a tiny stub at the same path - the Jellyfin item, metadata and watch history survive. Delete it again and the verified stub is purged (tombstoned, so the title can be re-requested); real media is never purged. A delayed HTTP retry of the first delete can trigger that purge, so delete once and wait for the success response. Deleting a season, series or a multi-item selection decides the mode BEFORE any file is touched: everything regular archives; existing stubs are kept - they are purged only when the WHOLE selection is already archived. Restoration is <b>on by default</b>: with a provider connected (section 1), pressing Play on an archived title re-requests its real file. Without one, Play cannot re-request - but dropping the real file back at the original recorded path and filename is detected automatically and restores the title; detection depends on Jellyfin emitting item events during library scans. Archiving is <b>not a backup</b>: keep backups of anything irreplaceable.</p>
 
                     <div class="checkboxContainer">
                         <label><input is="emby-checkbox" type="checkbox" id="StubOnDelete" name="StubOnDelete" /> <span><b>Archive on delete</b> - deleting a title archives it instead of really deleting (a second delete purges the verified stub)</span></label>
@@ -267,7 +267,7 @@
                     ? 'pressing Play on an archived title re-requests its real file in the background (stub removed, provider re-marked' + (seerrOn ? '; no-match titles fall back to Seerr - movies by title, episodes by whole season' : '') + '). Titles with no provider match stay archived; repeat plays never double-request.'
                     : (seerrOn
                         ? 'only Seerr can restore: pressing Play on an archived title with no provider match requests it through Seerr (movies by title, episodes by whole season). Connect Radarr or Sonarr in section 1 for direct per-file restoration.'
-                        : 'no provider is connected, so Play cannot re-request anything - dropping the real file back at the recorded path is still detected and restores the title. Connect Radarr or Sonarr in section 1 (or enable Seerr in 1b) for automatic restoration.');
+                        : 'no provider is connected, so Play cannot re-request anything - dropping the real file back at the original recorded path and filename is still detected and restores the title; detection depends on Jellyfin emitting item events during library scans. Connect Radarr or Sonarr in section 1 (or enable Seerr in 1b) for automatic restoration.');
             }
 
             // config prefill (direct by GUID - the page is only ever served by this plugin)
@@ -312,7 +312,7 @@
             // archived + tombstoned management
             function aodLoadLists() {
                 fetch(API + 'ArchiveOnDelete/List', { headers: aodHdr(false) })
-                    .then(function (r) { return r.ok ? r.json() : null; })
+                    .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
                     .then(function (d) {
                         var entries = (d && d.entries) || [];
                         var stubbed = entries.filter(function (e) { return e.State === 'stubbed' || e.State === 'awaiting-restoration'; });
@@ -322,9 +322,14 @@
                         if (boxA) boxA.innerHTML = stubbed.length ? aodRows(stubbed) : '<p><i>Nothing archived yet.</i></p>';
                         if (boxD) boxD.innerHTML = gone.length ? aodRows(gone) : '<p><i>Nothing here yet.</i></p>';
                     })
-                    .catch(function () {
-                        var b = document.getElementById('aod-stubbed');
-                        if (b) b.innerHTML = '<p><i>Could not load the archive list.</i></p>';
+                    .catch(function (err) {
+                        // honest failure: an unsuccessful HTTP response or an unreachable
+                        // server must never masquerade as an empty archive list
+                        var detail = err && err.message ? ' (' + err.message + ')' : '';
+                        var a = document.getElementById('aod-stubbed');
+                        if (a) a.innerHTML = '<p><i>The archive list could not be loaded - the server is unreachable or returned an error' + detail + ', so no entries are shown. Reload the page to try again.</i></p>';
+                        var b = document.getElementById('aod-tombstones');
+                        if (b) b.innerHTML = '';
                     });
             }
             function aodRows(rows) {
