@@ -633,16 +633,17 @@ public class StubService
 
     /// <summary>True when the candidate item was created AFTER the record was stubbed - the
     /// minimal evidence that the item is a restoration/replacement and not a copy that
-    /// already existed when the user archived the title. Fail-open on unparseable dates
-    /// (legacy entries carry no identity and never reach fulfilment anyway).</summary>
+    /// already existed when the user archived the title. Fail CLOSED: an unparseable or
+    /// missing StubbedAt (corrupt/legacy record) proves nothing, so fulfilment is refused -
+    /// the record stays for manual review instead of retiring on guesswork.</summary>
     private static bool PostdatesRecord(BaseItem item, StubEntry live)
     {
         try
         {
-            if (!DateTime.TryParse(live.StubbedAt, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var stubbed)) return true;
+            if (!DateTime.TryParse(live.StubbedAt, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var stubbed)) return false;
             return AsUtc(item.DateCreated) > AsUtc(stubbed);
         }
-        catch { return true; }
+        catch { return false; }
     }
 
     private static DateTime AsUtc(DateTime d) => d.Kind switch
@@ -714,6 +715,19 @@ public class StubService
         return ProviderIdentityMatch(e, item);
     }
 
+    /// <summary>Re-entry guard for fulfilment's DeleteItem calls. Jellyfin 13 raises
+    /// ItemUpdated SYNCHRONOUSLY on the calling thread from inside DeleteItem (the
+    /// version-group branch persists the remaining alternates with
+    /// UpdateToRepositoryAsync(...).GetAwaiter().GetResult()). A fulfilment re-entered
+    /// from that inline event would call DeleteItem on the same still-active record
+    /// before RetireRecord runs - unbounded recursion and a stack overflow (reproduced
+    /// live on 13.0.0: depth 400+ within ~0.3 s, WER 0xc00000fd). The path lock cannot
+    /// help (re-entrant on this thread); a thread-local flag can: while this thread is
+    /// inside our own DeleteItem, a re-entrant fulfilment attempt is a no-op - the
+    /// outer call completes and retires the record, and any later event re-checks
+    /// from a clean stack.</summary>
+    [ThreadStatic] private static bool _fulfilDeletingItem;
+
     /// <summary>Archive fulfilment, event-driven: a brand-new library item (no registry
     /// entry of its own) that carries the EXACT native identity of an obsolete archive
     /// record - same library, same provider ids (or series identity + episode numbers) -
@@ -727,6 +741,7 @@ public class StubService
     /// TryFulfill).</summary>
     private bool TryFulfillFromItem(BaseItem item)
     {
+        if (_fulfilDeletingItem) { _log.LogDebug("Archive on Delete: fulfilment re-entry suppressed - this thread is inside its own DeleteItem"); return false; }
         if (_registry.CorruptionDetected) return false;
         if (!(item is Video)) return false; // movies, episodes, home videos - never containers or other media
         var all = _registry.All();
@@ -782,16 +797,18 @@ public class StubService
             var oldItem = GetItemById(live.ItemId);
             // Grouped multi-version items share a presentation key: a sibling version is
             // not an independent replacement - never guess between them. Exception: when the
-            // recorded path holds THIS plugin's verified stub (header OpId matches), the
-            // record is obsolete by construction and the old item is only the library shell
-            // over that stub - and Jellyfin folds same-episode files into one version group
-            // on its own ("Demoting old primary ... to alternate of new primary ..."), so
-            // the Case-B pairing would otherwise never be able to fulfil. A REAL file at the
-            // recorded path never reaches the guard (the branch below returns first), and a
-            // vanished file keeps the conservative guard (FF7).
+            // recorded path holds THIS plugin's verified stub (header OpId present on both
+            // sides and matching - ownership proven, fail closed otherwise), the record is
+            // obsolete by construction and the old item is only the library shell over that
+            // stub - and Jellyfin folds same-episode files into one version group on its own
+            // ("Demoting old primary ... to alternate of new primary ..."), so the Case-B
+            // pairing would otherwise never be able to fulfil. A REAL file at the recorded
+            // path never reaches the guard (the branch below returns first), and a vanished
+            // file keeps the conservative guard (FF7).
             bool verifiedStub = insp != null
                 && (insp.Kind == StubFormat.Kind.Confirmed || insp.Kind == StubFormat.Kind.Legacy)
-                && (string.IsNullOrEmpty(live.OpId) || string.IsNullOrEmpty(insp.OpId) || string.Equals(live.OpId, insp.OpId, StringComparison.Ordinal));
+                && !string.IsNullOrEmpty(live.OpId) && !string.IsNullOrEmpty(insp.OpId)
+                && string.Equals(live.OpId, insp.OpId, StringComparison.Ordinal);
             if (oldItem != null && !verifiedStub && !string.IsNullOrEmpty(oldItem.PresentationUniqueKey)
                 && string.Equals(oldItem.PresentationUniqueKey, item.PresentationUniqueKey, StringComparison.OrdinalIgnoreCase))
             { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - presentation-key sibling (grouped multi-version), skipped", entry.Title); return false; }
@@ -799,7 +816,7 @@ public class StubService
             if (pfs == ArchiveFileState.Exists)
             {
                 if (insp.Kind != StubFormat.Kind.Confirmed && insp.Kind != StubFormat.Kind.Legacy) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - recorded path holds {Kind}, not a plugin stub", entry.Title, insp.Kind); return false; } // real file / ambiguous / unknown: not this flow's case
-                if (!string.IsNullOrEmpty(live.OpId) && !string.IsNullOrEmpty(insp.OpId) && !string.Equals(live.OpId, insp.OpId, StringComparison.Ordinal)) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - stub header does not match the record", entry.Title); return false; } // not our stub
+                if (string.IsNullOrEmpty(live.OpId) || string.IsNullOrEmpty(insp.OpId) || !string.Equals(live.OpId, insp.OpId, StringComparison.Ordinal)) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - stub ownership not proven (matching non-empty OpId required)", entry.Title); return false; } // not provably our stub - fail closed
                 // Stub present alongside an independent replacement: remove ONLY the verified plugin stub.
                 try { File.Delete(live.Path); }
                 catch (Exception ex)
@@ -809,12 +826,14 @@ public class StubService
                 }
                 if (oldItem != null)
                 {
+                    _fulfilDeletingItem = true;
                     try { _library.DeleteItem(oldItem, EntryOnlyDelete); } // entry-only: the file is already gone
                     catch (Exception ex)
                     {
                         _log.LogError(ex, "Archive on Delete: fulfilment could not remove the stale library entry for {Path} - record kept (the next scan cleans the entry; the retry retires the record)", live.Path);
                         return false;
                     }
+                    finally { _fulfilDeletingItem = false; }
                 }
                 RetireRecord(live, item, "renamed restoration fulfilled (stub removed)");
                 return true;
@@ -824,12 +843,14 @@ public class StubService
             // removed entry-only (defensive - the scan normally already dropped it).
             if (oldItem != null)
             {
+                _fulfilDeletingItem = true;
                 try { _library.DeleteItem(oldItem, EntryOnlyDelete); }
                 catch (Exception ex)
                 {
                     _log.LogError(ex, "Archive on Delete: fulfilment stale-item cleanup failed for {Path} - record kept", live.Path);
                     return false;
                 }
+                finally { _fulfilDeletingItem = false; }
             }
             RetireRecord(live, item, "renamed restoration fulfilled");
             return true;

@@ -7399,8 +7399,10 @@ Test("FF1 stub captures the native-identity snapshot (provider ids, library root
 
 // Shared harness for the fulfilment flows: one archived movie (Tmdb=77), replacement events fired
 // manually. Returns the env plus the captured handlers and the DeleteItem call log.
+// onDeleted (optional) runs inside the fake DeleteItem - the hook for simulating Jellyfin's
+// synchronous inline ItemUpdated during deletion (FF14).
 (Env env, EventHandler<ItemChangeEventArgs> added, EventHandler<ItemChangeEventArgs> upd, List<(BaseItem item, object opts)> deletes, string oldPath, FakeMovie oldItem, string data)
-FulfilEnv(string tag, Action<PluginConfiguration> cfg = null)
+FulfilEnv(string tag, Action<PluginConfiguration> cfg = null, Action<BaseItem> onDeleted = null)
 {
     var data = Path.Combine(tmpRoot, tag + "-" + Guid.NewGuid().ToString("N"));
     var oldPath = BigFile(Path.Combine(data, "Old.mkv"), 400000);
@@ -7415,7 +7417,7 @@ FulfilEnv(string tag, Action<PluginConfiguration> cfg = null)
         if (m.Name == "GetVirtualFolders") return VFs(data);
         if (m.Name == "GetItemList") return new List<BaseItem> { oldItem };
         if (m.Name == "GetItemById") return a[0] is Guid g && g == oldItem.Id ? oldItem : null;
-        if (m.Name == "DeleteItem") { deletes.Add(((BaseItem)a[0], a.Length > 1 ? a[1] : null)); return null; }
+        if (m.Name == "DeleteItem") { deletes.Add(((BaseItem)a[0], a.Length > 1 ? a[1] : null)); onDeleted?.Invoke((BaseItem)a[0]); return null; }
         return null;
     });
     return (env, added, upd, deletes, oldPath, oldItem, data);
@@ -7700,6 +7702,70 @@ Test("FF13 discovery: legacy Users/{id}/Items/Latest route (jellyfin-web + Moonf
     var browse = new List<MediaBrowser.Model.Dto.BaseItemDto> { dto };
     var outB = RunDiscovery(env.Svc, "GET", "/Users/some-user/Items", browse).GetAwaiter().GetResult();
     Check("FF13 generic Items query untouched (manual date-added sorting preserved)", ReferenceEquals(outB, browse) && browse.Count == 1);
+});
+
+Test("FF14 synchronous ItemUpdated during fulfilment's DeleteItem (Jellyfin 13 version branch) must not recurse", () =>
+{
+    // Jellyfin 13's DeleteItem on a version-grouped item persists the remaining versions
+    // synchronously (UpdateToRepositoryAsync(...).GetAwaiter().GetResult()) and raises
+    // ItemUpdated INLINE on the same thread. A fulfilment re-entered from that event used
+    // to call DeleteItem on the same still-active record before RetireRecord ran -
+    // unbounded recursion, stack overflow (live-reproduced on 13.0.0: depth 424 in ~0.3 s,
+    // WER 0xc00000fd). The thread-local guard must break the cycle at the first re-entry.
+    // The fake re-fires the update from inside every DeleteItem (capped so a regression
+    // fails the checks instead of crashing the runner).
+    FakeMovie rep = null;
+    EventHandler<ItemChangeEventArgs> updCap = null;
+    int depth = 0, maxDepth = 0;
+    var (env, added, upd, deletes, oldPath, oldItem, data) = FulfilEnv("ff14", onDeleted: _ =>
+    {
+        if (rep == null) return; // only the fulfilment's DeleteItem plays the version branch
+        if (++depth > 20) throw new InvalidOperationException("synchronous re-entry depth exceeded - recursion guard regressed");
+        try { maxDepth = Math.Max(maxDepth, depth); updCap?.Invoke(null, new ItemChangeEventArgs { Item = rep }); }
+        finally { depth--; }
+    });
+    updCap = upd;
+    Check("FF14 archived", env.Svc.StubItemCore(oldItem).ok);
+    rep = Replacement(data, "SyncCallback.mkv");
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    Check("FF14 exactly one DeleteItem (no recursion)", deletes.Count == 1, "deletes=" + deletes.Count);
+    Check("FF14 re-entry suppressed at first callback", maxDepth <= 1, "maxDepth=" + maxDepth);
+    Check("FF14 record retired once", env.Reg.Snapshot().Count == 0,
+        string.Join(",", env.Reg.Snapshot().Select(x => x.State + ":" + x.Title)));
+    Check("FF14 stub removed", !File.Exists(oldPath));
+    Check("FF14 replacement untouched", File.Exists(rep.Path) && new FileInfo(rep.Path).Length == 500000);
+});
+
+Test("FF15 re-entry guard is cleared on every exit path - exception inside DeleteItem keeps the record, retry and later fulfilments still work (no permanent suppression)", () =>
+{
+    // (a) exception path: DeleteItem throws -> catch keeps the record, finally MUST clear
+    // the thread-local guard. A retry (stub file already gone -> VerifiedMissing branch)
+    // then has to fulfil normally, proving the guard did not leak out of the exception.
+    bool first = true;
+    var (env, added, _, deletes, oldPath, oldItem, data) = FulfilEnv("ff15", onDeleted: _ =>
+    {
+        if (first) { first = false; throw new IOException("simulated delete failure"); }
+    });
+    Check("FF15a archived", env.Svc.StubItemCore(oldItem).ok);
+    var rep = Replacement(data, "ExRecovery.mkv");
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    Check("FF15a exception keeps the record", env.Reg.Snapshot().Count == 1 && env.Reg.Snapshot()[0].State == "stubbed",
+        string.Join(",", env.Reg.Snapshot().Select(x => x.State + ":" + x.Title)));
+    Check("FF15a one DeleteItem attempt", deletes.Count == 1, "deletes=" + deletes.Count);
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep }); // retry: stub file is gone now
+    Check("FF15a retry retires the record (guard cleared via finally on exception)", env.Reg.Snapshot().Count == 0,
+        string.Join(",", env.Reg.Snapshot().Select(x => x.State + ":" + x.Title)));
+    Check("FF15a two DeleteItem attempts total", deletes.Count == 2, "deletes=" + deletes.Count);
+    Check("FF15a stub gone", !File.Exists(oldPath));
+
+    // (b) no permanent suppression: an ordinary fulfilment after the cycles above still
+    // runs (a leaked guard would silently eat this one too - the record would stay).
+    var (env2, added2, _, deletes2, _, oldItem2, data2) = FulfilEnv("ff15b");
+    Check("FF15b archived", env2.Svc.StubItemCore(oldItem2).ok);
+    var rep2 = Replacement(data2, "Afterwards.mkv");
+    added2?.Invoke(null, new ItemChangeEventArgs { Item = rep2 });
+    Check("FF15b fulfilment works after earlier cycles", env2.Reg.Snapshot().Count == 0 && deletes2.Count == 1,
+        "records=" + env2.Reg.Snapshot().Count + " deletes=" + deletes2.Count);
 });
 
 Console.WriteLine($"=== {pass} passed, {fail} failed ===");
