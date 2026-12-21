@@ -631,6 +631,27 @@ public class StubService
         catch { return null; }
     }
 
+    /// <summary>True when the candidate item was created AFTER the record was stubbed - the
+    /// minimal evidence that the item is a restoration/replacement and not a copy that
+    /// already existed when the user archived the title. Fail-open on unparseable dates
+    /// (legacy entries carry no identity and never reach fulfilment anyway).</summary>
+    private static bool PostdatesRecord(BaseItem item, StubEntry live)
+    {
+        try
+        {
+            if (!DateTime.TryParse(live.StubbedAt, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var stubbed)) return true;
+            return AsUtc(item.DateCreated) > AsUtc(stubbed);
+        }
+        catch { return true; }
+    }
+
+    private static DateTime AsUtc(DateTime d) => d.Kind switch
+    {
+        DateTimeKind.Utc => d,
+        DateTimeKind.Local => d.ToUniversalTime(),
+        _ => DateTime.SpecifyKind(d, DateTimeKind.Utc) // Unspecified: Jellyfin stores UTC
+    };
+
     /// <summary>Physical root of the item's library (the first covered-library root that
     /// contains the item's folder), normalized - the fulfilment scope key. "" = unresolved:
     /// an entry with an empty root is never matched, and an item whose root cannot be
@@ -745,6 +766,10 @@ public class StubService
             var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
             if (root.Length == 0 || !string.Equals(root, live.IdentityLibraryRoot, cmp)) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - root mismatch ({Root} vs {Lib})", entry.Title, root, live.IdentityLibraryRoot); return false; }
             if (!IdentityEvidence(live, item)) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - identity evidence mismatch", entry.Title); return false; }
+            // A copy that already existed when the user archived this title is not a
+            // restoration of it: an alternate/grouped version must never retire an
+            // intentional archive record on its next item event.
+            if (!PostdatesRecord(item, live)) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - replacement predates the archive record", entry.Title); return false; }
 
             // The replacement must be a DEFINITELY real file at a DIFFERENT path.
             if (string.IsNullOrEmpty(item.Path) || string.Equals(item.Path, live.Path, StubRegistry.PathCmp)) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - replacement missing or at the recorded path", entry.Title); return false; }

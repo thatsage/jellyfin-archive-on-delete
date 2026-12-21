@@ -106,6 +106,7 @@ FakeMovie MovieFile(string path, string name = "T")
     m.Id = Guid.NewGuid();
     m.Name = name;
     m.Path = path;
+    m.DateCreated = DateTime.UtcNow.AddSeconds(1); // postdates any stub in the fulfilment tests (created just before)
     return m;
 }
 void PutEntry(StubRegistry reg, string itemId, string path, string state, string opId, DateTime? stubbedAt = null)
@@ -7489,6 +7490,7 @@ Test("FF5 episode identity: SPUK + season/episode must match exactly; provider i
     {
         var e = new FakeEpisode(); e.Id = Guid.NewGuid(); e.Name = file; e.SeriesId = Guid.NewGuid(); e.SeriesName = "Show";
         e.ParentIndexNumber = season; e.IndexNumber = episode; e.SeriesPresentationUniqueKey = puk;
+        e.DateCreated = DateTime.UtcNow.AddSeconds(1); // postdates the entry's StubbedAt (fulfilment guard)
         if (tmdb != null) e.ProviderIds = new Dictionary<string, string> { ["Tmdb"] = tmdb };
         e.Path = BigFile(Path.Combine(showDir, file), 400000);
         return e;
@@ -7564,6 +7566,24 @@ Test("FF7b Case B with a version-folded sibling: a verified stub at the recorded
     Check("FF7b stub file removed", !File.Exists(oldPath));
     Check("FF7b stale item removed entry-only", deletes.Count == 1 && ReferenceEquals(deletes[0].item, oldItem));
     Check("FF7b replacement untouched", File.Exists(rep.Path) && new FileInfo(rep.Path).Length == 500000);
+});
+
+Test("FF7c a pre-existing alternate copy (created before the archive) never retires an intentional record", () =>
+{
+    var (env, added, _, _, oldPath, oldItem, data) = FulfilEnv("ff7c");
+    Check("FF7c archived", env.Svc.StubItemCore(oldItem).ok);
+    // The alternate copy already existed when the title was archived (back-dated creation).
+    var rep = Replacement(data, "Preexisting.mkv");
+    rep.DateCreated = DateTime.UtcNow.AddMinutes(-5);
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    Check("FF7c pre-existing copy: record kept", env.Reg.Snapshot().Count == 1,
+        string.Join(",", env.Reg.Snapshot().Select(x => x.State + ":" + x.Title)));
+    Check("FF7c pre-existing copy: stub file kept", File.Exists(oldPath) && StubFormat.Inspect(oldPath).IsConfirmedStub);
+    Check("FF7c pre-existing copy: replacement untouched", File.Exists(rep.Path) && new FileInfo(rep.Path).Length == 500000);
+    // The guard is the DATE, not the identity: a replacement created after the archive still fulfills.
+    var rep2 = Replacement(data, "After.mkv");
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep2 });
+    Check("FF7c post-archive replacement fulfills", env.Reg.Snapshot().Count == 0);
 });
 
 Test("FF8 identity-less legacy records, deleted (intentional) records and non-fulfillable states are untouched", () =>
