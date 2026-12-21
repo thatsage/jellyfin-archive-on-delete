@@ -150,7 +150,7 @@ public class StubService
             else
             {
                 ent = _registry.FindByItem(id);
-                if (ent == null || ent.State != "stubbed") return false;
+                if (ent == null || !IsFulfillable(ent.State)) return false;
             }
             var changed = false;
             var nameAdded = false;
@@ -186,7 +186,6 @@ public class StubService
                 // verified restore; a user-created "Archived" tag is never touched.
                 // Leaves record it in the registry entry; containers carry the fact
                 // in the sidecar's claim list written below.
-                if (ent != null) { if (!ent.TagAdded) { _registry.Mutate(id, x => x.TagAdded = true); _registry.Save(); } }
             }
             if (container)
             {
@@ -227,7 +226,12 @@ public class StubService
                     persisted = PersistItem(item);
                     if (persisted)
                     {
-                        if (applyPending) { _registry.Mutate(id, x => x.ApplyPending = false); _registry.Save(); }
+                        var needTag = tagOurs && ent != null && !ent.TagAdded;
+                        if (needTag || applyPending)
+                        {
+                            _registry.Mutate(id, x => { if (needTag) x.TagAdded = true; if (applyPending) x.ApplyPending = false; });
+                            _registry.Save();
+                        }
                     }
                     else if (ent != null && !applyPending) { _registry.Mutate(id, x => x.ApplyPending = true); _registry.Save(); }
                 }
@@ -464,7 +468,11 @@ public class StubService
         // along: a strip that finally sticks also supersedes any deferred re-apply.
         var pending = ent != null && ent.MarkersPending;
         var applyPend = ent != null && ent.ApplyPending;
-        if (changed || pending || applyPend)
+        // Container strip: in-memory markers may already be clean but a previous persist
+        // failed (sidecar/claims were retained). Retry the persist so same-session
+        // cleanup can complete; restart is covered by the sidecar on disk.
+        var containerStripRetry = container && ent == null && !changed && (_containerClaimRetry.ContainsKey(item.Id.ToString()) || HasContainerTagMarker(item.Id.ToString()));
+        if (changed || pending || applyPend || containerStripRetry)
         {
             var persisted = PersistItem(item);
             // The pending flag lives until ALL of the
@@ -491,10 +499,10 @@ public class StubService
                 _registry.Save();
             }
             // The sidecar proof goes once a strip cleared the container's plugin
-            // markers. A deferred persist just retries the strip on the next event
-            // (the in-memory cleanup already stands) - same trust level the tag
-            // sidecar always had.
-            if (ent == null && container && changed) DeleteContainerTagMarker(item.Id.ToString());
+            // markers AND the repository confirmed the persist. A deferred/failed
+            // persist keeps the sidecar + in-memory claims so same-session and
+            // post-restart retries can still prove ownership.
+            if (ent == null && container && (changed || containerStripRetry) && persisted) DeleteContainerTagMarker(item.Id.ToString());
         }
         return changed;
     }
@@ -1286,7 +1294,7 @@ public class StubService
                 if (ep.IsVirtualItem) continue;
                 count++;
                 var ent = _registry.FindByItem(ep.Id.ToString());
-                if (ent == null || ent.State != "stubbed") return false;
+                if (ent == null || !IsFulfillable(ent.State)) return false;
             }
             return count > 0; // an empty container is never "fully archived"
         }
@@ -1988,46 +1996,68 @@ public class StubService
             foreach (var id in CollectArchivedContainerIds())
             {
                 checkedN++; n++;
-                var c = GetItemById(id);
-                if (c == null)
+                try
+                {
+                    var c = GetItemById(id);
+                    if (c == null)
+                    {
+                        unresolved++;
+                        DiagnosticsLog.Record("repair-lookup-failed", "Repair: container #" + n + " parent lookup failed - skipped");
+                        continue;
+                    }
+                    if (ContainerFullyArchived(c))
+                    {
+                        if (ApplyMarkers(c)) repaired++;
+                        if (Cfg.BadgeEnabled) ApplyBadgeContainerGated(c);
+                    }
+                    else if (ContainerLooksMarked(c))
+                    {
+                        if (StripMarkers(c)) repaired++; // stale plugin-owned indicators; ownership-checked
+                    }
+                    else
+                    {
+                        partial++;
+                        var (total, archived, virt) = ArchiveCensus(c);
+                        DiagnosticsLog.Record("repair-partial", "Repair: container #" + n + " - " + archived + "/" + total + " episodes archived" + (virt > 0 ? " (+" + virt + " virtual excluded)" : "") + " - not fully archived");
+                    }
+                }
+                catch (Exception ex)
                 {
                     unresolved++;
-                    DiagnosticsLog.Record("repair-lookup-failed", "Repair: container #" + n + " parent lookup failed - skipped");
-                    continue;
-                }
-                if (ContainerFullyArchived(c))
-                {
-                    if (ApplyMarkers(c)) repaired++;
-                    if (Cfg.BadgeEnabled) ApplyBadgeContainerGated(c);
-                }
-                else if (ContainerLooksMarked(c))
-                {
-                    if (StripMarkers(c)) repaired++; // stale plugin-owned indicators; ownership-checked
-                }
-                else
-                {
-                    partial++;
-                    var (total, archived, virt) = ArchiveCensus(c);
-                    DiagnosticsLog.Record("repair-partial", "Repair: container #" + n + " - " + archived + "/" + total + " episodes archived" + (virt > 0 ? " (+" + virt + " virtual excluded)" : "") + " - not fully archived");
+                    _log.LogWarning(ex, "Archive on Delete: repair skipped a container (item #{N})", n);
+                    DiagnosticsLog.Record("repair-item-error", "Repair: container #" + n + " error - skipped");
                 }
             }
             // archived leaves (movies / episodes / other video) with a registry entry
             foreach (var e in _registry.Snapshot())
             {
                 checkedN++; n++;
-                var item = GetItemById(e.ItemId);
-                if (item == null)
+                try
+                {
+                    var item = GetItemById(e.ItemId);
+                    if (item == null)
+                    {
+                        unresolved++;
+                        DiagnosticsLog.Record("repair-lookup-failed", "Repair: item #" + n + " lookup failed - skipped");
+                        continue;
+                    }
+                    if (IsFulfillable(e.State))
+                    {
+                        if (ApplyMarkers(item)) repaired++;
+                        if (Cfg.BadgeEnabled) ApplyBadgeGated(item);
+                    }
+                    else if (e.State == "restored" || e.State == "deleted")
+                    {
+                        if (StripMarkers(item)) repaired++; // stale plugin-owned indicators; ownership-checked
+                    }
+                    // stubbing/aborted: leave alone
+                }
+                catch (Exception ex)
                 {
                     unresolved++;
-                    DiagnosticsLog.Record("repair-lookup-failed", "Repair: item #" + n + " lookup failed - skipped");
-                    continue;
+                    _log.LogWarning(ex, "Archive on Delete: repair skipped an item (item #{N})", n);
+                    DiagnosticsLog.Record("repair-item-error", "Repair: item #" + n + " error - skipped");
                 }
-                if (e.State == "stubbed")
-                {
-                    if (ApplyMarkers(item)) repaired++;
-                    if (Cfg.BadgeEnabled) ApplyBadgeGated(item);
-                }
-                else if (StripMarkers(item)) repaired++; // stale plugin-owned indicators; ownership-checked
             }
             var msg = "Checked " + checkedN + " item(s) - " + repaired + " repaired, " + partial + " partially archived, " + unresolved + " unresolved";
             DiagnosticsLog.Record("repair-summary", "Manual repair - " + msg);
@@ -2480,9 +2510,22 @@ public class StubService
             // 1. journal intent MUST persist before anything else
             if (!StubJournal.Upsert(jf, new JournalEntry { OpId = opId, Phase = JournalPhase.Preparing, Action = "stub", ItemId = entry.ItemId, Path = path, TempPath = staged, CreatedAt = entry.StubbedAt }))
                 return (false, "Journal could not be persisted - archive aborted, original file untouched");
+            // capture displaced in-memory state so a failed pre-swap save can roll back fully
+            var prevItem = _registry.FindByItem(entry.ItemId);
+            StubEntry prevPathOther = null;
+            foreach (var e in _registry.All())
+            {
+                if (!string.Equals(e.ItemId ?? "", entry.ItemId ?? "", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(e.Path ?? "", path ?? "", StubRegistry.PathCmp))
+                { prevPathOther = e; break; }
+            }
             _registry.Put(entry);
             if (!_registry.Save())
             {
+                // rollback in-memory state to pre-Put (journal removed; original media untouched)
+                _registry.Remove(entry.ItemId);
+                if (prevItem != null) _registry.Put(prevItem);
+                if (prevPathOther != null) _registry.Put(prevPathOther);
                 StubJournal.Remove(jf, opId);
                 _log.LogError("Archive on Delete: registry save failed for {Path} - original file untouched", path);
                 return (false, "Registry save failed - archive aborted, original file untouched");
