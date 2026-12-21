@@ -33,6 +33,8 @@ public class StubCandidate
     public bool Played { get; set; }
     public string WatchedBy { get; set; }
     public DateTime? LastPlayed { get; set; }
+    /// <summary>Most recent playback activity by ANY user (including unfinished playback). Used for auto-stub age gating.</summary>
+    public DateTime? LastActivity { get; set; }
     public bool Stubbed { get; set; }
     public string SeriesName { get; set; }
     public string EpisodeText { get; set; }
@@ -881,13 +883,19 @@ public class StubService
                 // header inspection + OpId match shrinks the check-to-delete window to the
                 // two file reads - a file planted between verification and deletion is never removed.
                 if (!StubStillVerified(live)) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - stub ownership not proven at delete time (matching non-empty OpId required)", entry.Title); DiagnosticsLog.Record("fulfilment-ownership-unproven", "Fulfilment skipped - stub ownership not proven"); return false; } // not provably our stub - fail closed
+                var oldItemSamePath = oldItem != null && !string.IsNullOrEmpty(oldItem.Path) && string.Equals(NormalizePath(oldItem.Path), NormalizePath(live.Path), StubRegistry.PathCmp);
+                if (oldItem != null && !oldItemSamePath)
+                {
+                    _log.LogInformation("Archive on Delete: fulfilment for '{Title}' - old library item not at recorded path; stale entry will not be removed", live.Title);
+                    DiagnosticsLog.Record("fulfilment-olditem-moved", "Fulfilment skipped stale-entry removal - old item path differs from recorded path");
+                }
                 try { File.Delete(live.Path); }
                 catch (Exception ex)
                 {
                     _log.LogError(ex, "Archive on Delete: fulfilment could not remove the stub at {Path} - record kept", live.Path);
                     return false;
                 }
-                if (oldItem != null)
+                if (oldItem != null && oldItemSamePath)
                 {
                     _fulfilDeletingItem = true;
                     try { _library.DeleteItem(oldItem, EntryOnlyDelete); } // entry-only: the file is already gone
@@ -906,14 +914,23 @@ public class StubService
             // removed entry-only (defensive - the scan normally already dropped it).
             if (oldItem != null)
             {
-                _fulfilDeletingItem = true;
-                try { _library.DeleteItem(oldItem, EntryOnlyDelete); }
-                catch (Exception ex)
+                var same = !string.IsNullOrEmpty(oldItem.Path) && string.Equals(NormalizePath(oldItem.Path), NormalizePath(live.Path), StubRegistry.PathCmp);
+                if (same)
                 {
-                    _log.LogError(ex, "Archive on Delete: fulfilment stale-item cleanup failed for {Path} - record kept", live.Path);
-                    return false;
+                    _fulfilDeletingItem = true;
+                    try { _library.DeleteItem(oldItem, EntryOnlyDelete); }
+                    catch (Exception ex)
+                    {
+                        _log.LogError(ex, "Archive on Delete: fulfilment stale-item cleanup failed for {Path} - record kept", live.Path);
+                        return false;
+                    }
+                    finally { _fulfilDeletingItem = false; }
                 }
-                finally { _fulfilDeletingItem = false; }
+                else
+                {
+                    _log.LogInformation("Archive on Delete: fulfilment for '{Title}' - old library item not at recorded path; stale entry not removed", live.Title);
+                    DiagnosticsLog.Record("fulfilment-olditem-moved", "Fulfilment skipped stale-entry removal - old item path differs from recorded path");
+                }
             }
             RetireRecord(live, item, "renamed restoration fulfilled");
             return true;
@@ -2294,20 +2311,24 @@ public class StubService
         return false;
     }
 
-    private (List<string> who, DateTime? last) WatchState(BaseItem item)
+    private (List<string> who, DateTime? lastWatched, DateTime? lastActivity) WatchState(BaseItem item)
     {
         var who = new List<string>();
-        DateTime? last = null;
+        DateTime? lastWatched = null;
+        DateTime? lastActivity = null;
         foreach (var user in _users.GetUsers())
         {
             var ud = _userData.GetUserData(user, item);
-            if (ud?.Played == true)
+            if (ud == null) continue;
+            if (ud.LastPlayedDate is DateTime lp)
             {
-                who.Add(user.Username ?? user.Id.ToString());
-                if (ud.LastPlayedDate is DateTime lp && (last == null || lp > last)) last = lp;
+                if (lastActivity == null || lp > lastActivity) lastActivity = lp;
+                if (ud.Played && (lastWatched == null || lp > lastWatched)) lastWatched = lp;
             }
+            if (ud.Played) who.Add(user.Username ?? user.Id.ToString());
         }
-        return (who, last);
+        // Fallback: if no LastPlayedDate was recorded but item is marked played, keep nulls (no fabricated time).
+        return (who, lastWatched, lastActivity);
     }
 
     public bool IsPlayingNow(BaseItem item) => IsPlaying(item);
@@ -2330,6 +2351,17 @@ public class StubService
     }
 
 
+    internal sealed class FileIdentity
+    {
+        public long Length;
+        public long LastWriteUtcTicks;
+        public long CreationUtcTicks;
+        public long ChangeUtcTicks;
+        public byte[] Head = Array.Empty<byte>();
+        public ulong? VolumeSerial;
+        public ulong? FileIndex;
+    }
+
     private static byte[] ReadHead(string path, int bytes)
     {
         try
@@ -2344,18 +2376,101 @@ public class StubService
         catch { return null; }
     }
 
-    /// <summary>Length + head-bytes identity check. Narrows - it does NOT eliminate -
-    /// the validation-to-swap window; no claim of absolute external race protection.</summary>
+    internal static FileIdentity CaptureFileIdentity(string path, int headBytes = 4096)
+    {
+        try
+        {
+            var fi = new FileInfo(path);
+            if (!fi.Exists) return null;
+            fi.Refresh();
+            var head = ReadHead(path, headBytes);
+            if (head == null) return null;
+            var id = new FileIdentity
+            {
+                Length = fi.Length,
+                LastWriteUtcTicks = fi.LastWriteTimeUtc.Ticks,
+                CreationUtcTicks = fi.CreationTimeUtc.Ticks,
+                ChangeUtcTicks = GetChangeUtcTicks(fi),
+                Head = head
+            };
+            TryFillFsId(path, id);
+            return id;
+        }
+        catch { return null; }
+    }
+
+    private static long GetChangeUtcTicks(FileInfo fi)
+    {
+        try
+        {
+            // UnixFileMode/ctime not portable here; use LastAccessTimeUtc as a weak extra signal only on Windows is unreliable.
+            // Prefer LastWriteTimeUtc already captured; keep this slot for platforms where available via Refresh().
+            return fi.LastWriteTimeUtc.Ticks;
+        }
+        catch { return 0; }
+    }
+
+    private static bool FileIdentityMatches(string path, FileIdentity expected)
+    {
+        if (expected == null) return false;
+        var cur = CaptureFileIdentity(path, expected.Head?.Length ?? 4096);
+        if (cur == null) return false;
+        if (cur.Length != expected.Length) return false;
+        if (cur.LastWriteUtcTicks != expected.LastWriteUtcTicks) return false;
+        if (cur.CreationUtcTicks != expected.CreationUtcTicks) return false;
+        if (cur.Head.Length != expected.Head.Length || !cur.Head.AsSpan().SequenceEqual(expected.Head)) return false;
+        // If both sides have filesystem identity, require it to match (catches same-size/head/timestamp-preserved replacement).
+        if (expected.VolumeSerial.HasValue && cur.VolumeSerial.HasValue && expected.VolumeSerial.Value != cur.VolumeSerial.Value) return false;
+        if (expected.FileIndex.HasValue && cur.FileIndex.HasValue && expected.FileIndex.Value != cur.FileIndex.Value) return false;
+        // If we could read fs identity before but cannot now, fail closed.
+        if ((expected.VolumeSerial.HasValue || expected.FileIndex.HasValue) && (!cur.VolumeSerial.HasValue || !cur.FileIndex.HasValue)) return false;
+        return true;
+    }
+
+    // Back-compat overload (used by older tests/tools): size + head bytes only.
     private static bool FileIdentityUnchanged(string path, long size, byte[] head)
     {
         try
         {
             var fi = new FileInfo(path);
             if (!fi.Exists || fi.Length != size) return false;
-            var h = ReadHead(path, head.Length);
-            return h != null && h.Length == head.Length && h.AsSpan().SequenceEqual(head);
+            var h = ReadHead(path, head?.Length ?? 0);
+            return h != null && head != null && h.Length == head.Length && h.AsSpan().SequenceEqual(head);
         }
         catch { return false; }
+    }
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct BY_HANDLE_FILE_INFORMATION
+    {
+        public uint FileAttributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastAccessTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastWriteTime;
+        public uint VolumeSerialNumber;
+        public uint FileSizeHigh;
+        public uint FileSizeLow;
+        public uint NumberOfLinks;
+        public uint FileIndexHigh;
+        public uint FileIndexLow;
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandle(IntPtr hFile, out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+
+    private static void TryFillFsId(string path, FileIdentity id)
+    {
+        if (id == null || !OperatingSystem.IsWindows()) return;
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (GetFileInformationByHandle(fs.SafeFileHandle.DangerousGetHandle(), out var info))
+            {
+                id.VolumeSerial = info.VolumeSerialNumber;
+                id.FileIndex = ((ulong)info.FileIndexHigh << 32) | info.FileIndexLow;
+            }
+        }
+        catch { /* best-effort: timestamp+size+head still enforced */ }
     }
 
     private int CountItemsWithPath(string path)
@@ -2400,7 +2515,7 @@ public class StubService
             long size;
             try { size = new FileInfo(path).Length; }
             catch { continue; } // vanished between probe and read - skip, never sink the whole listing
-            var (watchedBy, lastPlayed) = WatchState(item);
+            var (watchedBy, lastWatched, lastActivity) = WatchState(item);
             if (onlyWatched && watchedBy.Count == 0) continue;
             var insp = StubFormat.Inspect(path);
             outList.Add(new StubCandidate
@@ -2413,7 +2528,8 @@ public class StubService
                 FileSize = size,
                 Played = watchedBy.Count > 0,
                 WatchedBy = string.Join(", ", watchedBy),
-                LastPlayed = lastPlayed,
+                LastPlayed = lastWatched,
+                LastActivity = lastActivity,
                 Stubbed = insp.IsConfirmedStub || _registry.FindByPath(path) != null || insp.Kind == StubFormat.Kind.Ambiguous,
                 SeriesName = (item as Episode)?.SeriesName,
                 EpisodeText = EpisodeTextOf(item as Episode)
@@ -2466,7 +2582,9 @@ public class StubService
             return (false, "Cannot verify how many library items use this file - refusing (fail closed): " + Path.GetFileName(path));
         if (shared > 1)
             return (false, "File is shared by multiple library items - refusing to guess (" + Path.GetFileName(path) + ")");
-        var size = new FileInfo(path).Length;
+        var ident = CaptureFileIdentity(path, 4096);
+        if (ident == null) return (false, "Cannot read file identity for verification - refusing (fail closed)");
+        var size = ident.Length;
         var insp = StubFormat.Inspect(path);
         if (insp.IsConfirmedStub) return (false, "Already stubbed");
         if (insp.Kind == StubFormat.Kind.Ambiguous)
@@ -2475,17 +2593,15 @@ public class StubService
             return (false, "Not watched (RequireWatched is on)");
         if (IsPlaying(item))
             return (false, "Actively playing - try again after playback stops");
-        var head = ReadHead(path, 4096);
-        if (head == null) return (false, "Cannot read file head for identity check - refusing (fail closed)");
 
         var opId = Guid.NewGuid().ToString("N");
         var lockObj = StubRegistry.PathLock(path);
         lock (lockObj)
         {
-            // re-validate under the lock: identity = length + head bytes + not-a-stub
+            // re-validate under the lock: identity must still match (size/head/timestamps/fs id)
             if (!File.Exists(path)) return (false, "File vanished during validation");
             if (StubFormat.Inspect(path).IsConfirmedStub) return (false, "Already stubbed");
-            if (!FileIdentityUnchanged(path, size, head)) return (false, "File changed during validation - aborting");
+            if (!FileIdentityMatches(path, ident)) return (false, "File changed during validation - aborting");
 
             var staged = path + ".aod-" + opId + ".tmp";
             var epSnap = item as Episode;
@@ -2511,9 +2627,9 @@ public class StubService
                 IdentitySeason = epSnap?.ParentIndexNumber,
                 IdentityEpisode = epSnap?.IndexNumber
             };
-            var (who, last) = WatchState(item);
+            var (who, lastWatched, lastActivity) = WatchState(item);
             entry.WatchedBy = string.Join(", ", who);
-            entry.LastPlayed = last?.ToString("o");
+            entry.LastPlayed = (lastWatched ?? lastActivity)?.ToString("o");
             var jf = JournalPath();
 
             // 1. journal intent MUST persist before anything else
@@ -2565,7 +2681,7 @@ public class StubService
 
             // 3. FINAL identity revalidation immediately before the swap - after
             //    journal persistence and placeholder preparation, under the lock.
-            if (!FileIdentityUnchanged(path, size, head))
+            if (!FileIdentityMatches(path, ident))
             {
                 TryDelete(staged);
                 StubJournal.Remove(jf, opId);
@@ -3224,8 +3340,13 @@ public class StubService
             if (!File.Exists(entry.Path)) return (false, "No file at recorded path - nothing removed");
             var insp = StubFormat.Inspect(entry.Path);
             if (!insp.IsConfirmedStub) return (false, "File at recorded path is not a confirmed placeholder - refusing to delete it (it may have been restored)");
-            if (!string.IsNullOrEmpty(entry.OpId) && !string.IsNullOrEmpty(insp.OpId) && !string.Equals(entry.OpId, insp.OpId, StringComparison.Ordinal))
-                return (false, "Placeholder header does not match the registry record - file may have been replaced, refusing");
+            // Modern records require a matching non-empty op-id on a modern confirmed stub.
+            // Legacy placeholders (no op-id in header) remain compatible.
+            if (!string.IsNullOrEmpty(entry.OpId) && insp.Kind == StubFormat.Kind.Confirmed)
+            {
+                if (string.IsNullOrEmpty(insp.OpId) || !string.Equals(entry.OpId, insp.OpId, StringComparison.Ordinal))
+                    return (false, "Placeholder header does not match the registry record - file may have been replaced or damaged, refusing");
+            }
             if (IsExcluded(entry.Path)) return (false, "Path is excluded by configuration");
             try { File.Delete(entry.Path); }
             catch (Exception ex)
@@ -3300,16 +3421,34 @@ public class StubService
                 var regEntry = _registry.FindByItem(fj.ItemId);
                 if (regEntry != null && regEntry.OpId != fj.OpId) continue; // a newer op owns this item - leave record alone
 
-                var insp = File.Exists(fj.Path) ? StubFormat.Inspect(fj.Path) : null;
-                if (insp != null && insp.Kind == StubFormat.Kind.Confirmed && string.Equals(insp.OpId, fj.OpId, StringComparison.Ordinal))
+                var pfs = ArchiveFileProbe.Probe(fj.Path);
+                var insp = pfs == ArchiveFileState.Exists ? StubFormat.Inspect(fj.Path) : null;
+                if (pfs == ArchiveFileState.Exists && insp != null && insp.Kind == StubFormat.Kind.Confirmed && string.Equals(insp.OpId, fj.OpId, StringComparison.Ordinal))
                 {
                     // swap DID happen (crash between move and journal cleanup) - finish the commit
-                    _registry.Mutate(fj.ItemId, e => { if (e.OpId == fj.OpId) e.State = "stubbed"; });
+                    if (regEntry == null)
+                    {
+                        _registry.Put(new StubEntry
+                        {
+                            ItemId = fj.ItemId,
+                            Path = fj.Path,
+                            OpId = fj.OpId,
+                            State = "stubbed",
+                            StubbedAt = fj.CreatedAt,
+                            Title = fj.Path == null ? null : System.IO.Path.GetFileNameWithoutExtension(fj.Path)
+                        });
+                        changed = true;
+                        _log.LogWarning("Archive on Delete: crash recovery rebuilt missing registry entry for op {Op} from journal evidence", fj.OpId);
+                    }
+                    else
+                    {
+                        _registry.Mutate(fj.ItemId, e => { if (e.OpId == fj.OpId) e.State = "stubbed"; });
+                    }
                     resolvedOpIds.Add(fj.OpId);
                 }
-                else
+                else if (pfs == ArchiveFileState.Exists && insp != null && insp.Kind == StubFormat.Kind.NotStub)
                 {
-                    // original still in place: abort cleanly. Only remove the staged
+                    // original (or some real non-stub file) still in place: abort cleanly. Only remove the staged
                     // temp when it verifiably is OUR stub for THIS operation.
                     if (!string.IsNullOrEmpty(fj.TempPath) && File.Exists(fj.TempPath) && fj.TempPath.Contains(fj.OpId))
                     {
@@ -3330,6 +3469,12 @@ public class StubService
                         _log.LogWarning("Archive on Delete: recovered interrupted archive of {Path} - original preserved", fj.Path);
                     }
                     resolvedOpIds.Add(fj.OpId);
+                }
+                else
+                {
+                    // Uncertain/inaccessible/ambiguous/different-stub/missing-unproven: keep evidence and retry.
+                    _log.LogWarning("Archive on Delete: crash recovery for op {Op} deferred - file evidence inconclusive (probe={Probe}, kind={Kind})", fj.OpId, pfs, insp?.Kind.ToString() ?? "none");
+                    continue;
                 }
                 changed = true;
             }
@@ -3459,10 +3604,24 @@ public class StubService
                     restoredItemIds.Add(live.ItemId);
                     changed = true;
                 }
-                else if (live.State == "deleted" && pfs2 == ArchiveFileState.Exists && StubFormat.Inspect(live.Path).IsConfirmedStub)
+                else if (pfs2 == ArchiveFileState.Exists)
                 {
-                    _registry.Mutate(live.ItemId, x => x.State = "missing"); // stub reappeared after purge
-                    changed = true;
+                    var insp2 = StubFormat.Inspect(live.Path);
+                    if (insp2.IsConfirmedStub)
+                    {
+                        var opMatch = string.IsNullOrEmpty(live.OpId) || string.IsNullOrEmpty(insp2.OpId) || string.Equals(live.OpId, insp2.OpId, StringComparison.Ordinal);
+                        if (live.State == "missing" && opMatch)
+                        {
+                            _registry.Mutate(live.ItemId, x => x.State = "stubbed"); // owned placeholder returned
+                            changed = true;
+                        }
+                        else if (live.State == "deleted")
+                        {
+                            // Intentional purge tombstone: keep deleted history even if a stub file reappears.
+                            _log.LogDebug("Archive on Delete: confirmed stub exists at tombstoned path for {Item} - tombstone preserved", live.ItemId);
+                        }
+                        // awaiting-restoration/re-requested: keep request state; placeholder is still a stub (not a restoration).
+                    }
                 }
                 // file absent (or uncertain/ambiguous): awaiting/re-requested titles may
                 // still be fetched by the provider; missing stays missing. Never invent
@@ -3492,14 +3651,27 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
         if (Cfg.AutoStubDaysOld <= 0) { progress.Report(100); return; }
         var cutoff = DateTime.UtcNow.AddDays(-Cfg.AutoStubDaysOld);
         var candidates = GetCandidates(true)
-            .Where(c => !c.Stubbed && c.LastPlayed != null && c.LastPlayed < cutoff)
-            .OrderBy(c => c.LastPlayed)
+            .Where(c =>
+            {
+                var lastActivity = c.LastActivity ?? c.LastPlayed;
+                return !c.Stubbed && lastActivity != null && lastActivity < cutoff;
+            })
+            .OrderBy(c => c.LastActivity ?? c.LastPlayed)
             .ToList();
         var done = 0;
         foreach (var c in candidates)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var (ok, msg) = StubItem(c.ItemId);
+            // Revalidate immediately before execution: recent playback (including unfinished) or state changes must block.
+            var item = GetItemById(c.ItemId);
+            if (item == null) { done++; progress.Report(candidates.Count > 0 ? 100.0 * done / candidates.Count : 100); continue; }
+            var (watchedBy, _, lastActivity) = WatchState(item);
+            var activity = lastActivity;
+            if (watchedBy.Count == 0 || activity == null || activity >= cutoff || IsPlaying(item))
+            {
+                done++; progress.Report(candidates.Count > 0 ? 100.0 * done / candidates.Count : 100); continue;
+            }
+            var (ok, msg) = StubItemCore(item);
             if (!ok) _log.LogWarning("Archive on Delete auto-stub skipped {Title}: {Message}", c.Name, msg);
             done++;
             progress.Report(candidates.Count > 0 ? 100.0 * done / candidates.Count : 100);
@@ -3827,8 +3999,8 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
                     var entry = FindEntry(child.Id.ToString());
                     var vouched = entry != null && entry.State == "stubbed"
                         && string.Equals(entry.Path, p, StubRegistry.PathCmp)
-                        && (string.IsNullOrEmpty(entry.OpId) || string.IsNullOrEmpty(insp.OpId)
-                            || string.Equals(entry.OpId, insp.OpId, StringComparison.Ordinal));
+                        && !( !string.IsNullOrEmpty(entry.OpId) && insp.Kind == StubFormat.Kind.Confirmed
+                             && (string.IsNullOrEmpty(insp.OpId) || !string.Equals(entry.OpId, insp.OpId, StringComparison.Ordinal)) );
                     if (!vouched) { plan.Add((child, label, ClsKeep, null)); continue; } // existing placeholder, unvouched: preserved, never purged
                     // A vouched stub is purged by this batch only when
                     // the initiating user can actually delete it - the same native gate

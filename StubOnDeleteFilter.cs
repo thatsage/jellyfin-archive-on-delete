@@ -667,8 +667,8 @@ public class StubOnDeleteFilter : IAsyncActionFilter
             var entry = svc.FindEntry(itemId);
             var verified = entry != null && entry.State == "stubbed"
                 && string.Equals(entry.Path, path, StubRegistry.PathCmp)
-                && (string.IsNullOrEmpty(entry.OpId) || string.IsNullOrEmpty(insp.OpId)
-                    || string.Equals(entry.OpId, insp.OpId, StringComparison.Ordinal));
+                && !( !string.IsNullOrEmpty(entry.OpId) && insp.Kind == StubFormat.Kind.Confirmed
+                     && (string.IsNullOrEmpty(insp.OpId) || !string.Equals(entry.OpId, insp.OpId, StringComparison.Ordinal)) );
             return verified
                 ? new Verdict(VerdictKind.Purge, item.Name, path, itemId).WithItem(item)
                 : new Verdict(VerdictKind.Refused, item.Name, path, itemId,
