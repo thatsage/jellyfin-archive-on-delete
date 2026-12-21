@@ -182,10 +182,14 @@ public class StubService
                 AddArchiveTag(item);
                 changed = true;
                 tagOurs = true;
+                _tagOwnershipPending[id] = 0; // retry can record ownership even if this persist fails
                 // Remember that OUR tag is on the item: only this tag is removed on
-                // verified restore; a user-created "Archived" tag is never touched.
-                // Leaves record it in the registry entry; containers carry the fact
-                // in the sidecar's claim list written below.
+                // verified restore; a pre-created "Archived" tag is never touched.
+                // Ownership is recorded in the registry only after a successful metadata persist.
+            }
+            else if (ent != null && !ent.TagAdded && _tagOwnershipPending.ContainsKey(id))
+            {
+                tagOurs = true; // same-session retry: we added it earlier, persist failed before ownership recorded
             }
             if (container)
             {
@@ -226,12 +230,13 @@ public class StubService
                     persisted = PersistItem(item);
                     if (persisted)
                     {
-                        var needTag = tagOurs && ent != null && !ent.TagAdded;
+                        var needTag = (tagOurs || _tagOwnershipPending.ContainsKey(id)) && ent != null && !ent.TagAdded;
                         if (needTag || applyPending)
                         {
                             _registry.Mutate(id, x => { if (needTag) x.TagAdded = true; if (applyPending) x.ApplyPending = false; });
                             _registry.Save();
                         }
+                        if (needTag || (ent != null && ent.TagAdded) || ent == null) _tagOwnershipPending.TryRemove(id, out _);
                     }
                     else if (ent != null && !applyPending) { _registry.Mutate(id, x => x.ApplyPending = true); _registry.Save(); }
                 }
@@ -370,6 +375,10 @@ public class StubService
     // without this guard the nested unchanged-retry would recurse until the stack
     // dies (exactly the hazard _stripInFlight exists for on the removal side).
     private readonly ConcurrentDictionary<string, byte> _applyInFlight = new();
+    // Session-only: we added the Archived tag in memory but metadata persist failed before
+    // ownership could be recorded. Same-session retry must still record TagAdded (restart
+    // is covered because the failed persist left no tag in DB, so apply will re-add it).
+    private readonly ConcurrentDictionary<string, byte> _tagOwnershipPending = new(StringComparer.Ordinal);
 
     private bool StripMarkers(BaseItem item)
     {
@@ -1003,7 +1012,7 @@ public class StubService
         lock (gate)
         {
             var ent = _registry.FindByItem(id);
-            if (ent == null || ent.State != "stubbed") return;
+            if (ent == null || !IsFulfillable(ent.State)) return;
             ApplyBadgeIfPossible(item);
         }
     }

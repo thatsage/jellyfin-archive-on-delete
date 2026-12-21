@@ -3769,6 +3769,60 @@ Test("RP10 failed metadata persist must not record TagAdded ownership", () =>
     env.Svc.RepairIndicators(); // restored entry -> StripMarkers
     Check("RP10 user-authored Archived tag preserved after restore/strip", item.Tags != null && item.Tags.Any(t => string.Equals(t, "Archived", StringComparison.OrdinalIgnoreCase)), item.Tags == null ? "null" : string.Join(",", item.Tags));
 });
+Test("RP10b same-session retry after failed persist records tag ownership and allows clean restore", () =>
+{
+    var data = Path.Combine(tmpRoot, "rp10b-" + Guid.NewGuid().ToString("N"));
+    var item = MovieFile(BigFile(Path.Combine(data, "M.mkv"), 400000));
+    var env = MakeEnv(item: item, data: data, persistResult: true);
+    env.Svc.StubItemCoreForUser(item, env.User.Id.ToString());
+    // force a re-apply path: tag missing, ownership not recorded
+    item.Tags = Array.Empty<string>();
+    env.Reg.Mutate(item.Id.ToString(), e => { e.TagAdded = false; e.ApplyPending = false; });
+    env.Reg.Save();
+    // pass 1: apply adds tag in memory but metadata persist fails -> ownership must NOT be recorded yet
+    TestStubService.PersistPinned = false;
+    env.Svc.RepairIndicators();
+    var mid = env.Reg.FindByItem(item.Id.ToString());
+    Check("RP10b ownership not recorded on failed persist", mid != null && !mid.TagAdded, mid == null ? "null" : "TagAdded=" + mid.TagAdded);
+    Check("RP10b tag still present in memory after failed persist", item.Tags != null && item.Tags.Any(t => string.Equals(t, "Archived", StringComparison.OrdinalIgnoreCase)), item.Tags == null ? "null" : string.Join(",", item.Tags));
+    // pass 2 (same session, same item object): persist succeeds -> ownership must be recorded now
+    TestStubService.PersistPinned = true;
+    env.Svc.RepairIndicators();
+    var after = env.Reg.FindByItem(item.Id.ToString());
+    Check("RP10b same-session retry records ownership", after != null && after.TagAdded, after == null ? "null" : "TagAdded=" + after.TagAdded);
+    // restore: plugin-owned tag must be removed (no stale tag)
+    env.Reg.Mutate(item.Id.ToString(), e => { e.State = "restored"; e.ApplyPending = false; e.MarkersPending = false; });
+    env.Reg.Save();
+    env.Svc.RepairIndicators();
+    Check("RP10b owned tag removed on restore", item.Tags == null || !item.Tags.Any(t => string.Equals(t, "Archived", StringComparison.OrdinalIgnoreCase)), item.Tags == null ? "null" : string.Join(",", item.Tags));
+});
+// ================= finding 4: RepairIndicators isolates per-item exceptions =================
+Test("RP11 repair isolates per-item exception and continues to next item", () =>
+{
+    var data = Path.Combine(tmpRoot, "rp11-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    // first: restored entry whose item throws during StripMarkers (exception-injection)
+    var bad = new ThrowingImageInfosMovie { Throw = true };
+    bad.Id = Guid.NewGuid(); bad.Name = "Bad [Archived]"; bad.Path = BigFile(Path.Combine(data, "Bad.mkv"), 400000);
+    bad.Tags = new[] { "Archived" };
+    bad.Overview = StubService.OverviewNotice;
+    // second: stubbed entry that should still be repaired
+    var good = MovieFile(BigFile(Path.Combine(data, "Good.mkv"), 400000), "Good");
+    var env = MakeEnv(item: bad, data: data, persistResult: true, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return new List<BaseItem> { bad, good };
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (object)(g == bad.Id ? bad : g == good.Id ? good : null) : null;
+        return null;
+    });
+    env.Reg.Put(new StubEntry { ItemId = bad.Id.ToString(), Path = bad.Path, State = "restored", Kind = "movie", Title = "Bad" });
+    env.Reg.Put(new StubEntry { ItemId = good.Id.ToString(), Path = good.Path, State = "stubbed", Kind = "movie", Title = "Good", StubbedAt = DateTime.UtcNow.ToString("o") });
+    env.Reg.Save();
+    good.Name = "Good"; // missing marker so repair should apply it
+    var r = env.Svc.RepairIndicators();
+    Check("RP11 bad item counted as unresolved, good item repaired", r.Unresolved >= 1 && r.Repaired >= 1, "unresolved=" + r.Unresolved + " repaired=" + r.Repaired + " checked=" + r.Checked + " msg=" + r.Message);
+    Check("RP11 good item markers applied despite bad item exception", good.Name.EndsWith(" [Archived]"), good.Name);
+});
 // ================= finding 2: container strip persist failure retains sidecar/claims for retry =================
 Test("CONT12 failed strip persist retains container sidecar and retries (same session + restart)", () =>
 {
@@ -8518,4 +8572,10 @@ static class Helpers
         if (played) UserDataT.GetProperty("LastPlayedDate")?.SetValue(o, DateTime.UtcNow.AddHours(-3));
         return o;
     }
+}
+
+class ThrowingImageInfosMovie : FakeMovie
+{
+    public bool Throw;
+    public override MediaBrowser.Controller.Entities.ItemImageInfo[] ImageInfos { get => Throw ? throw new InvalidOperationException("boom") : base.ImageInfos; set => base.ImageInfos = value; }
 }
