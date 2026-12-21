@@ -7813,7 +7813,7 @@ bool UnderANC(Guid a, BaseItem e, FakeSeason season, FakeSeries series)
 }
 
 (Env Env, FakeSeries Series, FakeSeason Season, FakeEpisode Ep, EventHandler<ItemChangeEventArgs> Added, List<FakeEpisode> Eps, string Data)
-ContainerEnv(string tag, Action<List<FakeEpisode>> setup = null)
+ContainerEnv(string tag, Action<List<FakeEpisode>> setup = null, Action<PluginConfiguration> cfg = null)
 {
     var data = Path.Combine(tmpRoot, tag + "-" + Guid.NewGuid().ToString("N"));
     Directory.CreateDirectory(data);
@@ -7827,7 +7827,7 @@ ContainerEnv(string tag, Action<List<FakeEpisode>> setup = null)
     var reg = new StubRegistry(data);
     reg.Put(new StubEntry { ItemId = ep.Id.ToString(), Title = "E1", Path = ep.Path, State = "stubbed", OpId = "op" + tag, Kind = "episode", StubbedAt = DateTime.UtcNow.ToString("o") });
     reg.Save();
-    var env = MakeEnv(data: data, reg: reg, libOverride: (m, a) =>
+    var env = MakeEnv(data: data, reg: reg, cfg: cfg, libOverride: (m, a) =>
     {
         if (m.Name == "add_ItemAdded") { added = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
         if (m.Name == "GetVirtualFolders") return VFs(data);
@@ -7961,6 +7961,116 @@ Test("H19 diagnostics dashboard: bounded copy/clear UI, text rendering only (no 
     Check("H19 events rendered as text, never HTML", diAt > 0 && dcAt > diAt && html.Contains("box.textContent = ''") && html.Contains("line.textContent =") && !html.Substring(diAt, dcAt - diAt).Contains("innerHTML"), "diAt=" + diAt + " dcAt=" + dcAt);
     Check("H19 clear posts to the API", html.Contains("ArchiveOnDelete/Diagnostics/Clear"));
     Check("H19 retention stated on the page", html.Contains("last 100 events") && html.Contains("cleared on restart"));
+});
+
+// ================= manual indicator repair (v1.3.0 addendum) =================
+
+Test("RP1 repair restores a missing series indicator while the season stays correct", () =>
+{
+    var (env, series, season, ep, added, eps, data) = ContainerEnv("rp1");
+    Check("RP1 pre: series+season marked", series.Name.EndsWith(" [Archived]") && season.Name.EndsWith(" [Archived]"), series.Name + " / " + season.Name);
+    // stale state: the series lost its indicators (sidecar gone too), the season is still marked
+    series.Name = "Showrp1";
+    File.Delete(Path.Combine(data, "container-tag-" + series.Id));
+    var r = env.Svc.RepairIndicators();
+    Check("RP1 series re-marked", series.Name.EndsWith(" [Archived]"), series.Name);
+    Check("RP1 season untouched", season.Name.EndsWith(" [Archived]"), season.Name);
+    Check("RP1 honest counts", r.Checked >= 2 && r.Repaired >= 1 && r.Unresolved == 0,
+        $"checked={r.Checked} repaired={r.Repaired} partial={r.Partial} unresolved={r.Unresolved}");
+});
+
+Test("RP2 repair reports a partially archived container honestly (census in diagnostics)", () =>
+{
+    DiagnosticsLog.Clear();
+    var (env, series, season, ep, added, eps, data) = ContainerEnv("rp2", setup: list =>
+    {
+        var last = list[0];
+        list.Add(new FakeEpisode { Id = Guid.NewGuid(), Name = "E2", ParentId = last.ParentId, SeriesId = last.SeriesId, IndexNumber = 2 });
+    });
+    Check("RP2 not marked while partial", !series.Name.Contains("[Archived]"), series.Name);
+    var r = env.Svc.RepairIndicators();
+    Check("RP2 partial counted", r.Partial >= 1 && r.Unresolved == 0, $"partial={r.Partial} unresolved={r.Unresolved}");
+    var diag = string.Join("|", DiagnosticsLog.Snapshot().Select(e => e.Code + ":" + e.Message));
+    Check("RP2 census in diagnostics (1/2)", diag.Contains("repair-partial") && diag.Contains("1/2 episodes archived"), diag);
+});
+
+Test("RP3 repeated repair is idempotent and never counts already-correct indicators as repaired", () =>
+{
+    var (env, series, season, ep, added, eps, data) = ContainerEnv("rp3");
+    ep.Name = "E1"; // stale: the stubbed episode lost its indicators after construction
+    var r1 = env.Svc.RepairIndicators();
+    Check("RP3 stale episode repaired once", r1.Repaired == 1 && ep.Name.EndsWith(" [Archived]"), $"repaired={r1.Repaired} name={ep.Name}");
+    var r2 = env.Svc.RepairIndicators(); // the second pass changes nothing
+    Check("RP3 second pass repairs nothing", r2.Repaired == 0 && r2.Partial == 0, $"repaired={r2.Repaired} partial={r2.Partial}");
+    Check("RP3 series stays marked", series.Name.EndsWith(" [Archived]"), series.Name);
+});
+
+Test("RP4 repair resolves a missing SeriesId through the parent chain", () =>
+{
+    var (env, series, season, ep, added, eps, data) = ContainerEnv("rp4", setup: list => list[0].SeriesId = Guid.Empty);
+    var r = env.Svc.RepairIndicators();
+    Check("RP4 series healed via parent chain", series.Name.EndsWith(" [Archived]"), series.Name);
+    Check("RP4 no unresolved", r.Unresolved == 0, "unresolved=" + r.Unresolved);
+});
+
+Test("RP5 repair with an extra empty season: marked series keeps its indicators", () =>
+{
+    var (env, series, season, ep, added, eps, data) = ContainerEnv("rp5");
+    var season2 = new FakeSeason { Id = Guid.NewGuid(), ParentId = series.Id, SeriesId = series.Id };
+    added?.Invoke(null, new ItemChangeEventArgs { Item = season2 }); // add-walk: series still qualifies -> keeps
+    var r = env.Svc.RepairIndicators();
+    Check("RP5 series still marked after repair", series.Name.EndsWith(" [Archived]"), series.Name);
+    Check("RP5 no false partial for the empty season (not registry-owned)", r.Unresolved == 0, "unresolved=" + r.Unresolved);
+});
+
+Test("RP6 repair respects the badge setting (markers applied, no badge work, no crash)", () =>
+{
+    var (env, series, season, ep, added, eps, data) = ContainerEnv("rp6", cfg: c => c.BadgeEnabled = false);
+    var r = env.Svc.RepairIndicators();
+    Check("RP6 markers still applied", series.Name.EndsWith(" [Archived]"), series.Name);
+    Check("RP6 ran clean", r.Unresolved == 0, "unresolved=" + r.Unresolved);
+});
+
+Test("RP7 repair strips only plugin-claimed indicators - a user tag survives", () =>
+{
+    var (env, series, season, ep, added, eps, data) = ContainerEnv("rp7");
+    series.Tags = (series.Tags ?? Array.Empty<string>()).Concat(new[] { "UserTag" }).ToArray();
+    var ep2 = new FakeEpisode { Id = Guid.NewGuid(), Name = "E2", ParentId = season.Id, SeriesId = series.Id, IndexNumber = 2 };
+    eps.Add(ep2); // now partially archived -> the strip path runs
+    var r = env.Svc.RepairIndicators();
+    Check("RP7 user tag preserved", series.Tags.Contains("UserTag"), string.Join(",", series.Tags ?? Array.Empty<string>()));
+    Check("RP7 plugin tag removed with the strip", !(series.Tags ?? Array.Empty<string>()).Contains(StubService.ArchiveTag), string.Join(",", series.Tags ?? Array.Empty<string>()));
+    Check("RP7 suffix removed", !series.Name.Contains("[Archived]"), series.Name);
+});
+
+Test("RP8 repair re-marks a stubbed movie leaf that lost its indicators", () =>
+{
+    var data = Path.Combine(tmpRoot, "rp8-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = Path.Combine(data, "M.mkv");
+    WriteStub(pth, "opRP8"); // a real plugin stub at the recorded path - Reconcile keeps it stubbed
+    var mv = MovieFile(pth, "M");
+    var reg = new StubRegistry(data);
+    PutEntry(reg, mv.Id.ToString(), pth, "stubbed", "opRP8");
+    var env = MakeEnv(item: mv, data: data, reg: reg);
+    mv.Name = "M"; // indicators lost AFTER construction (the startup Reconcile re-marks otherwise)
+    var r = env.Svc.RepairIndicators();
+    Check("RP8 movie re-marked", mv.Name.EndsWith(" [Archived]"), mv.Name);
+    Check("RP8 counted as repaired", r.Repaired >= 1, "repaired=" + r.Repaired);
+});
+
+Test("H20 repair dashboard wiring: button, API post, text rendering, admin endpoint", () =>
+{
+    string html = FindConfigPage();
+    Check("H20 page found", html != null);
+    html ??= "";
+    Check("H20 button present", html.Contains("id=\"AodRepairBtn\""));
+    Check("H20 posts to RepairIndicators", html.Contains("ArchiveOnDelete/RepairIndicators"));
+    var s = html.IndexOf("Manual indicator repair", StringComparison.Ordinal);
+    var e2 = html.IndexOf("aodPrefill();", s, StringComparison.Ordinal);
+    Check("H20 result rendered as text, never HTML", s > 0 && e2 > s && !html.Substring(s, e2 - s).Contains("innerHTML"), "s=" + s + " e=" + e2);
+    var mi = typeof(StubController).GetMethod("RepairIndicators");
+    Check("H20 controller endpoint is POST", mi != null && mi.GetCustomAttributes(typeof(Microsoft.AspNetCore.Mvc.HttpPostAttribute), false).Length == 1);
 });
 
 Console.WriteLine($"=== {pass} passed, {fail} failed ===");

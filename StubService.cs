@@ -1834,28 +1834,7 @@ public class StubService
     /// image repoint sticks like every other startup pass.</summary>
     private void SelfHealContainers()
     {
-        var ids = new HashSet<string>();
-        foreach (var e in _registry.Snapshot())
-        {
-            if (e.State != "stubbed") continue;
-            var ep = GetItemById(e.ItemId) as Episode;
-            if (ep == null) continue;
-            if (ep.SeriesId != Guid.Empty) ids.Add(ep.SeriesId.ToString());
-            if (ep.ParentId != Guid.Empty)
-            {
-                ids.Add(ep.ParentId.ToString());
-                // SeriesId missing on the episode row: fall back through the
-                // episode -> season -> series parent chain so the SERIES still gets
-                // healed (a season-only recompute would leave the series unmarked).
-                // GetItemById is a primary-key lookup - no enumeration per episode.
-                if (ep.SeriesId == Guid.Empty)
-                {
-                    var parent = GetItemById(ep.ParentId.ToString());
-                    if (parent is Series s) ids.Add(s.Id.ToString());
-                    else if (parent is Season sea && sea.SeriesId != Guid.Empty) ids.Add(sea.SeriesId.ToString());
-                }
-            }
-        }
+        var ids = CollectArchivedContainerIds();
         var checkedCount = ids.Count;
         var marked = 0;
         var skipped = 0;
@@ -1873,6 +1852,130 @@ public class StubService
             if (RecomputeContainer(c)) marked++;
         }
         DiagnosticsLog.Record("selfheal-summary", "Startup self-heal - " + checkedCount + " containers checked, " + marked + " marked, " + skipped + " skipped");
+    }
+
+    /// <summary>Container ids (series + seasons) that own at least one stubbed registry
+    /// entry, resolved through each episode's SeriesId AND parent chain - the fallback
+    /// covers rows with an empty SeriesId so the SERIES still gets healed (a season-only
+    /// recompute would leave it unmarked). GetItemById is a primary-key lookup: no
+    /// enumeration per episode, dedup via the set. Shared by the startup self-heal and
+    /// the manual repair pass.</summary>
+    private HashSet<string> CollectArchivedContainerIds()
+    {
+        var ids = new HashSet<string>();
+        foreach (var e in _registry.Snapshot())
+        {
+            if (e.State != "stubbed") continue;
+            var ep = GetItemById(e.ItemId) as Episode;
+            if (ep == null) continue;
+            if (ep.SeriesId != Guid.Empty) ids.Add(ep.SeriesId.ToString());
+            if (ep.ParentId != Guid.Empty)
+            {
+                ids.Add(ep.ParentId.ToString());
+                if (ep.SeriesId == Guid.Empty)
+                {
+                    var parent = GetItemById(ep.ParentId.ToString());
+                    if (parent is Series s) ids.Add(s.Id.ToString());
+                    else if (parent is Season sea && sea.SeriesId != Guid.Empty) ids.Add(sea.SeriesId.ToString());
+                }
+            }
+        }
+        return ids;
+    }
+
+    /// <summary>Episode census of one container for the repair diagnostics: physical
+    /// episodes, how many are archived, and how many virtual placeholders were excluded
+    /// (same eligibility rule as ContainerFullyArchived). Ordinals/counts only - never
+    /// titles or ids.</summary>
+    private (int Total, int Archived, int Virtual) ArchiveCensus(BaseItem container)
+    {
+        try
+        {
+            var q = new InternalItemsQuery { Recursive = true, IncludeItemTypes = new[] { BaseItemKind.Episode }, AncestorIds = new[] { container.Id } };
+            var eps = _library.GetItemList(q);
+            if (eps == null) return (0, 0, 0);
+            var total = 0; var archived = 0; var virt = 0;
+            foreach (var ep in eps.OfType<Episode>())
+            {
+                if (ep.IsVirtualItem) { virt++; continue; }
+                total++;
+                var ent = _registry.FindByItem(ep.Id.ToString());
+                if (ent != null && ent.State == "stubbed") archived++;
+            }
+            return (total, archived, virt);
+        }
+        catch { return (0, 0, 0); }
+    }
+
+    private int _repairInFlight;
+
+    /// <summary>Manual, strictly COSMETIC repair pass (dashboard button; admin-only via
+    /// the controller gate): re-derives the plugin-owned indicators (suffix / notice /
+    /// tag / poster badge) for every container and archived leaf the registry can still
+    /// resolve, and strips stale plugin-owned indicators where the existing ownership
+    /// checks allow. Settings (badge on/off) and ownership protections apply exactly as
+    /// everywhere else; archives from earlier plugin versions resolve through the same
+    /// registry. NEVER touches media or stubs, registry lifecycle states, providers,
+    /// watch history, or a forced metadata refresh. Overlap-guarded: a concurrent second
+    /// call is refused, not queued. Honest counts: a container counts as repaired only
+    /// when ApplyMarkers/StripMarkers actually changed something.</summary>
+    public (int Checked, int Repaired, int Partial, int Unresolved, string Message) RepairIndicators()
+    {
+        if (System.Threading.Interlocked.CompareExchange(ref _repairInFlight, 1, 0) != 0)
+            return (0, 0, 0, 0, "a repair pass is already running");
+        try
+        {
+            var checkedN = 0; var repaired = 0; var partial = 0; var unresolved = 0; var n = 0;
+            // containers first (series + seasons owning stubbed episodes)
+            foreach (var id in CollectArchivedContainerIds())
+            {
+                checkedN++; n++;
+                var c = GetItemById(id);
+                if (c == null)
+                {
+                    unresolved++;
+                    DiagnosticsLog.Record("repair-lookup-failed", "Repair: container #" + n + " parent lookup failed - skipped");
+                    continue;
+                }
+                if (ContainerFullyArchived(c))
+                {
+                    if (ApplyMarkers(c)) repaired++;
+                    if (Cfg.BadgeEnabled) ApplyBadgeContainerGated(c);
+                }
+                else if (ContainerLooksMarked(c))
+                {
+                    if (StripMarkers(c)) repaired++; // stale plugin-owned indicators; ownership-checked
+                }
+                else
+                {
+                    partial++;
+                    var (total, archived, virt) = ArchiveCensus(c);
+                    DiagnosticsLog.Record("repair-partial", "Repair: container #" + n + " - " + archived + "/" + total + " episodes archived" + (virt > 0 ? " (+" + virt + " virtual excluded)" : "") + " - not fully archived");
+                }
+            }
+            // archived leaves (movies / episodes / other video) with a registry entry
+            foreach (var e in _registry.Snapshot())
+            {
+                checkedN++; n++;
+                var item = GetItemById(e.ItemId);
+                if (item == null)
+                {
+                    unresolved++;
+                    DiagnosticsLog.Record("repair-lookup-failed", "Repair: item #" + n + " lookup failed - skipped");
+                    continue;
+                }
+                if (e.State == "stubbed")
+                {
+                    if (ApplyMarkers(item)) repaired++;
+                    if (Cfg.BadgeEnabled) ApplyBadgeGated(item);
+                }
+                else if (StripMarkers(item)) repaired++; // stale plugin-owned indicators; ownership-checked
+            }
+            var msg = "Checked " + checkedN + " item(s) - " + repaired + " repaired, " + partial + " partially archived, " + unresolved + " unresolved";
+            DiagnosticsLog.Record("repair-summary", "Manual repair - " + msg);
+            return (checkedN, repaired, partial, unresolved, msg);
+        }
+        finally { System.Threading.Interlocked.Exchange(ref _repairInFlight, 0); }
     }
 
     public PluginConfiguration Cfg => Plugin.Config;

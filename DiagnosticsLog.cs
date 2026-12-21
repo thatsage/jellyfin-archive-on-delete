@@ -34,7 +34,7 @@ public static class DiagnosticsLog
     private static Func<DateTime> _utcNow = () => DateTime.UtcNow;
 
     /// <summary>Test seam: pin the clock (null restores the default).</summary>
-    public static void SetClockForTests(Func<DateTime> clock) { lock (_lock) _utcNow = clock; }
+    public static void SetClockForTests(Func<DateTime> clock) { lock (_lock) _utcNow = clock ?? (() => DateTime.UtcNow); }
 
     private static DateTime UtcNow => _utcNow();
 

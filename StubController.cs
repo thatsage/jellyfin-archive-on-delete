@@ -147,6 +147,16 @@ public class StubController : ControllerBase
         return Ok(new { ok = true });
     }
 
+    /// <summary>Manual, strictly cosmetic indicator repair (admin-only by the class
+    /// gate): re-derives plugin-owned markers/badges and strips stale ones. Honest
+    /// outcome counts for the dashboard summary.</summary>
+    [HttpPost("RepairIndicators")]
+    public ActionResult<object> RepairIndicators()
+    {
+        var r = _svc.RepairIndicators();
+        return Ok(new { ok = true, @checked = r.Checked, repaired = r.Repaired, partial = r.Partial, unresolved = r.Unresolved, message = r.Message });
+    }
+
     private static string SafeVersion(System.Reflection.Assembly a)
     {
         try { return a.GetName().Version?.ToString(2) ?? "unknown"; }

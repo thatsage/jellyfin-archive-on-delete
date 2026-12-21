@@ -126,6 +126,13 @@
                 <p style="opacity:.8">Titles no longer on disk - purged (a second delete, or Purge) or found missing - stay listed here so you can re-request them. A pending re-request restores by itself once the file arrives.</p>
                 <div id="aod-tombstones"></div>
                 <hr/>
+                <h2>Repair indicators</h2>
+                <p style="opacity:.8">Re-checks the archive markers and badges of archived titles and fully archived shows (strictly cosmetic - nothing is deleted, re-requested or re-scanned). Repairs plugin-owned suffixes, notices, tags and poster badges; stale ones are removed only where the plugin can prove ownership.</p>
+                <div style="margin:8px 0">
+                    <button is="emby-button" type="button" id="AodRepairBtn" style="padding:6px 14px;border-radius:6px;border:1px solid rgba(128,128,128,.5);background:rgba(128,128,128,.15);cursor:pointer">Repair archive indicators</button>
+                    <span id="aod-repair-msg" style="margin-left:10px;opacity:.8"></span>
+                </div>
+                <hr/>
                 <h2>Diagnostics</h2>
                 <p style="opacity:.8">In-memory troubleshooting aid for support reports: the last 100 events of the last 24 hours, cleared on restart. Predefined event descriptions and numbers only - never titles, paths, usernames or identifiers. No telemetry, no files, no background jobs.</p>
                 <div style="margin:8px 0">
@@ -434,6 +441,22 @@
                     fetch(API + 'ArchiveOnDelete/Diagnostics/Clear', { method: 'POST', headers: aodHdr(true) })
                         .then(function (r) { aodDiagMsg(r.ok ? 'Cleared.' : 'Clear failed (' + r.status + ').'); aodLoadDiags(); })
                         .catch(function () { aodDiagMsg('Clear failed - could not reach the server.'); });
+                });
+            })();
+            // ---- Manual indicator repair (strictly cosmetic; server-side ownership + eligibility checks) ----
+            (function () {
+                var b = document.getElementById('AodRepairBtn');
+                if (!b) return;
+                var msgEl = document.getElementById('aod-repair-msg');
+                b.addEventListener('click', function () {
+                    if (msgEl) msgEl.textContent = 'Repairing...';
+                    fetch(API + 'ArchiveOnDelete/RepairIndicators', { method: 'POST', headers: aodHdr(true) })
+                        .then(function (r) { return r.json().catch(function () { return null; }).then(function (j) { return { ok: r.ok, status: r.status, j: j }; }); })
+                        .then(function (res) {
+                            if (!msgEl) return;
+                            msgEl.textContent = res.ok && res.j && res.j.message ? res.j.message : ('Repair failed (HTTP ' + res.status + ').');
+                        })
+                        .catch(function () { if (msgEl) msgEl.textContent = 'Repair failed - could not reach the server.'; });
                 });
             })();
             aodPrefill();
