@@ -794,14 +794,17 @@ public class StubService
             if (!File.Exists(item.Path)) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - replacement file vanished", entry.Title); return false; }
             if (StubFormat.Inspect(item.Path).Kind != StubFormat.Kind.NotStub) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - replacement is not a definitely real file", entry.Title); return false; }
 
-            var pfs = ArchiveFileProbe.Probe(live.Path);
-            if (pfs == ArchiveFileState.Uncertain) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - recorded-path storage uncertain", entry.Title); return false; } // unreachable storage - fail closed
-            var insp = pfs == ArchiveFileState.Exists ? StubFormat.Inspect(live.Path) : null;
             // LookupItem distinguishes DEFINITE ABSENCE (oldItem null, guard/gaps below are
             // then exact) from LOOKUP FAILURE (the item says nothing - defer, remove nothing;
             // a failed lookup must never be read as "no stale entry").
+            // The lookup runs BEFORE the recorded path is probed: it is the slow, re-entrant
+            // step, and verifying first would leave a check-to-delete window in which a
+            // restoration could plant a REAL file at the recorded path (FF21).
             var (oldItem, oldItemLookupFailed) = LookupItem(live.ItemId);
             if (oldItemLookupFailed) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - old-item lookup failed, deferred (nothing removed)", entry.Title); DiagnosticsLog.Record("fulfilment-lookup-failed", "Fulfilment deferred - old-item lookup failed, nothing removed"); return false; }
+            var pfs = ArchiveFileProbe.Probe(live.Path);
+            if (pfs == ArchiveFileState.Uncertain) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - recorded-path storage uncertain", entry.Title); return false; } // unreachable storage - fail closed
+            var insp = pfs == ArchiveFileState.Exists ? StubFormat.Inspect(live.Path) : null;
             // Grouped multi-version items share a presentation key: a sibling version is
             // not an independent replacement - never guess between them. Exception: when the
             // recorded path holds THIS plugin's verified stub (header OpId present on both
@@ -823,8 +826,11 @@ public class StubService
             if (pfs == ArchiveFileState.Exists)
             {
                 if (insp.Kind != StubFormat.Kind.Confirmed && insp.Kind != StubFormat.Kind.Legacy) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - recorded path holds {Kind}, not a plugin stub", entry.Title, insp.Kind); return false; } // real file / ambiguous / unknown: not this flow's case
-                if (string.IsNullOrEmpty(live.OpId) || string.IsNullOrEmpty(insp.OpId) || !string.Equals(live.OpId, insp.OpId, StringComparison.Ordinal)) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - stub ownership not proven (matching non-empty OpId required)", entry.Title); DiagnosticsLog.Record("fulfilment-ownership-unproven", "Fulfilment skipped - stub ownership not proven"); return false; } // not provably our stub - fail closed
                 // Stub present alongside an independent replacement: remove ONLY the verified plugin stub.
+                // Re-verify ownership IMMEDIATELY before the delete (FF21): a fresh probe +
+                // header inspection + OpId match shrinks the check-to-delete window to the
+                // two file reads - a file planted between verification and deletion is never removed.
+                if (!StubStillVerified(live)) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - stub ownership not proven at delete time (matching non-empty OpId required)", entry.Title); DiagnosticsLog.Record("fulfilment-ownership-unproven", "Fulfilment skipped - stub ownership not proven"); return false; } // not provably our stub - fail closed
                 try { File.Delete(live.Path); }
                 catch (Exception ex)
                 {
@@ -863,6 +869,19 @@ public class StubService
             return true;
         }
         finally { System.Threading.Monitor.Exit(lk); }
+    }
+
+    /// <summary>Final ownership gate immediately before stub deletion (FF21): the recorded
+    /// path must STILL hold this record's verified plugin stub - fresh probe + header
+    /// inspection + matching non-empty OpId. Shrinks the check-to-delete window to the
+    /// unavoidable minimum; a file planted mid-flow is never removed.</summary>
+    private bool StubStillVerified(StubEntry live)
+    {
+        if (ArchiveFileProbe.Probe(live.Path) != ArchiveFileState.Exists) return false;
+        var insp = StubFormat.Inspect(live.Path);
+        return (insp.Kind == StubFormat.Kind.Confirmed || insp.Kind == StubFormat.Kind.Legacy)
+            && !string.IsNullOrEmpty(live.OpId) && !string.IsNullOrEmpty(insp.OpId)
+            && string.Equals(live.OpId, insp.OpId, StringComparison.Ordinal);
     }
 
     /// <summary>Retire a fulfilled record: badge stash cleanup, registry removal, honest
@@ -1876,7 +1895,13 @@ public class StubService
                 {
                     var parent = GetItemById(ep.ParentId.ToString());
                     if (parent is Series s) ids.Add(s.Id.ToString());
-                    else if (parent is Season sea && sea.SeriesId != Guid.Empty) ids.Add(sea.SeriesId.ToString());
+                    else if (parent is Season sea)
+                    {
+                        if (sea.SeriesId != Guid.Empty) ids.Add(sea.SeriesId.ToString());
+                        // FF18c/RP4b: episode AND season rows both lack a SeriesId -
+                        // the grandparent IS the show whenever it resolves to one.
+                        else if (sea.ParentId != Guid.Empty && GetItemById(sea.ParentId.ToString()) is Series s2) ids.Add(s2.Id.ToString());
+                    }
                 }
             }
         }

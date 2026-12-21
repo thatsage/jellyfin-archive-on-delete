@@ -7796,6 +7796,33 @@ Test("FF16 old-item lookup failure defers fulfilment - nothing removed, record k
         "records=" + env.Reg.Snapshot().Count + " deletes=" + deletes.Count);
 });
 
+Test("FF21 real media planted at the recorded path DURING the old-item lookup is never deleted (check-to-delete race)", () =>
+{
+    // The lookup is the slow, re-entrant step: verification must happen AFTER it, and the
+    // delete re-verifies ownership - a REAL file planted mid-lookup survives and nothing
+    // is retired (reproduced against 5f7f069: the stub was verified pre-lookup, then the
+    // planted 589,428-byte file was deleted on the stale evidence).
+    bool plant = false;
+    string opath = null;
+    var (env, added, _, deletes, oldPath, oldItem, data) = FulfilEnv("ff21", onGetItemById: () =>
+    {
+        if (plant) BigFile(opath, 589428); // replace the verified stub with real media mid-lookup
+    });
+    opath = oldPath;
+    Check("FF21 archived", env.Svc.StubItemCore(oldItem).ok);
+    Check("FF21 stub file in place", File.Exists(oldPath) && StubFormat.Inspect(oldPath).IsConfirmedStub);
+    var rep = Replacement(data, "Independent.mkv");
+    plant = true; // arm the race window: the lookup that follows now sees the swap
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    plant = false;
+    Check("FF21 planted real file survives", File.Exists(oldPath) && new FileInfo(oldPath).Length == 589428 && !StubFormat.Inspect(oldPath).IsConfirmedStub,
+        "len=" + (File.Exists(oldPath) ? new FileInfo(oldPath).Length : -1));
+    Check("FF21 no destructive cleanup", deletes.Count == 0, "deletes=" + deletes.Count);
+    Check("FF21 record kept stubbed (not retired)", env.Reg.Snapshot().Count == 1 && env.Reg.Snapshot()[0].State == "stubbed",
+        string.Join(",", env.Reg.Snapshot().Select(x => x.State + ":" + x.Title)));
+    Check("FF21 replacement untouched", File.Exists(rep.Path) && new FileInfo(rep.Path).Length == 500000);
+});
+
 // ================= v1.3.0 final round: container-indicator upgrade regressions =================
 // The reported v1.2.1 bug: a fully archived show shows the ARCHIVED season poster but the
 // SERIES carries no indicators. Shared fixture: series -> season -> one stubbed episode,
@@ -7813,7 +7840,7 @@ bool UnderANC(Guid a, BaseItem e, FakeSeason season, FakeSeries series)
 }
 
 (Env Env, FakeSeries Series, FakeSeason Season, FakeEpisode Ep, EventHandler<ItemChangeEventArgs> Added, List<FakeEpisode> Eps, string Data)
-ContainerEnv(string tag, Action<List<FakeEpisode>> setup = null, Action<PluginConfiguration> cfg = null)
+ContainerEnv(string tag, Action<List<FakeEpisode>> setup = null, Action<PluginConfiguration> cfg = null, Action<FakeSeason> setupSeason = null)
 {
     var data = Path.Combine(tmpRoot, tag + "-" + Guid.NewGuid().ToString("N"));
     Directory.CreateDirectory(data);
@@ -7823,6 +7850,7 @@ ContainerEnv(string tag, Action<List<FakeEpisode>> setup = null, Action<PluginCo
     WriteStub(ep.Path, "op" + tag);
     var eps = new List<FakeEpisode> { ep };
     setup?.Invoke(eps);
+    setupSeason?.Invoke(season);
     EventHandler<ItemChangeEventArgs> added = null;
     var reg = new StubRegistry(data);
     reg.Put(new StubEntry { ItemId = ep.Id.ToString(), Title = "E1", Path = ep.Path, State = "stubbed", OpId = "op" + tag, Kind = "episode", StubbedAt = DateTime.UtcNow.ToString("o") });
@@ -7856,6 +7884,15 @@ Test("FF18b self-heal: the normal SeriesId path is unchanged", () =>
     var (env, series, season, ep, _, _, _) = ContainerEnv("ff18b");
     Check("FF18b season marked", season.Name.EndsWith(" [Archived]"), season.Name);
     Check("FF18b series marked", series.Name.EndsWith(" [Archived]"), series.Name);
+});
+
+Test("FF18c self-heal: episode AND season both lack a SeriesId - the season's parent still resolves the series", () =>
+{
+    var (env, series, season, ep, _, _, _) = ContainerEnv("ff18c",
+        setup: eps => eps[0].SeriesId = Guid.Empty,
+        setupSeason: s => s.SeriesId = Guid.Empty);
+    Check("FF18c season marked", season.Name.EndsWith(" [Archived]"), season.Name);
+    Check("FF18c series marked via the season's parent", series.Name.EndsWith(" [Archived]"), series.Name);
 });
 
 Test("FF19 add-walk: an empty season keeps a fully archived series marked; a real unarchived episode strips it", () =>
@@ -8011,6 +8048,16 @@ Test("RP4 repair resolves a missing SeriesId through the parent chain", () =>
     var r = env.Svc.RepairIndicators();
     Check("RP4 series healed via parent chain", series.Name.EndsWith(" [Archived]"), series.Name);
     Check("RP4 no unresolved", r.Unresolved == 0, "unresolved=" + r.Unresolved);
+});
+
+Test("RP4b repair: episode AND season both lack a SeriesId - heal via the season's parent", () =>
+{
+    var (env, series, season, ep, added, eps, data) = ContainerEnv("rp4b",
+        setup: list => list[0].SeriesId = Guid.Empty,
+        setupSeason: s => s.SeriesId = Guid.Empty);
+    var r = env.Svc.RepairIndicators();
+    Check("RP4b series healed via the season's parent", series.Name.EndsWith(" [Archived]"), series.Name);
+    Check("RP4b no unresolved", r.Unresolved == 0, "unresolved=" + r.Unresolved);
 });
 
 Test("RP5 repair with an extra empty season: marked series keeps its indicators", () =>
