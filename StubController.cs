@@ -126,4 +126,30 @@ public class StubController : ControllerBase
         seerr
         });
     }
+
+    /// <summary>Support diagnostics: in-memory ring buffer (max 100 events / 24 h, cleared
+    /// on restart). Privacy-bounded by construction - predefined event codes and safe
+    /// numeric values only, never titles, paths, identifiers, credentials or raw errors.
+    /// Admin-only like everything else in this controller.</summary>
+    [HttpGet("Diagnostics")]
+    public ActionResult<object> Diagnostics()
+        => Ok(new
+        {
+            plugin = typeof(Plugin).Assembly.GetName().Version?.ToString(3) ?? "unknown",
+            jellyfin = SafeVersion(typeof(MediaBrowser.Controller.Library.ILibraryManager).Assembly),
+            events = DiagnosticsLog.Snapshot()
+        });
+
+    [HttpPost("Diagnostics/Clear")]
+    public ActionResult<object> DiagnosticsClear()
+    {
+        DiagnosticsLog.Clear();
+        return Ok(new { ok = true });
+    }
+
+    private static string SafeVersion(System.Reflection.Assembly a)
+    {
+        try { return a.GetName().Version?.ToString(2) ?? "unknown"; }
+        catch { return "unknown"; }
+    }
 }

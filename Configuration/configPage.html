@@ -125,6 +125,15 @@
                 <h2>Removed titles</h2>
                 <p style="opacity:.8">Titles no longer on disk - purged (a second delete, or Purge) or found missing - stay listed here so you can re-request them. A pending re-request restores by itself once the file arrives.</p>
                 <div id="aod-tombstones"></div>
+                <hr/>
+                <h2>Diagnostics</h2>
+                <p style="opacity:.8">In-memory troubleshooting aid for support reports: the last 100 events of the last 24 hours, cleared on restart. Predefined event descriptions and numbers only - never titles, paths, usernames or identifiers. No telemetry, no files, no background jobs.</p>
+                <div style="margin:8px 0">
+                    <button is="emby-button" type="button" id="AodDiagCopy" style="margin-right:8px;padding:6px 14px;border-radius:6px;border:1px solid rgba(128,128,128,.5);background:rgba(128,128,128,.15);cursor:pointer">Copy diagnostics</button>
+                    <button is="emby-button" type="button" id="AodDiagClear" style="padding:6px 14px;border-radius:6px;border:1px solid rgba(128,128,128,.5);background:rgba(128,128,128,.15);cursor:pointer">Clear</button>
+                    <span id="aod-diag-msg" style="margin-left:10px;opacity:.8"></span>
+                </div>
+                <div id="aod-diag" style="font-family:monospace;font-size:.9em;max-height:260px;overflow:auto;border:1px solid rgba(128,128,128,.35);border-radius:8px;padding:8px"></div>
             </div>
         </div>
         <script>
@@ -381,8 +390,55 @@
                     .then(function (res) { alert(res.msg); aodLoadLists(); })
                     .catch(function () { alert('Action failed'); });
             }
+            // ---- Diagnostics (in-memory, privacy-bounded; see DiagnosticsLog.cs) ----
+            function aodDiagMsg(text) { var el = document.getElementById('aod-diag-msg'); if (el) el.textContent = text || ''; }
+            function aodLoadDiags() {
+                fetch(API + 'ArchiveOnDelete/Diagnostics', { headers: aodHdr(false) })
+                    .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+                    .then(function (d) {
+                        var box = document.getElementById('aod-diag');
+                        if (!box) return;
+                        // textContent/DOM construction only - event data is never parsed as HTML
+                        box.textContent = '';
+                        var head = document.createElement('div');
+                        head.textContent = 'Plugin ' + ((d && d.plugin) || '?') + ' - Jellyfin ' + ((d && d.jellyfin) || '?');
+                        head.style.opacity = '.7';
+                        head.style.marginBottom = '6px';
+                        box.appendChild(head);
+                        var evs = (d && d.events) || [];
+                        if (!evs.length) { var p = document.createElement('i'); p.textContent = 'No events recorded yet.'; box.appendChild(p); return; }
+                        evs.forEach(function (e) {
+                            var line = document.createElement('div');
+                            line.textContent = e.Time + '  ' + e.Message + (e.Count > 1 ? ' (x' + e.Count + ')' : '');
+                            box.appendChild(line);
+                        });
+                    })
+                    .catch(function (err) { aodDiagMsg('Diagnostics could not be loaded' + (err && err.message ? ' (' + err.message + ')' : '') + '.'); });
+            }
+            function aodDiagCopy() {
+                var box = document.getElementById('aod-diag');
+                var text = box ? box.textContent : '';
+                function done(ok) { aodDiagMsg(ok ? 'Copied to clipboard.' : 'Copy failed - select the text above and copy manually.'); }
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                    navigator.clipboard.writeText(text).then(function () { done(true); }, function () { done(false); });
+                } else {
+                    try { var ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); document.body.removeChild(ta); done(true); }
+                    catch (e) { done(false); }
+                }
+            }
+            (function () {
+                var c = document.getElementById('AodDiagCopy');
+                if (c) c.addEventListener('click', aodDiagCopy);
+                var x = document.getElementById('AodDiagClear');
+                if (x) x.addEventListener('click', function () {
+                    fetch(API + 'ArchiveOnDelete/Diagnostics/Clear', { method: 'POST', headers: aodHdr(true) })
+                        .then(function (r) { aodDiagMsg(r.ok ? 'Cleared.' : 'Clear failed (' + r.status + ').'); aodLoadDiags(); })
+                        .catch(function () { aodDiagMsg('Clear failed - could not reach the server.'); });
+                });
+            })();
             aodPrefill();
             aodLoadLists();
+            aodLoadDiags();
         </script>
     </div>
 </body>

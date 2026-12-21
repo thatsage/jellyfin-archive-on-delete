@@ -269,7 +269,7 @@ public class StubRegistry
                 File.Move(tmp, RegistryPath, true);
                 return true;
             }
-            catch { return false; }
+            catch { DiagnosticsLog.Record("registry-save-failed", "Registry persistence failed - changes are in memory only and will be retried"); return false; }
         }
     }
 }

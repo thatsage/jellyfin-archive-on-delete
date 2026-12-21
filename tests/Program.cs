@@ -7796,6 +7796,173 @@ Test("FF16 old-item lookup failure defers fulfilment - nothing removed, record k
         "records=" + env.Reg.Snapshot().Count + " deletes=" + deletes.Count);
 });
 
+// ================= v1.3.0 final round: container-indicator upgrade regressions =================
+// The reported v1.2.1 bug: a fully archived show shows the ARCHIVED season poster but the
+// SERIES carries no indicators. Shared fixture: series -> season -> one stubbed episode,
+// query-aware episode list (AncestorIds honoured), ItemAdded capture. setup() mutates the
+// episode list BEFORE the service constructor runs (self-heal sees it).
+bool UnderANC(Guid a, BaseItem e, FakeSeason season, FakeSeries series)
+{
+    var p = e.ParentId;
+    for (var i = 0; i < 4 && p != Guid.Empty; i++)
+    {
+        if (p == a) return true;
+        p = p == season.Id ? season.ParentId : (p == series.Id ? Guid.Empty : Guid.Empty);
+    }
+    return false;
+}
+
+(Env Env, FakeSeries Series, FakeSeason Season, FakeEpisode Ep, EventHandler<ItemChangeEventArgs> Added, List<FakeEpisode> Eps, string Data)
+ContainerEnv(string tag, Action<List<FakeEpisode>> setup = null)
+{
+    var data = Path.Combine(tmpRoot, tag + "-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var series = new FakeSeries { Id = Guid.NewGuid(), Name = "Show" + tag };
+    var season = new FakeSeason { Id = Guid.NewGuid(), ParentId = series.Id, SeriesId = series.Id };
+    var ep = new FakeEpisode { Id = Guid.NewGuid(), Name = "E1", ParentId = season.Id, SeriesId = series.Id, IndexNumber = 1, ParentIndexNumber = 1, Path = Path.Combine(data, "S01E01.mkv") };
+    WriteStub(ep.Path, "op" + tag);
+    var eps = new List<FakeEpisode> { ep };
+    setup?.Invoke(eps);
+    EventHandler<ItemChangeEventArgs> added = null;
+    var reg = new StubRegistry(data);
+    reg.Put(new StubEntry { ItemId = ep.Id.ToString(), Title = "E1", Path = ep.Path, State = "stubbed", OpId = "op" + tag, Kind = "episode", StubbedAt = DateTime.UtcNow.ToString("o") });
+    reg.Save();
+    var env = MakeEnv(data: data, reg: reg, libOverride: (m, a) =>
+    {
+        if (m.Name == "add_ItemAdded") { added = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList")
+        {
+            var q = a[0] as MediaBrowser.Controller.Entities.InternalItemsQuery;
+            var anc = q?.AncestorIds;
+            var hasAnc = anc != null && anc.Any();
+            return eps.Cast<BaseItem>().Where(e => !hasAnc || anc.Any(x => UnderANC(x, e, season, series))).ToList();
+        }
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == ep.Id ? (BaseItem)ep : g == season.Id ? season : g == series.Id ? series : null) : null;
+        return null;
+    });
+    return (env, series, season, ep, added, eps, data);
+}
+
+Test("FF18 self-heal: episode with an EMPTY SeriesId still heals the series via the parent chain", () =>
+{
+    var (env, series, season, ep, _, _, _) = ContainerEnv("ff18", setup: eps => eps[0].SeriesId = Guid.Empty);
+    Check("FF18 season marked", season.Name.EndsWith(" [Archived]"), season.Name);
+    Check("FF18 series marked via parent-chain fallback", series.Name.EndsWith(" [Archived]"), series.Name);
+});
+
+Test("FF18b self-heal: the normal SeriesId path is unchanged", () =>
+{
+    var (env, series, season, ep, _, _, _) = ContainerEnv("ff18b");
+    Check("FF18b season marked", season.Name.EndsWith(" [Archived]"), season.Name);
+    Check("FF18b series marked", series.Name.EndsWith(" [Archived]"), series.Name);
+});
+
+Test("FF19 add-walk: an empty season keeps a fully archived series marked; a real unarchived episode strips it", () =>
+{
+    var (env, series, season, ep, added, eps, data) = ContainerEnv("ff19");
+    Check("FF19 series marked at startup", series.Name.EndsWith(" [Archived]"), series.Name);
+    var season2 = new FakeSeason { Id = Guid.NewGuid(), ParentId = series.Id, SeriesId = series.Id };
+    added?.Invoke(null, new ItemChangeEventArgs { Item = season2 });
+    Check("FF19 empty season added -> series KEEPS its indicators", series.Name.EndsWith(" [Archived]"), series.Name);
+    var ep2 = new FakeEpisode { Id = Guid.NewGuid(), Name = "E2", ParentId = season.Id, SeriesId = series.Id, IndexNumber = 2, ParentIndexNumber = 1, Path = Path.Combine(data, "S01E02.mkv") };
+    BigFile(ep2.Path, 1000);
+    eps.Add(ep2);
+    added?.Invoke(null, new ItemChangeEventArgs { Item = ep2 });
+    Check("FF19 real unarchived episode -> series indicators stripped", !series.Name.Contains("[Archived]"), series.Name);
+    Check("FF19 season indicators stripped too", !season.Name.Contains("[Archived]"), season.Name);
+});
+
+Test("FF20 virtual (missing-episode) placeholders never block full-series classification; real unarchived episodes do", () =>
+{
+    // A virtual placeholder (Jellyfin's IsVirtualItem - pathless missing-episode stub) sits
+    // under the series FROM THE START: the series must still heal as fully archived.
+    var (env, series, season, ep, added, eps, data) = ContainerEnv("ff20", setup: list =>
+    {
+        var last = list[0];
+        list.Add(new FakeEpisode { Id = Guid.NewGuid(), Name = "Missing", ParentId = last.ParentId, SeriesId = last.SeriesId, IndexNumber = 99, IsVirtualItem = true });
+    });
+    Check("FF20 virtual placeholder does not block - series marked", series.Name.EndsWith(" [Archived]"), series.Name);
+    Check("FF20 season marked too", season.Name.EndsWith(" [Archived]"), season.Name);
+    // A REAL unarchived episode must still strip.
+    var ep2 = new FakeEpisode { Id = Guid.NewGuid(), Name = "E2", ParentId = season.Id, SeriesId = series.Id, IndexNumber = 2, ParentIndexNumber = 1, Path = Path.Combine(data, "S01E02.mkv") };
+    BigFile(ep2.Path, 1000);
+    eps.Add(ep2);
+    added?.Invoke(null, new ItemChangeEventArgs { Item = ep2 });
+    Check("FF20 real unarchived episode strips the series", !series.Name.Contains("[Archived]"), series.Name);
+});
+
+// ================= diagnostics ring buffer =================
+
+Test("DG1 diagnostics: capacity, flood-merge, expiry, clear, concurrency, privacy shape", () =>
+{
+    DiagnosticsLog.Clear();
+    DiagnosticsLog.SetClockForTests(() => new DateTime(2026, 12, 21, 10, 0, 0, DateTimeKind.Utc));
+    try
+    {
+        // flood-merge: same code inside the window is ONE entry with a counter
+        DiagnosticsLog.Record("t-a", "first");
+        DiagnosticsLog.Record("t-a", "first");
+        DiagnosticsLog.Record("t-a", "first");
+        var snap = DiagnosticsLog.Snapshot();
+        Check("DG1 same code merges with a counter", snap.Count == 1 && snap[0].Count == 3, "count=" + snap.Count + (snap.Count > 0 ? " n=" + snap[0].Count : ""));
+        // capacity: 150 distinct codes -> at most 100 kept, oldest evicted
+        for (var i = 0; i < 150; i++) DiagnosticsLog.Record("t-" + i, "m" + i);
+        snap = DiagnosticsLog.Snapshot();
+        Check("DG1 capacity bounded at 100", snap.Count == DiagnosticsLog.MaxEvents, "n=" + snap.Count);
+        Check("DG1 oldest evicted", snap[0].Code == "t-50" && snap[^1].Code == "t-149", snap.Count > 0 ? snap[0].Code + ".." + snap[^1].Code : "-");
+        // expiry: 24h+ later the buffer prunes
+        DiagnosticsLog.SetClockForTests(() => new DateTime(2026, 12, 22, 11, 0, 0, DateTimeKind.Utc));
+        DiagnosticsLog.Record("t-fresh", "new");
+        snap = DiagnosticsLog.Snapshot();
+        Check("DG1 24h expiry prunes", snap.Count == 1 && snap[0].Code == "t-fresh", "n=" + snap.Count);
+        // clear
+        DiagnosticsLog.Clear();
+        Check("DG1 clear empties", DiagnosticsLog.Snapshot().Count == 0);
+        // concurrency: no exceptions, bounded
+        string ex = null;
+        try { System.Threading.Tasks.Parallel.For(0, 4000, i => DiagnosticsLog.Record("t-c" + (i % 5), "m" + i)); }
+        catch (Exception cex) { ex = cex.Message; }
+        Check("DG1 concurrent recording is safe + bounded", ex == null && DiagnosticsLog.Snapshot().Count <= DiagnosticsLog.MaxEvents, ex);
+        // privacy SHAPE: only the four predefined fields exist; representative messages carry
+        // numbers only - no titles, paths or identifiers can enter through the API surface.
+        var props = typeof(DiagnosticsLog.Entry).GetProperties(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance).Select(p => p.Name).OrderBy(x => x).ToArray();
+        Check("DG1 entry shape is fixed (Time/Code/Message/Count)", string.Join(",", props) == "Code,Count,Message,Time", string.Join(",", props));
+        DiagnosticsLog.Clear();
+        DiagnosticsLog.Record("selfheal-summary", "Startup self-heal - 12 containers checked, 9 marked, 3 skipped");
+        DiagnosticsLog.Record("radarr-unmonitor-failed", "Radarr unmonitor failed - HTTP 503 - archive itself succeeded");
+        var msgs = string.Join("|", DiagnosticsLog.Snapshot().Select(e => e.Message));
+        Check("DG1 messages carry only fixed text + numbers", !msgs.Contains('\\') && !msgs.Contains('/') && !msgs.Contains('"') && msgs.Contains("12 containers"), msgs);
+    }
+    finally { DiagnosticsLog.SetClockForTests(null); DiagnosticsLog.Clear(); }
+});
+
+Test("DG2 diagnostics API is admin-only with the documented endpoints", () =>
+{
+    var auth = typeof(StubController).GetCustomAttributes(typeof(Microsoft.AspNetCore.Authorization.AuthorizeAttribute), false)
+        .Cast<Microsoft.AspNetCore.Authorization.AuthorizeAttribute>().FirstOrDefault();
+    Check("DG2 controller is Administrator-only", auth != null && (auth.Roles ?? "").Contains("Administrator"), auth?.Roles);
+    var get = typeof(StubController).GetMethod("Diagnostics");
+    var clr = typeof(StubController).GetMethod("DiagnosticsClear");
+    Check("DG2 Diagnostics + Clear endpoints exist", get != null && clr != null);
+    Check("DG2 GET route", get != null && get.GetCustomAttributes(typeof(Microsoft.AspNetCore.Mvc.HttpGetAttribute), false).Length == 1);
+    Check("DG2 clear is POST", clr != null && clr.GetCustomAttributes(typeof(Microsoft.AspNetCore.Mvc.HttpPostAttribute), false).Length == 1);
+});
+
+Test("H19 diagnostics dashboard: bounded copy/clear UI, text rendering only (no HTML injection)", () =>
+{
+    string html = FindConfigPage();
+    Check("H19 page found", html != null);
+    html ??= "";
+    Check("H19 copy + clear buttons", html.Contains("id=\"AodDiagCopy\"") && html.Contains("id=\"AodDiagClear\""));
+    Check("H19 loads on open", html.Contains("aodLoadDiags();"));
+    var diAt = html.IndexOf("function aodLoadDiags", StringComparison.Ordinal);
+    var dcAt = html.IndexOf("function aodDiagCopy", StringComparison.Ordinal);
+    Check("H19 events rendered as text, never HTML", diAt > 0 && dcAt > diAt && html.Contains("box.textContent = ''") && html.Contains("line.textContent =") && !html.Substring(diAt, dcAt - diAt).Contains("innerHTML"), "diAt=" + diAt + " dcAt=" + dcAt);
+    Check("H19 clear posts to the API", html.Contains("ArchiveOnDelete/Diagnostics/Clear"));
+    Check("H19 retention stated on the page", html.Contains("last 100 events") && html.Contains("cleared on restart"));
+});
+
 Console.WriteLine($"=== {pass} passed, {fail} failed ===");
 if (failures.Count > 0) Console.WriteLine("failed: " + string.Join(" | ", failures));
 return fail == 0 ? 0 : 1;

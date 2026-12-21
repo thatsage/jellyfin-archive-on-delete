@@ -536,17 +536,20 @@ public class StubService
                 try { TryFulfillFromItem(item); }
                 catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: fulfilment check on item-added skipped"); }
                 // Brand-new title, no archive history - but a new episode/season under a
-                // marked container breaks its fully-archived status: recompute ancestors.
+                // marked container can break its fully-archived status: recompute
+                // ancestors. addWalk: a marked container that STILL qualifies (e.g. an
+                // empty season added under a fully archived show) keeps its indicators;
+                // a real unarchived episode still strips them.
                 if (item is Episode or Season)
                 {
-                    try { RecomputeAncestors(item, false); } // a new item can never COMPLETE a container - strip-only walk
+                    try { RecomputeAncestors(item, false, addWalk: true); }
                     catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: container ancestor recompute after item-added skipped"); }
                 }
                 return;
             }
             TryDetectRestore(item, entry);
         }
-        catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: restore detection on item-added skipped"); }
+        catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: restore detection on item-added skipped"); DiagnosticsLog.Record("restore-detection-failed", "Restore detection on item-added failed - will retry on the next event"); }
     }
 
     /// <summary>Single-entry restore detection for Jellyfin's own item events (a library
@@ -798,7 +801,7 @@ public class StubService
             // then exact) from LOOKUP FAILURE (the item says nothing - defer, remove nothing;
             // a failed lookup must never be read as "no stale entry").
             var (oldItem, oldItemLookupFailed) = LookupItem(live.ItemId);
-            if (oldItemLookupFailed) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - old-item lookup failed, deferred (nothing removed)", entry.Title); return false; }
+            if (oldItemLookupFailed) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - old-item lookup failed, deferred (nothing removed)", entry.Title); DiagnosticsLog.Record("fulfilment-lookup-failed", "Fulfilment deferred - old-item lookup failed, nothing removed"); return false; }
             // Grouped multi-version items share a presentation key: a sibling version is
             // not an independent replacement - never guess between them. Exception: when the
             // recorded path holds THIS plugin's verified stub (header OpId present on both
@@ -815,12 +818,12 @@ public class StubService
                 && string.Equals(live.OpId, insp.OpId, StringComparison.Ordinal);
             if (oldItem != null && !verifiedStub && !string.IsNullOrEmpty(oldItem.PresentationUniqueKey)
                 && string.Equals(oldItem.PresentationUniqueKey, item.PresentationUniqueKey, StringComparison.OrdinalIgnoreCase))
-            { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - presentation-key sibling (grouped multi-version), skipped", entry.Title); return false; }
+            { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - presentation-key sibling (grouped multi-version), skipped", entry.Title); DiagnosticsLog.Record("fulfilment-ambiguous-sibling", "Fulfilment skipped - grouped multi-version sibling, ambiguous"); return false; }
 
             if (pfs == ArchiveFileState.Exists)
             {
                 if (insp.Kind != StubFormat.Kind.Confirmed && insp.Kind != StubFormat.Kind.Legacy) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - recorded path holds {Kind}, not a plugin stub", entry.Title, insp.Kind); return false; } // real file / ambiguous / unknown: not this flow's case
-                if (string.IsNullOrEmpty(live.OpId) || string.IsNullOrEmpty(insp.OpId) || !string.Equals(live.OpId, insp.OpId, StringComparison.Ordinal)) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - stub ownership not proven (matching non-empty OpId required)", entry.Title); return false; } // not provably our stub - fail closed
+                if (string.IsNullOrEmpty(live.OpId) || string.IsNullOrEmpty(insp.OpId) || !string.Equals(live.OpId, insp.OpId, StringComparison.Ordinal)) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - stub ownership not proven (matching non-empty OpId required)", entry.Title); DiagnosticsLog.Record("fulfilment-ownership-unproven", "Fulfilment skipped - stub ownership not proven"); return false; } // not provably our stub - fail closed
                 // Stub present alongside an independent replacement: remove ONLY the verified plugin stub.
                 try { File.Delete(live.Path); }
                 catch (Exception ex)
@@ -972,10 +975,10 @@ public class StubService
             var origPath = alreadyBadged ? StubBadge.OrigPath(df, id, ii.Type.ToString()) : ii.Path;
             if (alreadyBadged && !File.Exists(origPath)) continue; // nothing to rebuild from - leave as it is
             byte[] bytes;
-            try { bytes = File.ReadAllBytes(origPath); } catch { continue; }
+            try { bytes = File.ReadAllBytes(origPath); } catch { DiagnosticsLog.Record("badge-image-unreadable", "Badge application failed - image unavailable"); continue; }
             var jpeg = StubBadge.LooksJpeg(bytes);
             byte[] badged;
-            try { badged = StubBadge.Composite(bytes); } catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: badge composite failed for {Path} (cosmetic)", ii.Path); continue; }
+            try { badged = StubBadge.Composite(bytes); } catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: badge composite failed for {Path} (cosmetic)", ii.Path); DiagnosticsLog.Record("badge-composite-failed", "Badge composite failed - image left unchanged"); continue; }
             if (alreadyBadged)
             {
                 if (File.Exists(ii.Path))
@@ -1222,13 +1225,20 @@ public class StubService
             var count = 0;
             foreach (var ep in eps.OfType<Episode>())
             {
+                // Jellyfin mints pathless PLACEHOLDER episodes for missing/unaired ones
+                // (BaseItem.IsVirtualItem - its own queries filter them the same way:
+                // NextUp, user views, search). A placeholder is not a physical episode
+                // and must never block full-archive classification. Uncertain file
+                // evidence is NOT virtual: only the repository's own flag counts,
+                // never a missing/unreadable file.
+                if (ep.IsVirtualItem) continue;
                 count++;
                 var ent = _registry.FindByItem(ep.Id.ToString());
                 if (ent == null || ent.State != "stubbed") return false;
             }
             return count > 0; // an empty container is never "fully archived"
         }
-        catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: container episode lookup failed for {Id} - treated as not fully archived", container.Id); return false; }
+        catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: container episode lookup failed for {Id} - treated as not fully archived", container.Id); DiagnosticsLog.Record("container-lookup-failed", "Container episode lookup failed - treated as not fully archived"); return false; }
     }
 
     /// <summary>Recompute one container's derived indicators: FULLY archived -> apply the
@@ -1237,24 +1247,34 @@ public class StubService
     /// no-op. Driven by the existing Jellyfin events only - no scheduled task.
     /// allowApply=false (ancestor walks from a STRIP or an ITEM-ADD) can never complete a
     /// container, so it skips the episode query entirely for containers that look unmarked
-    /// - a plain library scan of an unarchived TV library costs no queries per event.</summary>
-    private void RecomputeContainer(BaseItem container, bool allowApply = true)
+    /// - a plain library scan of an unarchived TV library costs no queries per event.
+    /// addWalk=true (ITEM-ADD walks): a marked container that STILL fully qualifies keeps
+    /// its indicators - only a genuine loss of qualification strips (an empty season
+    /// added under a fully archived show changes nothing; a real unarchived episode
+    /// still strips). Returns true when the container ends up marked/kept.</summary>
+    private bool RecomputeContainer(BaseItem container, bool allowApply = true, bool addWalk = false)
     {
-        if (!IsArchiveContainer(container)) return;
+        if (!IsArchiveContainer(container)) return false;
         if (allowApply && ContainerFullyArchived(container))
         {
             ApplyMarkers(container);
-            if (!Cfg.BadgeEnabled) return;
+            if (!Cfg.BadgeEnabled) return true;
             var id = container.Id.ToString();
-            if (_badgeLastApply.TryGetValue(id, out var last) && (DateTime.UtcNow - last).TotalSeconds < 5) return;
+            if (_badgeLastApply.TryGetValue(id, out var last) && (DateTime.UtcNow - last).TotalSeconds < 5) return true;
             var df = BadgeDataFolder();
-            if (string.IsNullOrEmpty(df)) return;
-            if (!(container.ImageInfos ?? Array.Empty<ItemImageInfo>()).Any(x => IsBadgeableImage(x) && File.Exists(x.Path))) return;
+            if (string.IsNullOrEmpty(df)) return true;
+            if (!(container.ImageInfos ?? Array.Empty<ItemImageInfo>()).Any(x => IsBadgeableImage(x) && File.Exists(x.Path)))
+            {
+                DiagnosticsLog.Record("badge-skipped-no-image", "Badge application skipped - no badgeable image available");
+                return true;
+            }
             ApplyBadgeContainerGated(container);
-            return;
+            return true;
         }
-        if (!allowApply && !ContainerLooksMarked(container)) return; // nothing marked -> nothing to strip, no episode query
+        if (!allowApply && !ContainerLooksMarked(container)) return false; // nothing marked -> nothing to strip, no episode query
+        if (addWalk && ContainerFullyArchived(container)) return true; // ADD walk: still fully qualified -> keep the indicators
         StripMarkers(container);
+        return false;
     }
 
     /// <summary>Cheap in-memory check: did the plugin mark this container at all? Guards
@@ -1273,8 +1293,9 @@ public class StubService
 
     /// <summary>Walk up from a leaf and recompute every Series/Season ancestor (bounded:
     /// episode -&gt; season -&gt; series; a broken/unresolvable chain fails open - the
-    /// container indicators are cosmetic and the next event/pass corrects them).</summary>
-    private void RecomputeAncestors(BaseItem item, bool allowApply = true)
+    /// container indicators are cosmetic and the next event/pass corrects them).
+    /// addWalk is passed through to the container recompute (see RecomputeContainer).</summary>
+    private void RecomputeAncestors(BaseItem item, bool allowApply = true, bool addWalk = false)
     {
         var cur = item;
         for (var i = 0; cur != null && i < 6; i++)
@@ -1284,7 +1305,7 @@ public class StubService
             try { parent = _library.GetItemById(cur.ParentId); }
             catch { return; }
             if (parent == null) break;
-            if (IsArchiveContainer(parent)) RecomputeContainer(parent, allowApply);
+            if (IsArchiveContainer(parent)) RecomputeContainer(parent, allowApply, addWalk);
             cur = parent;
         }
     }
@@ -1802,7 +1823,7 @@ public class StubService
         try { if (configurationManager != null) configurationManager.ConfigurationUpdated += OnConfigUpdatedResweep; }
         catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: could not subscribe to ConfigurationUpdated - notice corrections stay event/restart-driven"); }
         try { Reconcile(); } catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: startup reconciliation failed"); }
-        try { SelfHealContainers(); } catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: startup container self-heal failed"); }
+        try { SelfHealContainers(); } catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: startup container self-heal failed"); DiagnosticsLog.Record("selfheal-failed", "Startup container self-heal failed - indicators may be stale until the next event"); }
     }
 
     /// <summary>Startup self-heal: containers (series/season) carry no registry entry, so
@@ -1820,13 +1841,38 @@ public class StubService
             var ep = GetItemById(e.ItemId) as Episode;
             if (ep == null) continue;
             if (ep.SeriesId != Guid.Empty) ids.Add(ep.SeriesId.ToString());
-            if (ep.ParentId != Guid.Empty) ids.Add(ep.ParentId.ToString());
+            if (ep.ParentId != Guid.Empty)
+            {
+                ids.Add(ep.ParentId.ToString());
+                // SeriesId missing on the episode row: fall back through the
+                // episode -> season -> series parent chain so the SERIES still gets
+                // healed (a season-only recompute would leave the series unmarked).
+                // GetItemById is a primary-key lookup - no enumeration per episode.
+                if (ep.SeriesId == Guid.Empty)
+                {
+                    var parent = GetItemById(ep.ParentId.ToString());
+                    if (parent is Series s) ids.Add(s.Id.ToString());
+                    else if (parent is Season sea && sea.SeriesId != Guid.Empty) ids.Add(sea.SeriesId.ToString());
+                }
+            }
         }
+        var checkedCount = ids.Count;
+        var marked = 0;
+        var skipped = 0;
+        var n = 0;
         foreach (var id in ids)
         {
+            n++;
             var c = GetItemById(id);
-            if (c != null) RecomputeContainer(c);
+            if (c == null)
+            {
+                skipped++;
+                DiagnosticsLog.Record("selfheal-parent-missing", "Self-heal: container #" + n + " parent lookup failed - skipped");
+                continue;
+            }
+            if (RecomputeContainer(c)) marked++;
         }
+        DiagnosticsLog.Record("selfheal-summary", "Startup self-heal - " + checkedCount + " containers checked, " + marked + " marked, " + skipped + " skipped");
     }
 
     public PluginConfiguration Cfg => Plugin.Config;
@@ -3706,7 +3752,7 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
                 if (Cfg.UnmonitorOnStub)
                 {
                     var rerr = UpdateRadarrMonitored(entry, false, rid);
-                    if (rerr != null) _log.LogWarning("Archive on Delete: Radarr unmonitor failed for {Title}: {Err} (archive itself succeeded)", entry.Title, rerr);
+                    if (rerr != null) { _log.LogWarning("Archive on Delete: Radarr unmonitor failed for {Title}: {Err} (archive itself succeeded)", entry.Title, rerr); DiagnosticsLog.Record("radarr-unmonitor-failed", "Radarr unmonitor failed" + HttpCodeSuffix(rerr) + " - archive itself succeeded"); }
                 }
             }
             AdviseSeerrIfEnabled(entry, item);
@@ -3742,7 +3788,7 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
             else if (eidStr != null && Cfg.UnmonitorOnStub)
             {
                 var uerr = UpdateSonarrMonitored(entry, false, eidStr, false);
-                if (uerr != null) _log.LogWarning("Archive on Delete: Sonarr unmonitor failed for {Title}: {Err} (archive itself succeeded)", entry.Title, uerr);
+                if (uerr != null) { _log.LogWarning("Archive on Delete: Sonarr unmonitor failed for {Title}: {Err} (archive itself succeeded)", entry.Title, uerr); DiagnosticsLog.Record("sonarr-unmonitor-failed", "Sonarr unmonitor failed" + HttpCodeSuffix(uerr) + " - archive itself succeeded"); }
             }
         }
         // video: no provider concept - local archive state + manual restore note.
@@ -3754,6 +3800,15 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
         // direct repository lookup - never enumerates the library for a known id
         try { return _library.GetItemById(gid); }
         catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: item lookup failed"); return null; }
+    }
+
+    /// <summary>Safe diagnostics suffix for a provider error string: ONLY the HTTP status
+    /// code is extracted (never the message - it can carry titles/URLs). Empty when no
+    /// 4xx/5xx code is present.</summary>
+    private static string HttpCodeSuffix(string err)
+    {
+        var m = System.Text.RegularExpressions.Regex.Match(err ?? "", @"\b([45]\d{2})\b");
+        return m.Success ? " - HTTP " + m.Value : "";
     }
 
     /// <summary>Item lookup that distinguishes DEFINITELY ABSENT from LOOKUP FAILED:
