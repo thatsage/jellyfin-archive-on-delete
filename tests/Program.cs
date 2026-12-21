@@ -3723,6 +3723,128 @@ Test("S9 replaced-but-not-persisted stays honest: batch says persistence pending
     Check("S9 single-item core: ok + persist-pending marker + stub on disk", ok && StubService.IsPersistPending(msg) && StubFormat.Inspect(mv.Path).IsConfirmedStub, msg);
 });
 
+// ================= finding 5: missing stub is not restoration; indicators preserved =================
+Test("MS1 repair preserves archive indicators for missing-stub entries (not restoration)", () =>
+{
+    var data = Path.Combine(tmpRoot, "ms1-" + Guid.NewGuid().ToString("N"));
+    var item = MovieFile(BigFile(Path.Combine(data, "M.mkv"), 400000));
+    var env = MakeEnv(item: item, data: data, persistResult: true);
+    var (ok, msg) = env.Svc.StubItemCoreForUser(item, env.User.Id.ToString());
+    Check("MS1 setup archived", ok && StubFormat.Inspect(item.Path).IsConfirmedStub, msg);
+    // simulate missing stub file: entry becomes missing, markers still on item
+    env.Reg.Mutate(item.Id.ToString(), e => e.State = "missing");
+    env.Reg.Save();
+    item.Name = "T [Archived]"; // ensure markers present
+    if (item.Tags == null || !item.Tags.Any(t => string.Equals(t, "Archived", StringComparison.OrdinalIgnoreCase)))
+        item.Tags = (item.Tags ?? Array.Empty<string>()).Concat(new[] { "Archived" }).ToArray();
+    var r = env.Svc.RepairIndicators();
+    Check("MS1 markers preserved for missing entry", item.Name.EndsWith(" [Archived]") && (item.Tags ?? Array.Empty<string>()).Any(t => string.Equals(t, "Archived", StringComparison.OrdinalIgnoreCase)), item.Name + " tags=" + string.Join(",", item.Tags ?? Array.Empty<string>()));
+    // verified restoration clears markers
+    env.Reg.Mutate(item.Id.ToString(), e => e.State = "restored");
+    env.Reg.Save();
+    var r2 = env.Svc.RepairIndicators();
+    Check("MS1 restored entry gets markers stripped", !item.Name.EndsWith(" [Archived]"), item.Name);
+});
+// ================= finding 3: failed metadata persist must not record TagAdded ownership =================
+Test("RP10 failed metadata persist must not record TagAdded ownership", () =>
+{
+    var data = Path.Combine(tmpRoot, "rp10-" + Guid.NewGuid().ToString("N"));
+    var item = MovieFile(BigFile(Path.Combine(data, "M.mkv"), 400000));
+    var env = MakeEnv(item: item, data: data, persistResult: true);
+    env.Svc.StubItemCoreForUser(item, env.User.Id.ToString());
+    // simulate: tag missing in metadata and ownership not yet recorded
+    item.Tags = Array.Empty<string>();
+    env.Reg.Mutate(item.Id.ToString(), e => e.TagAdded = false);
+    env.Reg.Save();
+    // ApplyMarkers runs but metadata persist fails
+    TestStubService.PersistPinned = false;
+    env.Svc.RepairIndicators(); // calls ApplyMarkers on stubbed leaf
+    var ent = env.Reg.FindByItem(item.Id.ToString());
+    Check("RP10 TagAdded not recorded when persist failed", ent != null && !ent.TagAdded, ent == null ? "null" : "TagAdded=" + ent.TagAdded);
+    // user later adds their own Archived tag; restore/strip must not remove it
+    TestStubService.PersistPinned = true;
+    item.Tags = new[] { "Archived" };
+    env.Reg.Mutate(item.Id.ToString(), e => { e.State = "restored"; e.ApplyPending = false; e.MarkersPending = false; });
+    env.Reg.Save();
+    env.Svc.RepairIndicators(); // restored entry -> StripMarkers
+    Check("RP10 user-authored Archived tag preserved after restore/strip", item.Tags != null && item.Tags.Any(t => string.Equals(t, "Archived", StringComparison.OrdinalIgnoreCase)), item.Tags == null ? "null" : string.Join(",", item.Tags));
+});
+// ================= finding 2: container strip persist failure retains sidecar/claims for retry =================
+Test("CONT12 failed strip persist retains container sidecar and retries (same session + restart)", () =>
+{
+    var data = Path.Combine(tmpRoot, "cont12-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var series = new FakeSeries(); series.Id = Guid.NewGuid(); series.Name = "Show"; series.Path = showDir;
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.ParentId = series.Id; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id; e1.SeriesId = series.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var children = new List<BaseItem> { e1 };
+    EventHandler<ItemChangeEventArgs> upd = null;
+    var env = MakeEnv(item: e1, data: data, persistResult: true, libOverride: (m, a) =>
+    {
+        if (m.Name == "add_ItemUpdated") { upd = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (object)new List<BaseItem> { series, season, e1 }.FirstOrDefault(x => x.Id == g) : null;
+        return null;
+    });
+    Check("CONT12 setup archived", env.Svc.StubItemCore(e1).ok && File.Exists(CTSidecar(data, season)) && File.Exists(CTSidecar(data, series)));
+    // restore episode but make metadata persist fail -> container strip must keep sidecar
+    BigFile(e1.Path);
+    TestStubService.PersistPinned = false;
+    upd?.Invoke(null, new ItemChangeEventArgs { Item = e1 });
+    Check("CONT12 sidecar retained after failed strip persist (restart proof)", File.Exists(CTSidecar(data, season)), "season sidecar missing");
+    // same-session retry: persist succeeds now, repair should clean up
+    TestStubService.PersistPinned = true;
+    env.Reg.Mutate(e1.Id.ToString(), e => e.State = "restored"); env.Reg.Save(); // ensure not fully archived
+    env.Svc.RepairIndicators();
+    Check("CONT12 same-session retry clears sidecar once persist succeeds", !File.Exists(CTSidecar(data, season)) && season.Name == "Season 1", "name=" + season.Name + " sidecar=" + File.Exists(CTSidecar(data, season)));
+    // restart case: fresh service sees sidecar on disk and strips DB-still-marked container
+    var data2 = Path.Combine(tmpRoot, "cont12r-" + Guid.NewGuid().ToString("N"));
+    var showDir2 = Path.Combine(data2, "Show"); Directory.CreateDirectory(showDir2);
+    var series2 = new FakeSeries(); series2.Id = Guid.NewGuid(); series2.Name = "Show [Archived]"; series2.Path = showDir2; series2.Overview = StubService.OverviewNotice; series2.Tags = new[] { StubService.ArchiveTag };
+    var season2 = new FakeSeason(); season2.Id = Guid.NewGuid(); season2.Name = "Season 1 [Archived]"; season2.ParentId = series2.Id; season2.Path = showDir2; season2.Overview = StubService.OverviewNotice; season2.Tags = new[] { StubService.ArchiveTag };
+    var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E1"; e2.ParentId = season2.Id; e2.SeriesId = series2.Id; e2.Path = BigFile(Path.Combine(showDir2, "S01E01.mkv"), 400000);
+    var children2 = new List<BaseItem> { e2 };
+    // sidecar proves plugin ownership
+    File.WriteAllText(CTSidecar(data2, season2), "name notice tag");
+    File.WriteAllText(CTSidecar(data2, series2), "name notice tag");
+    EventHandler<ItemChangeEventArgs> upd2 = null;
+    var env2 = MakeEnv(item: e2, data: data2, persistResult: true, libOverride: (m, a) =>
+    {
+        if (m.Name == "add_ItemUpdated") { upd2 = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+        if (m.Name == "GetVirtualFolders") return VFs(data2);
+        if (m.Name == "GetItemList") return children2;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (object)new List<BaseItem> { series2, season2, e2 }.FirstOrDefault(x => x.Id == g) : null;
+        return null;
+    });
+    upd2?.Invoke(null, new ItemChangeEventArgs { Item = season2 });
+    Check("CONT12 restart retry strips markers and removes sidecar", season2.Name == "Season 1" && !CTHasTag(season2) && !File.Exists(CTSidecar(data2, season2)), "name=" + season2.Name + " tagged=" + CTHasTag(season2) + " sidecar=" + File.Exists(CTSidecar(data2, season2)));
+});
+// ================= finding 1: initial registry-save failure rolls back in-memory state =================
+Test("RG1 initial registry save failure restores previous in-memory entry and retries without restart", () =>
+{
+    var data = Path.Combine(tmpRoot, "rg1-" + Guid.NewGuid().ToString("N"));
+    var item = MovieFile(BigFile(Path.Combine(data, "M", "M.mkv"), 400000));
+    var reg = new FailAfterSave(data) { FailFrom = int.MaxValue };
+    var env = MakeEnv(item: item, data: data, reg: reg);
+    var prev = new StubEntry { ItemId = item.Id.ToString(), Path = item.Path, State = "restored", Kind = "movie", Title = item.Name, StubbedAt = DateTime.UtcNow.AddDays(-2).ToString("o") };
+    reg.Put(prev); reg.Save();
+    reg.FailFrom = reg.SaveCalls + 1; // fail the next save (pre-swap intent)
+    var (ok, msg) = env.Svc.StubItemCoreForUser(item, env.User.Id.ToString());
+    Check("RG1 archive fails honestly", !ok && msg.Contains("Registry save failed"), msg);
+    Check("RG1 original media untouched", File.Exists(item.Path) && !StubFormat.Inspect(item.Path).IsConfirmedStub && new FileInfo(item.Path).Length == 400000);
+    var j = System.IO.Directory.GetFiles(data, "journal.json*").Where(n => !n.Contains(".corrupt-")).ToList();
+    var jEmpty = j.Count == 0 || j.All(p => (System.IO.File.ReadAllText(p).Trim() == "[]" || System.IO.File.ReadAllText(p).Trim().Length == 0));
+    Check("RG1 journal cleaned up", jEmpty, "journal files: " + string.Join(",", j.Select(System.IO.Path.GetFileName)));
+    var after = reg.FindByItem(item.Id.ToString());
+    Check("RG1 previous in-memory entry restored", after != null && after.State == "restored" && after.Title == item.Name, after == null ? "null" : after.State);
+    reg.FailFrom = int.MaxValue;
+    var (ok2, msg2) = env.Svc.StubItemCoreForUser(item, env.User.Id.ToString());
+    Check("RG1 immediate retry succeeds without restart", ok2 && StubFormat.Inspect(item.Path).IsConfirmedStub, msg2);
+    var after2 = reg.FindByItem(item.Id.ToString());
+    Check("RG1 retry committed stubbed entry", after2 != null && after2.State == "stubbed", after2 == null ? "null" : after2.State);
+});
 // ================= final checks: unarchive search+retry, ambiguity-safe reconcile, journal refusals =================
 Test("U1 unarchive presses the TARGETED Radarr search when configured", () =>
 {
