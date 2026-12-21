@@ -7401,8 +7401,10 @@ Test("FF1 stub captures the native-identity snapshot (provider ids, library root
 // manually. Returns the env plus the captured handlers and the DeleteItem call log.
 // onDeleted (optional) runs inside the fake DeleteItem - the hook for simulating Jellyfin's
 // synchronous inline ItemUpdated during deletion (FF14).
+// onGetItemById (optional) runs inside the fake GetItemById before the default resolution -
+// the hook for simulating a lookup failure (FF16).
 (Env env, EventHandler<ItemChangeEventArgs> added, EventHandler<ItemChangeEventArgs> upd, List<(BaseItem item, object opts)> deletes, string oldPath, FakeMovie oldItem, string data)
-FulfilEnv(string tag, Action<PluginConfiguration> cfg = null, Action<BaseItem> onDeleted = null)
+FulfilEnv(string tag, Action<PluginConfiguration> cfg = null, Action<BaseItem> onDeleted = null, Action onGetItemById = null)
 {
     var data = Path.Combine(tmpRoot, tag + "-" + Guid.NewGuid().ToString("N"));
     var oldPath = BigFile(Path.Combine(data, "Old.mkv"), 400000);
@@ -7416,7 +7418,7 @@ FulfilEnv(string tag, Action<PluginConfiguration> cfg = null, Action<BaseItem> o
         if (m.Name == "add_ItemUpdated") { upd = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
         if (m.Name == "GetVirtualFolders") return VFs(data);
         if (m.Name == "GetItemList") return new List<BaseItem> { oldItem };
-        if (m.Name == "GetItemById") return a[0] is Guid g && g == oldItem.Id ? oldItem : null;
+        if (m.Name == "GetItemById") { onGetItemById?.Invoke(); return a[0] is Guid g && g == oldItem.Id ? oldItem : null; }
         if (m.Name == "DeleteItem") { deletes.Add(((BaseItem)a[0], a.Length > 1 ? a[1] : null)); onDeleted?.Invoke((BaseItem)a[0]); return null; }
         return null;
     });
@@ -7766,6 +7768,32 @@ Test("FF15 re-entry guard is cleared on every exit path - exception inside Delet
     added2?.Invoke(null, new ItemChangeEventArgs { Item = rep2 });
     Check("FF15b fulfilment works after earlier cycles", env2.Reg.Snapshot().Count == 0 && deletes2.Count == 1,
         "records=" + env2.Reg.Snapshot().Count + " deletes=" + deletes2.Count);
+});
+
+Test("FF16 old-item lookup failure defers fulfilment - nothing removed, record kept; retry after repair fulfils", () =>
+{
+    // A failed lookup says NOTHING about the stale entry - it must never be read as
+    // "absent" (which would skip the sibling guard and the entry-only delete) nor be
+    // retried into deletion. Fulfilment defers; the record and the stub survive intact.
+    bool failLookup = false;
+    var (env, added, _, deletes, oldPath, oldItem, data) = FulfilEnv("ff16", onGetItemById: () =>
+    {
+        if (failLookup) throw new InvalidOperationException("simulated lookup failure");
+    });
+    Check("FF16 archived", env.Svc.StubItemCore(oldItem).ok);
+    var stubLen = new FileInfo(oldPath).Length; // the stub replaced the real file
+    failLookup = true;
+    var rep = Replacement(data, "FailLookup.mkv");
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    Check("FF16 lookup failure defers - record kept stubbed",
+        env.Reg.Snapshot().Count == 1 && env.Reg.Snapshot()[0].State == "stubbed",
+        string.Join(",", env.Reg.Snapshot().Select(x => x.State + ":" + x.Title)));
+    Check("FF16 nothing removed on failure", deletes.Count == 0 && File.Exists(oldPath) && new FileInfo(oldPath).Length == stubLen,
+        "deletes=" + deletes.Count);
+    failLookup = false;
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    Check("FF16 retry after repair fulfils", env.Reg.Snapshot().Count == 0 && deletes.Count == 1,
+        "records=" + env.Reg.Snapshot().Count + " deletes=" + deletes.Count);
 });
 
 Console.WriteLine($"=== {pass} passed, {fail} failed ===");

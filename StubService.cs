@@ -794,7 +794,11 @@ public class StubService
             var pfs = ArchiveFileProbe.Probe(live.Path);
             if (pfs == ArchiveFileState.Uncertain) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - recorded-path storage uncertain", entry.Title); return false; } // unreachable storage - fail closed
             var insp = pfs == ArchiveFileState.Exists ? StubFormat.Inspect(live.Path) : null;
-            var oldItem = GetItemById(live.ItemId);
+            // LookupItem distinguishes DEFINITE ABSENCE (oldItem null, guard/gaps below are
+            // then exact) from LOOKUP FAILURE (the item says nothing - defer, remove nothing;
+            // a failed lookup must never be read as "no stale entry").
+            var (oldItem, oldItemLookupFailed) = LookupItem(live.ItemId);
+            if (oldItemLookupFailed) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - old-item lookup failed, deferred (nothing removed)", entry.Title); return false; }
             // Grouped multi-version items share a presentation key: a sibling version is
             // not an independent replacement - never guess between them. Exception: when the
             // recorded path holds THIS plugin's verified stub (header OpId present on both
