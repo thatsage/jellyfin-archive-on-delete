@@ -221,9 +221,10 @@ public class StubService
             if (changed || (applyPending && !_applyInFlight.ContainsKey(id)))
             {
                 _applyInFlight.TryAdd(id, 0);
+                var persisted = true;
                 try
                 {
-                    var persisted = PersistItem(item);
+                    persisted = PersistItem(item);
                     if (persisted)
                     {
                         if (applyPending) { _registry.Mutate(id, x => x.ApplyPending = false); _registry.Save(); }
@@ -231,6 +232,10 @@ public class StubService
                     else if (ent != null && !applyPending) { _registry.Mutate(id, x => x.ApplyPending = true); _registry.Save(); }
                 }
                 finally { _applyInFlight.TryRemove(id, out _); }
+                // Honest reporting (secondary finding S2): a marker pass the repository did
+                // NOT confirm is not a completed repair - the deferred retry (ApplyPending)
+                // re-persists on the next event/pass. Never count an attempt as success.
+                if (!persisted) changed = false;
             }
             return changed;
         }
@@ -677,25 +682,35 @@ public class StubService
         catch { return ""; }
     }
 
-    /// <summary>Exact provider-id evidence: at least one shared key with an equal value,
-    /// and NO conflicting key (a key present on both sides with different values is a
-    /// different title - never a match). An empty snapshot never matches.</summary>
+    /// <summary>Collection-membership keys (e.g. "TmdbCollection") are never identity:
+    /// two DIFFERENT movies in the same franchise share them (blocker B1). They can
+    /// neither confirm a match nor veto one.</summary>
+    private static bool IsCollectionKey(string key)
+        => key != null && key.EndsWith("collection", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Exact provider-id evidence: at least one shared NON-COLLECTION key with
+    /// an equal value, and NO conflicting key (a key present on both sides with different
+    /// values is a different title - never a match). An empty snapshot never matches.</summary>
     private static bool ProviderIdentityMatch(StubEntry e, BaseItem item)
     {
         if (e.IdentityProviderIds == null || e.IdentityProviderIds.Count == 0) return false;
         var cur = item.ProviderIds;
         foreach (var kv in e.IdentityProviderIds)
         {
+            if (IsCollectionKey(kv.Key)) continue;
             if (cur != null && cur.TryGetValue(kv.Key, out var v) && !string.Equals(v, kv.Value, StringComparison.Ordinal)) return false; // conflict
         }
-        return e.IdentityProviderIds.Any(kv => cur != null && cur.TryGetValue(kv.Key, out var v2) && string.Equals(v2, kv.Value, StringComparison.Ordinal));
+        return e.IdentityProviderIds.Any(kv => !IsCollectionKey(kv.Key) && cur != null && cur.TryGetValue(kv.Key, out var v2) && string.Equals(v2, kv.Value, StringComparison.Ordinal));
     }
 
     private static bool ProviderConflict(IDictionary<string, string> snap, IDictionary<string, string> cur)
     {
         if (snap == null || cur == null) return false;
         foreach (var kv in snap)
+        {
+            if (IsCollectionKey(kv.Key)) continue; // collection membership is neither identity nor conflict (B1)
             if (cur.TryGetValue(kv.Key, out var v) && !string.Equals(v, kv.Value, StringComparison.Ordinal)) return true;
+        }
         return false;
     }
 
@@ -707,6 +722,12 @@ public class StubService
     /// caller, which alone pays for the config resolution).</summary>
     private static bool IdentityEvidence(StubEntry e, BaseItem item)
     {
+        // Media types never fulfil each other's records (blocker B2): a numeric provider
+        // id can collide ACROSS types (an episode's id equal to a movie's) - only the
+        // same kind may ever pair. Legacy records without a Kind keep prior behaviour.
+        var itemKind = item is Episode ? "episode" : item is Movie ? "movie" : item is Video ? "video" : null;
+        if (itemKind == null) return false;
+        if (!string.IsNullOrEmpty(e.Kind) && !string.Equals(e.Kind, itemKind, StringComparison.Ordinal)) return false;
         if (item is Episode ep)
         {
             if (string.IsNullOrEmpty(e.IdentitySeriesPuk)) return false;
@@ -779,6 +800,10 @@ public class StubService
         {
             var live = _registry.FindByItem(entry.ItemId); // reload under lock - never act through a stale snapshot
             if (live == null || !IsFulfillable(live.State)) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - record gone or state {State}", entry.Title, live?.State); return false; }
+            // Excluded paths are out of the plugin's scope: while the recorded stub's (or
+            // the replacement's) path is excluded, auto-fulfilment must not act - defer
+            // and keep everything (secondary finding S1).
+            if (IsExcluded(live.Path) || IsExcluded(item.Path ?? "")) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - path excluded, deferred (nothing removed)", entry.Title); return false; }
             if (string.IsNullOrEmpty(live.IdentityLibraryRoot)) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - no library identity", entry.Title); return false; }
             var root = LibraryRootOf(item);
             var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
@@ -822,6 +847,14 @@ public class StubService
             if (oldItem != null && !verifiedStub && !string.IsNullOrEmpty(oldItem.PresentationUniqueKey)
                 && string.Equals(oldItem.PresentationUniqueKey, item.PresentationUniqueKey, StringComparison.OrdinalIgnoreCase))
             { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - presentation-key sibling (grouped multi-version), skipped", entry.Title); DiagnosticsLog.Record("fulfilment-ambiguous-sibling", "Fulfilment skipped - grouped multi-version sibling, ambiguous"); return false; }
+
+            // The replacement's OWN evidence must be FRESH at cleanup time (blockers B3/B4):
+            // it was verified before the (slow) lookup, and the lookup is exactly the window
+            // in which a restoration can undo it (file vanishes) or replace it with another
+            // stub. Re-check existence + definitely-real right before anything destructive;
+            // defer and remove NOTHING otherwise.
+            if (!File.Exists(item.Path) || StubFormat.Inspect(item.Path).Kind != StubFormat.Kind.NotStub)
+            { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - replacement evidence stale at cleanup time, deferred (nothing removed)", entry.Title); DiagnosticsLog.Record("fulfilment-replacement-stale", "Fulfilment deferred - replacement no longer a definitely real file at cleanup time, nothing removed"); return false; }
 
             if (pfs == ArchiveFileState.Exists)
             {

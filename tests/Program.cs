@@ -7823,6 +7823,93 @@ Test("FF21 real media planted at the recorded path DURING the old-item lookup is
     Check("FF21 replacement untouched", File.Exists(rep.Path) && new FileInfo(rep.Path).Length == 500000);
 });
 
+Test("FF22 two movies sharing ONLY a TMDB collection id never fulfil each other (blocker B1)", () =>
+{
+    var (env, added, _, deletes, oldPath, oldItem, data) = FulfilEnv("ff22");
+    oldItem.ProviderIds = new Dictionary<string, string> { ["Tmdb"] = "77", ["TmdbCollection"] = "555" };
+    Check("FF22 archived", env.Svc.StubItemCore(oldItem).ok);
+    File.Delete(oldPath); // Case A: the stub is gone; a differently-named replacement arrives
+    var repB = Replacement(data, "Another Movie.mkv", tmdb: null);
+    repB.ProviderIds = new Dictionary<string, string> { ["TmdbCollection"] = "555" }; // a DIFFERENT movie, same collection only
+    added?.Invoke(null, new ItemChangeEventArgs { Item = repB });
+    Check("FF22 record kept stubbed", env.Reg.Snapshot().Count == 1 && env.Reg.Snapshot()[0].State == "stubbed",
+        string.Join(",", env.Reg.Snapshot().Select(x => x.State + ":" + x.Title)));
+    Check("FF22 no cleanup", deletes.Count == 0, "deletes=" + deletes.Count);
+    Check("FF22 replacement left alone", File.Exists(repB.Path) && new FileInfo(repB.Path).Length == 500000);
+});
+
+Test("FF23 a movie never fulfils an EPISODE's record on a colliding numeric provider id (blocker B2)", () =>
+{
+    var (env, added, _, deletes, oldPath, oldItem, data) = FulfilEnv("ff23");
+    Check("FF23 archived", env.Svc.StubItemCore(oldItem).ok);
+    // Re-type the record as an episode archive carrying the SAME numeric Tmdb id the
+    // movie replacement has (a cross-type numeric collision).
+    env.Reg.Mutate(oldItem.Id.ToString(), e => e.Kind = "episode");
+    env.Reg.Save();
+    var rep = Replacement(data, "Movie.mkv"); // Tmdb=77 - numerically collides with the episode record
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    Check("FF23 original stub survives", File.Exists(oldPath) && StubFormat.Inspect(oldPath).IsConfirmedStub);
+    Check("FF23 record kept stubbed", env.Reg.Snapshot().Count == 1 && env.Reg.Snapshot()[0].State == "stubbed",
+        string.Join(",", env.Reg.Snapshot().Select(x => x.State)));
+    Check("FF23 no cleanup", deletes.Count == 0, "deletes=" + deletes.Count);
+});
+
+Test("FF24 replacement vanishing DURING the lookup defers fulfilment - nothing removed, nothing retired (blocker B3)", () =>
+{
+    bool arm = false; string repPath = null;
+    var (env, added, _, deletes, oldPath, oldItem, data) = FulfilEnv("ff24", onGetItemById: () =>
+    {
+        if (arm && repPath != null) File.Delete(repPath); // the restoration is undone mid-lookup
+    });
+    Check("FF24 archived", env.Svc.StubItemCore(oldItem).ok);
+    File.Delete(oldPath);
+    var rep = Replacement(data, "Vanish.mkv");
+    repPath = rep.Path;
+    arm = true;
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    arm = false;
+    Check("FF24 record kept stubbed", env.Reg.Snapshot().Count == 1 && env.Reg.Snapshot()[0].State == "stubbed",
+        string.Join(",", env.Reg.Snapshot().Select(x => x.State)));
+    Check("FF24 no cleanup", deletes.Count == 0, "deletes=" + deletes.Count);
+});
+
+Test("FF25 replacement turning into another STUB during the lookup defers - the original archive survives (blocker B4)", () =>
+{
+    bool arm = false; string repPath = null;
+    var (env, added, _, deletes, oldPath, oldItem, data) = FulfilEnv("ff25", onGetItemById: () =>
+    {
+        if (arm && repPath != null) File.WriteAllBytes(repPath, StubFormat.Build("opFF25x", "body"));
+    });
+    Check("FF25 archived", env.Svc.StubItemCore(oldItem).ok);
+    Check("FF25 stub in place", File.Exists(oldPath) && StubFormat.Inspect(oldPath).IsConfirmedStub);
+    var rep = Replacement(data, "Turned.mkv");
+    repPath = rep.Path;
+    arm = true;
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    arm = false;
+    Check("FF25 original stub survives", File.Exists(oldPath) && StubFormat.Inspect(oldPath).IsConfirmedStub);
+    Check("FF25 record kept stubbed", env.Reg.Snapshot().Count == 1 && env.Reg.Snapshot()[0].State == "stubbed",
+        string.Join(",", env.Reg.Snapshot().Select(x => x.State)));
+    Check("FF25 no cleanup", deletes.Count == 0, "deletes=" + deletes.Count);
+});
+
+Test("FF26 auto-fulfilment defers while the path is EXCLUDED, resumes once it lifts (S1)", () =>
+{
+    var (env, added, _, deletes, oldPath, oldItem, data) = FulfilEnv("ff26");
+    Check("FF26 archived", env.Svc.StubItemCore(oldItem).ok);
+    env.Svc.Cfg.ExcludedPaths = data; // the path becomes excluded AFTER the archive
+    var rep = Replacement(data, "Excluded.mkv");
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    Check("FF26 original stub survives while excluded", File.Exists(oldPath) && StubFormat.Inspect(oldPath).IsConfirmedStub);
+    Check("FF26 record kept stubbed while excluded", env.Reg.Snapshot().Count == 1 && env.Reg.Snapshot()[0].State == "stubbed",
+        string.Join(",", env.Reg.Snapshot().Select(x => x.State)));
+    Check("FF26 no cleanup while excluded", deletes.Count == 0, "deletes=" + deletes.Count);
+    env.Svc.Cfg.ExcludedPaths = ""; // exclusion lifted -> the same event fulfils
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    Check("FF26 fulfils once the exclusion lifts", env.Reg.Snapshot().Count == 0 && deletes.Count == 1,
+        "records=" + env.Reg.Snapshot().Count + " deletes=" + deletes.Count);
+});
+
 // ================= v1.3.0 final round: container-indicator upgrade regressions =================
 // The reported v1.2.1 bug: a fully archived show shows the ARCHIVED season poster but the
 // SERIES carries no indicators. Shared fixture: series -> season -> one stubbed episode,
@@ -7974,6 +8061,22 @@ Test("DG1 diagnostics: capacity, flood-merge, expiry, clear, concurrency, privac
     finally { DiagnosticsLog.SetClockForTests(null); DiagnosticsLog.Clear(); }
 });
 
+Test("DG3 different failures under one code stay distinct inside the flood window (S3)", () =>
+{
+    DiagnosticsLog.Clear();
+    DiagnosticsLog.SetClockForTests(() => new DateTime(2026, 12, 21, 10, 0, 0, DateTimeKind.Utc));
+    try
+    {
+        DiagnosticsLog.Record("repair-partial", "Repair: container #1 - 1/2 episodes archived - not fully archived");
+        DiagnosticsLog.Record("repair-partial", "Repair: container #2 - parent lookup failed - skipped");
+        DiagnosticsLog.Record("repair-partial", "Repair: container #1 - 1/2 episodes archived - not fully archived");
+        var snap = DiagnosticsLog.Snapshot();
+        Check("DG3 distinct messages stay distinct", snap.Count == 2, "n=" + snap.Count + " | " + string.Join(" | ", snap.Select(e => e.Message)));
+        Check("DG3 identical messages still merge", snap.Sum(e => e.Count) == 3 && snap.Any(e => e.Count == 2), string.Join("|", snap.Select(e => e.Code + ":" + e.Count)));
+    }
+    finally { DiagnosticsLog.SetClockForTests(null); DiagnosticsLog.Clear(); }
+});
+
 Test("DG2 diagnostics API is admin-only with the documented endpoints", () =>
 {
     var auth = typeof(StubController).GetCustomAttributes(typeof(Microsoft.AspNetCore.Authorization.AuthorizeAttribute), false)
@@ -8106,6 +8209,22 @@ Test("RP8 repair re-marks a stubbed movie leaf that lost its indicators", () =>
     Check("RP8 counted as repaired", r.Repaired >= 1, "repaired=" + r.Repaired);
 });
 
+Test("RP9 repair never counts a pass whose metadata persist Jellyfin rejected (S2)", () =>
+{
+    var data = Path.Combine(tmpRoot, "rp9-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = Path.Combine(data, "M.mkv");
+    WriteStub(pth, "opRP9"); // a real plugin stub at the recorded path
+    var mv = MovieFile(pth, "M");
+    var reg = new StubRegistry(data);
+    PutEntry(reg, mv.Id.ToString(), pth, "stubbed", "opRP9");
+    var env = MakeEnv(item: mv, data: data, reg: reg, persistResult: false); // every persist is rejected
+    mv.Name = "M"; // indicators lost AFTER construction (the startup Reconcile re-marks otherwise)
+    var r = env.Svc.RepairIndicators();
+    Check("RP9 rejected persist is NOT counted as repaired", r.Repaired == 0, "repaired=" + r.Repaired);
+    Check("RP9 the attempt still ran in memory (deferred retry stands)", mv.Name.EndsWith(" [Archived]"), mv.Name);
+});
+
 Test("H20 repair dashboard wiring: button, API post, text rendering, admin endpoint", () =>
 {
     string html = FindConfigPage();
@@ -8164,6 +8283,11 @@ class Handler : DispatchProxy
     public Func<MethodInfo, object[], object> Fn;
     protected override object Invoke(MethodInfo targetMethod, object[] args) => Fn?.Invoke(targetMethod, args);
 }
+// PRODUCTION DEFAULT: metadata persistence succeeds. The real BaseItem
+// UpdateToRepositoryAsync needs Jellyfin's repository infrastructure and throws in this
+// harness - without the override every ApplyMarkers persist "failed" and RP1/RP3/RP8
+// counted attempts instead of confirmed repairs. Rejection scenarios opt in explicitly
+// (TestStubService persistResult:false overrides PersistItem itself).
 class FakeMovie : Movie
 {
     public bool CanDeleteResult = true;
@@ -8173,6 +8297,8 @@ class FakeMovie : Movie
         if (CanDeleteThrows) throw new InvalidOperationException("probe boom");
         return CanDeleteResult;
     }
+    public override System.Threading.Tasks.Task UpdateToRepositoryAsync(MediaBrowser.Controller.Library.ItemUpdateType updateType, System.Threading.CancellationToken cancellationToken)
+        => System.Threading.Tasks.Task.CompletedTask;
 }
 class FakeEpisode : Episode
 {
@@ -8183,16 +8309,22 @@ class FakeEpisode : Episode
         if (CanDeleteThrows) throw new InvalidOperationException("CanDelete probe boom");
         return CanDeleteResult;
     }
+    public override System.Threading.Tasks.Task UpdateToRepositoryAsync(MediaBrowser.Controller.Library.ItemUpdateType updateType, System.Threading.CancellationToken cancellationToken)
+        => System.Threading.Tasks.Task.CompletedTask;
 }
 class FakeSeries : Series
 {
     public bool CanDeleteResult = true;
     public override bool CanDelete(User user) => CanDeleteResult;
+    public override System.Threading.Tasks.Task UpdateToRepositoryAsync(MediaBrowser.Controller.Library.ItemUpdateType updateType, System.Threading.CancellationToken cancellationToken)
+        => System.Threading.Tasks.Task.CompletedTask;
 }
 class FakeSeason : Season
 {
     public bool CanDeleteResult = true;
     public override bool CanDelete(User user) => CanDeleteResult;
+    public override System.Threading.Tasks.Task UpdateToRepositoryAsync(MediaBrowser.Controller.Library.ItemUpdateType updateType, System.Threading.CancellationToken cancellationToken)
+        => System.Threading.Tasks.Task.CompletedTask;
 }
 class FailAfterSave : StubRegistry
 {

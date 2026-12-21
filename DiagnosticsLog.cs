@@ -11,8 +11,9 @@ namespace Jellyfin.Plugin.ArchiveOnDelete;
 /// ONLY from fixed template text and safe numeric values (counts, HTTP status codes,
 /// ordinals). No telemetry, no external communication, no persistent files, no
 /// database, no background timers, no new dependencies: a bounded list under one lock.
-/// Retention: max 100 events, max 24 hours, cleared on restart. Repetitive events
-/// with the same code inside a 60 s window merge into one entry with a counter.</summary>
+/// Retention: max 100 events, max 24 hours, cleared on restart. Repetitive events with
+/// the same code AND message inside a 60 s window merge into one entry with a counter;
+/// a different message under the same code stays a separate entry (no detail is lost).</summary>
 public static class DiagnosticsLog
 {
     public const int MaxEvents = 100;
@@ -30,7 +31,7 @@ public static class DiagnosticsLog
 
     private static readonly object _lock = new();
     private static readonly List<Entry> _events = new();
-    private static readonly Dictionary<string, Entry> _recent = new(); // code -> last entry (flood window)
+    private static readonly Dictionary<string, Entry> _recent = new(); // code+message -> last entry (flood window)
     private static Func<DateTime> _utcNow = () => DateTime.UtcNow;
 
     /// <summary>Test seam: pin the clock (null restores the default).</summary>
@@ -53,15 +54,18 @@ public static class DiagnosticsLog
         {
             var now = UtcNow;
             Prune(now);
-            // Flood control: the same code inside the window merges into the previous entry.
-            if (_recent.TryGetValue(code, out var last))
+            // Flood control: identical code AND message inside the window merges into the
+            // previous entry; a DIFFERENT failure under the same code stays a separate
+            // entry (secondary finding S3 - collapsing them loses the later detail).
+            var key = code + "\u001f" + (message ?? "");
+            if (_recent.TryGetValue(key, out var last))
             {
                 last.Count++;
                 last.Time = now.ToString("HH:mm:ss");
                 return;
             }
             _events.Add(new Entry { Time = now.ToString("HH:mm:ss"), Code = code, Message = message ?? "", TicksUtc = now.Ticks });
-            _recent[code] = _events[_events.Count - 1];
+            _recent[key] = _events[_events.Count - 1];
             while (_events.Count > MaxEvents) _events.RemoveAt(0);
         }
     }
