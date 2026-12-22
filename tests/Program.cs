@@ -8253,11 +8253,28 @@ Test("ROLL1 stub-failure paths keep displaced records (tombstone + prior)", () =
     var prior = new StubEntry { ItemId = priorId, Path = Path.Combine(data, "M", "OldName.mkv"), State = "restored", Kind = "movie", Title = "Old", StubbedAt = DateTime.UtcNow.AddDays(-2).ToString("o") };
     env.Reg.Put(prior); env.Reg.Save();
     Check("ROLL1 preconditions", env.Reg.FindByItem(otherId) != null && env.Reg.FindByItem(priorId) != null);
-    // block the swap: an open handle whose share excludes Delete makes the replace fail
-    using (var blocker = new FileStream(pth, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Write))
+    // Block the destructive step in a platform-dependent way; both land in the RG1
+    // rollback inside StubItemCore. Windows: an open handle whose share excludes
+    // Delete makes the swap fail. POSIX rename IGNORES open handles, so Linux makes
+    // the media directory read-only and fails the STAGING write instead.
+    var mediaDir = Path.Combine(data, "M");
+    if (OperatingSystem.IsWindows())
     {
-        var (ok, msg) = env.Svc.StubItemCoreForUser(item, env.User.Id.ToString());
-        Check("ROLL1 swap failed honestly", !ok && msg.Contains("swap failed"), msg ?? "null");
+        using (var blocker = new FileStream(pth, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Write))
+        {
+            var (ok, msg) = env.Svc.StubItemCoreForUser(item, env.User.Id.ToString());
+            Check("ROLL1 swap failed honestly", !ok && msg.Contains("swap failed"), msg ?? "null");
+        }
+    }
+    else
+    {
+        File.SetUnixFileMode(mediaDir, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        try
+        {
+            var (ok, msg) = env.Svc.StubItemCoreForUser(item, env.User.Id.ToString());
+            Check("ROLL1 staging failed honestly", !ok && msg.Contains("prepare stub"), msg ?? "null");
+        }
+        finally { File.SetUnixFileMode(mediaDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
     }
     Check("ROLL1 original untouched", File.Exists(pth) && new FileInfo(pth).Length == 400000 && !StubFormat.Inspect(pth).IsConfirmedStub);
     var tomb = env.Reg.FindByItem(otherId);
