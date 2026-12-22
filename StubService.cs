@@ -189,9 +189,13 @@ public class StubService
                 // verified restore; a pre-created "Archived" tag is never touched.
                 // Ownership is recorded in the registry only after a successful metadata persist.
             }
-            else if (ent != null && !ent.TagAdded && _tagOwnershipPending.ContainsKey(id))
+            else if (ent != null && !ent.TagAdded && _tagOwnershipPending.TryGetValue(id, out var pendTags))
             {
-                tagOurs = true; // same-session retry: we added it earlier, persist failed before ownership recorded
+                // Same-session retry: we added it earlier, persist failed before ownership
+                // recorded. It is ONLY ours while the item still carries the EXACT array we
+                // built - a since-replaced array is the user's (TAG1/TAG2), never claim it.
+                if (ReferenceEquals(pendTags, item.Tags)) tagOurs = true;
+                else _tagOwnershipPending.TryRemove(id, out _); // stale: array replaced, discard
             }
             if (container)
             {
@@ -232,7 +236,7 @@ public class StubService
                     persisted = PersistItem(item);
                     if (persisted)
                     {
-                        var needTag = (tagOurs || _tagOwnershipPending.ContainsKey(id)) && ent != null && !ent.TagAdded;
+                        var needTag = (tagOurs || (_tagOwnershipPending.TryGetValue(id, out var pendRetry) && ReferenceEquals(pendRetry, item.Tags))) && ent != null && !ent.TagAdded;
                         if (needTag || applyPending)
                         {
                             _registry.Mutate(id, x => { if (needTag) x.TagAdded = true; if (applyPending) x.ApplyPending = false; });

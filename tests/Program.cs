@@ -8137,6 +8137,34 @@ Test("TAG1 failed tag persist + restore before retry leaves no archived tag on r
     env.Svc.RepairIndicators(); // restored entry -> StripMarkers
     Check("TAG1 no archived tag on restored media", item.Tags == null || !item.Tags.Any(t => string.Equals(t, StubService.ArchiveTag, StringComparison.Ordinal)), string.Join(",", item.Tags ?? Array.Empty<string>()));
 });
+Test("TAG2 user replaces tags after failed apply: repair never claims them, restore keeps both", () =>
+{
+    var data = Path.Combine(tmpRoot, "tag2-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var item = MovieFile(BigFile(Path.Combine(data, "M.mkv"), 400000));
+    var env = MakeEnv(item: item, data: data, persistResult: true);
+    env.Svc.StubItemCoreForUser(item, env.User.Id.ToString());
+    // force the failed-apply precondition: tag missing in metadata, ownership not recorded
+    item.Tags = Array.Empty<string>();
+    env.Reg.Mutate(item.Id.ToString(), e => { e.TagAdded = false; e.ApplyPending = false; e.MarkersPending = false; });
+    env.Reg.Save();
+    // apply adds the tag in memory (array A) but the persist fails -> no ownership yet
+    TestStubService.PersistPinned = false;
+    env.Svc.RepairIndicators();
+    // before any retry, the user REPLACES the tag array with their own Archived + Favorite
+    item.Tags = new[] { "Archived", "Favorite" };
+    // successful repair: the pending array is stale (identity mismatch) -> never claim the user's tags
+    TestStubService.PersistPinned = true;
+    env.Svc.RepairIndicators();
+    var ent = env.Reg.FindByItem(item.Id.ToString());
+    Check("TAG2 successful repair does not record TagAdded for a replaced array", ent != null && !ent.TagAdded, ent == null ? "null" : "TagAdded=" + ent.TagAdded);
+    // restore: both user tags must survive the strip
+    env.Reg.Mutate(item.Id.ToString(), e => { e.State = "restored"; e.ApplyPending = false; e.MarkersPending = false; });
+    env.Reg.Save();
+    env.Svc.RepairIndicators();
+    Check("TAG2 user Archived tag survives restore/strip", item.Tags != null && item.Tags.Any(t => string.Equals(t, "Archived", StringComparison.OrdinalIgnoreCase)), item.Tags == null ? "null" : string.Join(",", item.Tags));
+    Check("TAG2 user Favorite tag survives restore/strip", item.Tags != null && item.Tags.Any(t => string.Equals(t, "Favorite", StringComparison.OrdinalIgnoreCase)), item.Tags == null ? "null" : string.Join(",", item.Tags));
+});
 Test("RPE1 repair requires our own stub evidence: ambiguous or foreign files never mark leaf or containers", () =>
 {
     // leaf: ambiguous file at the recorded path
