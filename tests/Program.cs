@@ -3807,7 +3807,8 @@ Test("RP11 repair isolates per-item exception and continues to next item", () =>
     bad.Tags = new[] { "Archived" };
     bad.Overview = StubService.OverviewNotice;
     // second: stubbed entry that should still be repaired
-    var good = MovieFile(BigFile(Path.Combine(data, "Good.mkv"), 400000), "Good");
+    var good = MovieFile(Path.Combine(data, "Good.mkv"), "Good");
+    WriteStub(good.Path, "op-rp11-good");
     var env = MakeEnv(item: bad, data: data, persistResult: true, libOverride: (m, a) =>
     {
         if (m.Name == "GetVirtualFolders") return VFs(data);
@@ -3816,7 +3817,7 @@ Test("RP11 repair isolates per-item exception and continues to next item", () =>
         return null;
     });
     env.Reg.Put(new StubEntry { ItemId = bad.Id.ToString(), Path = bad.Path, State = "restored", Kind = "movie", Title = "Bad" });
-    env.Reg.Put(new StubEntry { ItemId = good.Id.ToString(), Path = good.Path, State = "stubbed", Kind = "movie", Title = "Good", StubbedAt = DateTime.UtcNow.ToString("o") });
+    env.Reg.Put(new StubEntry { ItemId = good.Id.ToString(), Path = good.Path, State = "stubbed", Kind = "movie", Title = "Good", StubbedAt = DateTime.UtcNow.ToString("o"), OpId = "op-rp11-good" });
     env.Reg.Save();
     good.Name = "Good"; // missing marker so repair should apply it
     var r = env.Svc.RepairIndicators();
@@ -7569,8 +7570,8 @@ Test("FF1 stub captures the native-identity snapshot (provider ids, library root
     });
     Check("FF1b episode archived", env2.Svc.StubItemCore(ep).ok);
     var e2 = OnlyEntry(env2.Reg);
-    Check("FF1b series PUK + S/E snapshotted", e2.IdentitySeriesPuk == "tt9-lib9" && e2.IdentitySeason == 1 && e2.IdentityEpisode == 2,
-        e2.IdentitySeriesPuk + " S" + e2.IdentitySeason + "E" + e2.IdentityEpisode);
+    Check("FF1b series PUK + S/E snapshotted", e2.IdentitySeriesPuk == "tt9-lib9" && e2.IdentitySeason == 1 && e2.IdentityEpisode == 2 && e2.IdentityEpisodeEnd == null && e2.IdentityEpisodeRangeCaptured,
+        e2.IdentitySeriesPuk + " S" + e2.IdentitySeason + "E" + e2.IdentityEpisode + " end=" + e2.IdentityEpisodeEnd + " cap=" + e2.IdentityEpisodeRangeCaptured);
 });
 
 // Shared harness for the fulfilment flows: one archived movie (Tmdb=77), replacement events fired
@@ -7657,6 +7658,7 @@ Test("FF5 episode identity: SPUK + season/episode must match exactly; provider i
     {
         ItemId = oldItem.Id.ToString(), Title = "E01x02", Path = oldPath, Kind = "episode", State = "missing",
         OpId = "opFF5", IdentitySeriesPuk = "tt9-lib9", IdentitySeason = 1, IdentityEpisode = 2,
+        IdentityEpisodeEnd = null, IdentityEpisodeRangeCaptured = true,
         IdentityProviderIds = new Dictionary<string, string> { ["Tmdb"] = "555" },
         IdentityLibraryRoot = root, StubbedAt = DateTime.UtcNow.ToString("o")
     };
@@ -7688,6 +7690,178 @@ Test("FF5 episode identity: SPUK + season/episode must match exactly; provider i
     Check("FF5 exact episode identity: retired", env.Reg.Snapshot().Count == 0);
 });
 
+Test("AUD7 double-episode archive is NOT fulfilled by a single-episode replacement; exact range required", () =>
+{
+    var (env, added, _, _, oldPath, oldItem, data) = FulfilEnv("aud7");
+    Check("AUD7 archived", env.Svc.StubItemCore(oldItem).ok);
+    var root = OnlyEntry(env.Reg).IdentityLibraryRoot;
+    var realOp = OnlyEntry(env.Reg).OpId;
+    // re-point the entry at an archived double-episode identity (S01E01-E02), keep real op/path
+    var epEntry = new StubEntry
+    {
+        ItemId = oldItem.Id.ToString(), Title = "E01-02", Path = oldPath, Kind = "episode", State = "stubbed",
+        OpId = realOp, IdentitySeriesPuk = "tt9-lib9", IdentitySeason = 1, IdentityEpisode = 1,
+        IdentityEpisodeEnd = 2, IdentityEpisodeRangeCaptured = true,
+        IdentityProviderIds = new Dictionary<string, string> { ["Tmdb"] = "555" },
+        IdentityLibraryRoot = root, StubbedAt = DateTime.UtcNow.ToString("o")
+    };
+    env.Reg.Remove(oldItem.Id.ToString()); env.Reg.Put(epEntry); env.Reg.Save();
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var single = new FakeEpisode(); single.Id = Guid.NewGuid(); single.Name = "S01E01"; single.SeriesId = Guid.NewGuid(); single.SeriesName = "Show";
+    single.ParentIndexNumber = 1; single.IndexNumber = 1; single.IndexNumberEnd = null; single.SeriesPresentationUniqueKey = "tt9-lib9";
+    single.DateCreated = DateTime.UtcNow.AddSeconds(1);
+    single.ProviderIds = new Dictionary<string, string> { ["Tmdb"] = "555" };
+    single.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    added?.Invoke(null, new ItemChangeEventArgs { Item = single });
+    Check("AUD7 single-episode replacement does NOT retire double-episode record", env.Reg.Snapshot().Count == 1, "count=" + env.Reg.Snapshot().Count);
+    Check("AUD7 stub still present", File.Exists(oldPath));
+
+    var exact = new FakeEpisode(); exact.Id = Guid.NewGuid(); exact.Name = "S01E01-E02"; exact.SeriesId = Guid.NewGuid(); exact.SeriesName = "Show";
+    exact.ParentIndexNumber = 1; exact.IndexNumber = 1; exact.IndexNumberEnd = 2; exact.SeriesPresentationUniqueKey = "tt9-lib9";
+    exact.DateCreated = DateTime.UtcNow.AddSeconds(2);
+    exact.ProviderIds = new Dictionary<string, string> { ["Tmdb"] = "555" };
+    exact.Path = BigFile(Path.Combine(showDir, "S01E01-E02.mkv"), 400000);
+    added?.Invoke(null, new ItemChangeEventArgs { Item = exact });
+    Check("AUD7 exact range replacement retires record", env.Reg.Snapshot().Count == 0, "count=" + env.Reg.Snapshot().Count);
+});
+
+Test("AUD7 legacy episode identity without range capture is ambiguous and never matched", () =>
+{
+    var (env, added, _, _, oldPath, oldItem, data) = FulfilEnv("aud7leg");
+    Check("AUD7leg archived", env.Svc.StubItemCore(oldItem).ok);
+    var root = OnlyEntry(env.Reg).IdentityLibraryRoot;
+    var realOp = OnlyEntry(env.Reg).OpId;
+    var epEntry = new StubEntry
+    {
+        ItemId = oldItem.Id.ToString(), Title = "E01", Path = oldPath, Kind = "episode", State = "stubbed",
+        OpId = realOp, IdentitySeriesPuk = "tt9-lib9", IdentitySeason = 1, IdentityEpisode = 1,
+        IdentityEpisodeEnd = null, IdentityEpisodeRangeCaptured = false, // legacy: no range captured
+        IdentityProviderIds = new Dictionary<string, string> { ["Tmdb"] = "555" },
+        IdentityLibraryRoot = root, StubbedAt = DateTime.UtcNow.ToString("o")
+    };
+    env.Reg.Remove(oldItem.Id.ToString()); env.Reg.Put(epEntry); env.Reg.Save();
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var single = new FakeEpisode(); single.Id = Guid.NewGuid(); single.Name = "S01E01"; single.SeriesId = Guid.NewGuid(); single.SeriesName = "Show";
+    single.ParentIndexNumber = 1; single.IndexNumber = 1; single.IndexNumberEnd = null; single.SeriesPresentationUniqueKey = "tt9-lib9";
+    single.DateCreated = DateTime.UtcNow.AddSeconds(1);
+    single.ProviderIds = new Dictionary<string, string> { ["Tmdb"] = "555" };
+    single.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    added?.Invoke(null, new ItemChangeEventArgs { Item = single });
+    Check("AUD7leg legacy ambiguous match refused", env.Reg.Snapshot().Count == 1, "count=" + env.Reg.Snapshot().Count);
+});
+Test("AUD10 transient lookup failure during restoration keeps markers retryable (no permanent stuck state)", () =>
+{
+    var data = Path.Combine(tmpRoot, "aud10-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = Path.Combine(data, "Movie.mkv");
+    BigFile(pth, 400000); // definitely real (large, not a stub)
+
+    var item = new FakeMovie();
+    item.Id = Guid.NewGuid();
+    item.Name = "Movie" + StubService.TitleMarker;
+    item.Overview = StubService.OverviewNotice + "original";
+    item.Tags = new[] { StubService.ArchiveTag };
+    item.Path = pth;
+
+    var failLookup = true;
+    var env = MakeEnv(item: item, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemById")
+        {
+            if (failLookup) throw new InvalidOperationException("transient db failure");
+            return a.Length > 0 && a[0] is Guid g && g == item.Id ? item : null;
+        }
+        if (m.Name == "GetItemList") return new List<BaseItem> { item };
+        return null;
+    });
+    env.Reg.Put(new StubEntry { ItemId = item.Id.ToString(), Title = "Movie", Path = pth, Kind = "movie", State = "stubbed", OpId = "op-aud10" });
+    env.Reg.Save();
+
+    env.Svc.Reconcile();
+
+    var e = env.Reg.FindByItem(item.Id.ToString());
+    Check("AUD10 registry flipped to restored on file evidence", e != null && e.State == "restored", e?.State);
+    Check("AUD10 markers pending so retry is possible (not permanent)", e != null && e.MarkersPending, "mp=" + e?.MarkersPending + " ap=" + e?.ApplyPending);
+
+    // lookup recovers -> next reconcile strips markers
+    failLookup = false;
+    env.Svc.Reconcile();
+    var e2 = env.Reg.FindByItem(item.Id.ToString());
+    Check("AUD10 markers cleared after lookup recovery", e2 != null && e2.State == "restored" && !e2.MarkersPending && !e2.ApplyPending, "mp=" + e2?.MarkersPending + " ap=" + e2?.ApplyPending);
+    Check("AUD10 title marker stripped", !item.Name.EndsWith(StubService.TitleMarker), item.Name);
+});
+Test("AUD4 repair does not mark real media as archived (file evidence required)", () =>
+{
+    var data = Path.Combine(tmpRoot, "aud4-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = BigFile(Path.Combine(data, "Movie.mkv"), 400000);
+    var item = new FakeMovie(); item.Id = Guid.NewGuid(); item.Name = "Movie"; item.Path = pth;
+    var env = MakeEnv(item: item, data: data, libOverride: (m,a) => {
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return new List<BaseItem>{item};
+        if (m.Name == "GetItemById") return a.Length>0 && a[0] is Guid g && g==item.Id ? item : null;
+        return null;
+    });
+    env.Reg.Put(new StubEntry { ItemId = item.Id.ToString(), Title = "Movie", Path = pth, Kind = "movie", State = "stubbed", OpId = "op-aud4" });
+    env.Reg.Save();
+    var r = env.Svc.RepairIndicators();
+    Check("AUD4 did not mark real file as archived", !item.Name.EndsWith(StubService.TitleMarker), item.Name);
+    Check("AUD4 counted as unresolved (evidence mismatch)", r.Unresolved >= 1, "unresolved=" + r.Unresolved);
+});
+
+Test("AUD8 repair reports partially archived container when stripping stale indicators", () =>
+{
+    var data = Path.Combine(tmpRoot, "aud8-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var series = new FakeSeries(); series.Id = Guid.NewGuid(); series.Name = "Show [Archived]"; series.Path = showDir; series.Overview = StubService.OverviewNotice; series.Tags = new[] { StubService.ArchiveTag };
+    File.WriteAllText(CTSidecar(data, series), "name notice tag");
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.SeriesId = series.Id; e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E2"; e2.SeriesId = series.Id; e2.Path = BigFile(Path.Combine(showDir, "S01E02.mkv"), 400000);
+    var children = new List<BaseItem> { e1, e2, series };
+    var env = MakeEnv(item: e1, data: data, libOverride: (m,a) => {
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length>0 && a[0] is Guid g ? (object)children.FirstOrDefault(x=>x.Id==g) : null;
+        return null;
+    });
+    env.Reg.Put(new StubEntry { ItemId = e1.Id.ToString(), Title = "E1", Path = e1.Path, Kind = "episode", State = "stubbed", OpId = "op-aud8" });
+    env.Reg.Save();
+    var r = env.Svc.RepairIndicators();
+    Check("AUD8 partial count reported", r.Partial >= 1, "partial=" + r.Partial + " repaired=" + r.Repaired + " checked=" + r.Checked);
+    Check("AUD8 stale container markers stripped", !series.Name.EndsWith(" [Archived]"), series.Name);
+});
+Test("AUD1 missing owned placeholder returns => stubbed; deleted tombstone preserved", () => {
+    var data = Path.Combine(tmpRoot, "aud1-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
+    var pth = Path.Combine(data, "m.mkv"); WriteStub(pth, "op-aud1");
+    var item = new FakeMovie(); item.Id = Guid.NewGuid(); item.Name = "M [Archived]"; item.Path = pth; item.Tags = new[] { StubService.ArchiveTag }; item.Overview = StubService.OverviewNotice;
+    var env = MakeEnv(item: item, data: data, libOverride: (m,a)=>{ if(m.Name=="GetVirtualFolders") return VFs(data); if(m.Name=="GetItemById") return a.Length>0 && a[0] is Guid g && g==item.Id ? item : null; if(m.Name=="GetItemList") return new List<BaseItem>{item}; return null; });
+    env.Reg.Put(new StubEntry { ItemId=item.Id.ToString(), Title="M", Path=pth, Kind="movie", State="missing", OpId="op-aud1" }); env.Reg.Save();
+    env.Svc.Reconcile();
+    Check("AUD1 missing+owned stub returns => stubbed", env.Reg.FindByItem(item.Id.ToString())?.State == "stubbed", env.Reg.FindByItem(item.Id.ToString())?.State);
+
+    var data2 = Path.Combine(tmpRoot, "aud1b-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data2);
+    var pth2 = Path.Combine(data2, "m2.mkv"); WriteStub(pth2, "op-aud1b");
+    var item2 = new FakeMovie(); item2.Id = Guid.NewGuid(); item2.Name = "M2"; item2.Path = pth2;
+    var env2 = MakeEnv(item: item2, data: data2, libOverride: (m,a)=>{ if(m.Name=="GetVirtualFolders") return VFs(data2); if(m.Name=="GetItemById") return a.Length>0 && a[0] is Guid g && g==item2.Id ? item2 : null; if(m.Name=="GetItemList") return new List<BaseItem>{item2}; return null; });
+    env2.Reg.Put(new StubEntry { ItemId=item2.Id.ToString(), Title="M2", Path=pth2, Kind="movie", State="deleted", OpId="op-aud1b" }); env2.Reg.Save();
+    env2.Svc.Reconcile();
+    Check("AUD1 deleted tombstone preserved when stub reappears", env2.Reg.FindByItem(item2.Id.ToString())?.State == "deleted", env2.Reg.FindByItem(item2.Id.ToString())?.State);
+});
+
+Test("AUD5 modern confirmed placeholder missing op-id is refused (legacy still ok)", () =>
+{
+    var data = Path.Combine(tmpRoot, "aud5-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
+    var pth = Path.Combine(data, "x.mkv");
+    // modern confirmed header but no op-id payload
+    File.WriteAllText(pth, StubFormat.MagicPrefix + "\n");
+    var item = MovieFile(pth);
+    var env = MakeEnv(item: item, data: data);
+    PutEntry(env.Reg, item.Id.ToString(), pth, "stubbed", "op-modern");
+    var (ok, msg) = env.Svc.PurgeItem(item.Id.ToString());
+    Check("AUD5 modern damaged/missing-opid refused", !ok && msg.Contains("match"), msg);
+    Check("AUD5 file intact", File.Exists(pth));
+});
 Test("FF6 movie identity guards: shared-key requirement, conflicts, foreign library root", () =>
 {
     var (env, added, _, _, oldPath, oldItem, data) = FulfilEnv("ff6");
@@ -7846,11 +8020,11 @@ Test("FF12 identity snapshot survives the registry JSON round-trip (backward com
     var data = Path.Combine(tmpRoot, "ff12-" + Guid.NewGuid().ToString("N"));
     Directory.CreateDirectory(data);
     var reg = new StubRegistry(data);
-    reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "R", Path = "P", Kind = "episode", State = "stubbed", OpId = "o", IdentityProviderIds = new Dictionary<string, string> { ["Tmdb"] = "1" }, IdentityLibraryRoot = "R://x", IdentitySeriesPuk = "tt1-x", IdentitySeason = 2, IdentityEpisode = 3 });
+    reg.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "R", Path = "P", Kind = "episode", State = "stubbed", OpId = "o", IdentityProviderIds = new Dictionary<string, string> { ["Tmdb"] = "1" }, IdentityLibraryRoot = "R://x", IdentitySeriesPuk = "tt1-x", IdentitySeason = 2, IdentityEpisode = 3, IdentityEpisodeEnd = 4, IdentityEpisodeRangeCaptured = true });
     Check("FF12 save", reg.Save());
     var re = new StubRegistry(data);
     var e = re.Snapshot().Single();
-    Check("FF12 round-trip", e.IdentityProviderIds != null && e.IdentityProviderIds["Tmdb"] == "1" && e.IdentityLibraryRoot == "R://x" && e.IdentitySeriesPuk == "tt1-x" && e.IdentitySeason == 2 && e.IdentityEpisode == 3);
+    Check("FF12 round-trip", e.IdentityProviderIds != null && e.IdentityProviderIds["Tmdb"] == "1" && e.IdentityLibraryRoot == "R://x" && e.IdentitySeriesPuk == "tt1-x" && e.IdentitySeason == 2 && e.IdentityEpisode == 3 && e.IdentityEpisodeEnd == 4 && e.IdentityEpisodeRangeCaptured);
     // legacy record without the fields still deserializes (nulls)
     re.Put(new StubEntry { ItemId = Guid.NewGuid().ToString(), Title = "L", Path = "Q", Kind = "movie", State = "stubbed", OpId = "o2" });
     Check("FF12 legacy save", re.Save());

@@ -753,6 +753,9 @@ public class StubService
             if (!string.Equals(ep.SeriesPresentationUniqueKey, e.IdentitySeriesPuk, StringComparison.Ordinal)) return false;
             if (ep.ParentIndexNumber == null || ep.IndexNumber == null) return false;
             if (e.IdentitySeason != ep.ParentIndexNumber || e.IdentityEpisode != ep.IndexNumber) return false;
+            // Episode range must match exactly. Legacy records without a captured range are ambiguous -> refuse.
+            if (!e.IdentityEpisodeRangeCaptured) return false;
+            if (e.IdentityEpisodeEnd != ep.IndexNumberEnd) return false;
             return !ProviderConflict(e.IdentityProviderIds, item.ProviderIds);
         }
         return ProviderIdentityMatch(e, item);
@@ -1298,16 +1301,20 @@ public class StubService
     private static bool IsArchiveContainer(BaseItem item) => item is Series or Season;
 
     /// <summary>True when the container holds at least one episode and EVERY episode of
-    /// it has a live "stubbed" registry entry. Partially archived, empty and
+    /// it has a live fulfillable archive registry entry. Partially archived, empty and
     /// unresolvable containers are all false - only FULLY archived ones get marked.</summary>
-    private bool ContainerFullyArchived(BaseItem container)
+    private bool ContainerFullyArchived(BaseItem container) => ContainerArchiveStatus(container) == true;
+
+    /// <summary>Tri-state archive status for a container: true=fully archived, false=definitely not fully archived,
+    /// null=unknown (episode lookup failed) - unknown must NEVER trigger destructive stripping.</summary>
+    private bool? ContainerArchiveStatus(BaseItem container)
     {
         if (!IsArchiveContainer(container)) return false;
         try
         {
             var q = new InternalItemsQuery { Recursive = true, IncludeItemTypes = new[] { BaseItemKind.Episode }, AncestorIds = new[] { container.Id } };
             var eps = _library.GetItemList(q);
-            if (eps == null) return false;
+            if (eps == null) return null;
             var count = 0;
             foreach (var ep in eps.OfType<Episode>())
             {
@@ -1324,7 +1331,7 @@ public class StubService
             }
             return count > 0; // an empty container is never "fully archived"
         }
-        catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: container episode lookup failed for {Id} - treated as not fully archived", container.Id); DiagnosticsLog.Record("container-lookup-failed", "Container episode lookup failed - treated as not fully archived"); return false; }
+        catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: container episode lookup failed for {Id} - unknown (no destructive action)", container.Id); DiagnosticsLog.Record("container-lookup-failed", "Container episode lookup failed - treated as unknown"); return null; }
     }
 
     /// <summary>Recompute one container's derived indicators: FULLY archived -> apply the
@@ -1341,7 +1348,10 @@ public class StubService
     private bool RecomputeContainer(BaseItem container, bool allowApply = true, bool addWalk = false)
     {
         if (!IsArchiveContainer(container)) return false;
-        if (allowApply && ContainerFullyArchived(container))
+        if (!allowApply && !ContainerLooksMarked(container)) return false; // nothing marked -> nothing to strip
+        var status = ContainerArchiveStatus(container);
+        if (status == null) return ContainerLooksMarked(container); // unknown evidence: never strip/apply destructively
+        if (allowApply && status == true)
         {
             ApplyMarkers(container);
             if (!Cfg.BadgeEnabled) return true;
@@ -1357,10 +1367,12 @@ public class StubService
             ApplyBadgeContainerGated(container);
             return true;
         }
-        if (!allowApply && !ContainerLooksMarked(container)) return false; // nothing marked -> nothing to strip, no episode query
-        if (addWalk && ContainerFullyArchived(container)) return true; // ADD walk: still fully qualified -> keep the indicators
-        StripMarkers(container);
-        return false;
+        if (status == false)
+        {
+            StripMarkers(container);
+            return false;
+        }
+        return ContainerLooksMarked(container);
     }
 
     /// <summary>Cheap in-memory check: did the plugin mark this container at all? Guards
@@ -2031,20 +2043,36 @@ public class StubService
                         DiagnosticsLog.Record("repair-lookup-failed", "Repair: container #" + n + " parent lookup failed - skipped");
                         continue;
                     }
-                    if (ContainerFullyArchived(c))
+                    var cStatus = ContainerArchiveStatus(c);
+                    if (cStatus == null)
+                    {
+                        unresolved++;
+                        DiagnosticsLog.Record("repair-container-unknown", "Repair: container #" + n + " episode evidence unknown - skipped");
+                    }
+                    else if (cStatus == true)
                     {
                         if (ApplyMarkers(c)) repaired++;
                         if (Cfg.BadgeEnabled) ApplyBadgeContainerGated(c);
                     }
-                    else if (ContainerLooksMarked(c))
-                    {
-                        if (StripMarkers(c)) repaired++; // stale plugin-owned indicators; ownership-checked
-                    }
                     else
                     {
-                        partial++;
                         var (total, archived, virt) = ArchiveCensus(c);
-                        DiagnosticsLog.Record("repair-partial", "Repair: container #" + n + " - " + archived + "/" + total + " episodes archived" + (virt > 0 ? " (+" + virt + " virtual excluded)" : "") + " - not fully archived");
+                        var isPartial = archived > 0 && archived < total;
+                        if (ContainerLooksMarked(c))
+                        {
+                            if (StripMarkers(c)) repaired++; // stale plugin-owned indicators; ownership-checked
+                            if (isPartial)
+                            {
+                                partial++;
+                                DiagnosticsLog.Record("repair-partial", "Repair: container #" + n + " - " + archived + "/" + total + " episodes archived" + (virt > 0 ? " (+" + virt + " virtual excluded)" : "") + " - indicators stripped");
+                            }
+                        }
+                        else if (isPartial)
+                        {
+                            partial++;
+                            DiagnosticsLog.Record("repair-partial", "Repair: container #" + n + " - " + archived + "/" + total + " episodes archived" + (virt > 0 ? " (+" + virt + " virtual excluded)" : "") + " - not fully archived");
+                        }
+                        // else: not archived at all and not marked - nothing to do
                     }
                 }
                 catch (Exception ex)
@@ -2069,8 +2097,22 @@ public class StubService
                     }
                     if (IsFulfillable(e.State))
                     {
-                        if (ApplyMarkers(item)) repaired++;
-                        if (Cfg.BadgeEnabled) ApplyBadgeGated(item);
+                        var pfs = ArchiveFileProbe.Probe(e.Path);
+                        if (pfs == ArchiveFileState.Uncertain)
+                        {
+                            unresolved++;
+                            DiagnosticsLog.Record("repair-uncertain", "Repair: item #" + n + " file evidence uncertain - skipped");
+                        }
+                        else if (pfs == ArchiveFileState.Exists && IsDefinitelyReal(e.Path))
+                        {
+                            unresolved++;
+                            DiagnosticsLog.Record("repair-real-file", "Repair: item #" + n + " real file at recorded path - skipped (not marked archived)");
+                        }
+                        else
+                        {
+                            if (ApplyMarkers(item)) repaired++;
+                            if (Cfg.BadgeEnabled) ApplyBadgeGated(item);
+                        }
                     }
                     else if (e.State == "restored" || e.State == "deleted")
                     {
@@ -2356,7 +2398,6 @@ public class StubService
         public long Length;
         public long LastWriteUtcTicks;
         public long CreationUtcTicks;
-        public long ChangeUtcTicks;
         public byte[] Head = Array.Empty<byte>();
         public ulong? VolumeSerial;
         public ulong? FileIndex;
@@ -2383,35 +2424,27 @@ public class StubService
             var fi = new FileInfo(path);
             if (!fi.Exists) return null;
             fi.Refresh();
-            var head = ReadHead(path, headBytes);
-            if (head == null) return null;
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var len = (int)Math.Min(headBytes, fs.Length);
+            var head = new byte[len];
+            if (len > 0) fs.ReadExactly(head, 0, len);
             var id = new FileIdentity
             {
-                Length = fi.Length,
+                Length = fs.Length,
                 LastWriteUtcTicks = fi.LastWriteTimeUtc.Ticks,
                 CreationUtcTicks = fi.CreationTimeUtc.Ticks,
-                ChangeUtcTicks = GetChangeUtcTicks(fi),
                 Head = head
             };
-            TryFillFsId(path, id);
+            if (OperatingSystem.IsWindows()) TryFillFsIdWindows(fs.SafeFileHandle, id);
             return id;
         }
         catch { return null; }
     }
 
-    private static long GetChangeUtcTicks(FileInfo fi)
-    {
-        try
-        {
-            // UnixFileMode/ctime not portable here; use LastAccessTimeUtc as a weak extra signal only on Windows is unreliable.
-            // Prefer LastWriteTimeUtc already captured; keep this slot for platforms where available via Refresh().
-            return fi.LastWriteTimeUtc.Ticks;
-        }
-        catch { return 0; }
-    }
-
     private static bool FileIdentityMatches(string path, FileIdentity expected)
     {
+        // Narrows but does not eliminate the check-to-swap TOCTOU. fs-id hardening is Windows-only;
+        // on other platforms comparison falls back to size+head+timestamps.
         if (expected == null) return false;
         var cur = CaptureFileIdentity(path, expected.Head?.Length ?? 4096);
         if (cur == null) return false;
@@ -2419,7 +2452,7 @@ public class StubService
         if (cur.LastWriteUtcTicks != expected.LastWriteUtcTicks) return false;
         if (cur.CreationUtcTicks != expected.CreationUtcTicks) return false;
         if (cur.Head.Length != expected.Head.Length || !cur.Head.AsSpan().SequenceEqual(expected.Head)) return false;
-        // If both sides have filesystem identity, require it to match (catches same-size/head/timestamp-preserved replacement).
+        // If both sides have filesystem identity, require it to match (catches same-size/head/timestamp-preserved replacement on Windows).
         if (expected.VolumeSerial.HasValue && cur.VolumeSerial.HasValue && expected.VolumeSerial.Value != cur.VolumeSerial.Value) return false;
         if (expected.FileIndex.HasValue && cur.FileIndex.HasValue && expected.FileIndex.Value != cur.FileIndex.Value) return false;
         // If we could read fs identity before but cannot now, fail closed.
@@ -2456,15 +2489,13 @@ public class StubService
     }
 
     [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool GetFileInformationByHandle(IntPtr hFile, out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+    private static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle hFile, out BY_HANDLE_FILE_INFORMATION lpFileInformation);
 
-    private static void TryFillFsId(string path, FileIdentity id)
+    private static void TryFillFsIdWindows(Microsoft.Win32.SafeHandles.SafeFileHandle hFile, FileIdentity id)
     {
-        if (id == null || !OperatingSystem.IsWindows()) return;
         try
         {
-            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            if (GetFileInformationByHandle(fs.SafeFileHandle.DangerousGetHandle(), out var info))
+            if (GetFileInformationByHandle(hFile, out var info))
             {
                 id.VolumeSerial = info.VolumeSerialNumber;
                 id.FileIndex = ((ulong)info.FileIndexHigh << 32) | info.FileIndexLow;
@@ -2625,7 +2656,9 @@ public class StubService
                 IdentityLibraryRoot = LibraryRootOf(item),
                 IdentitySeriesPuk = epSnap == null ? null : SeriesPukOf(epSnap),
                 IdentitySeason = epSnap?.ParentIndexNumber,
-                IdentityEpisode = epSnap?.IndexNumber
+                IdentityEpisode = epSnap?.IndexNumber,
+                IdentityEpisodeEnd = epSnap?.IndexNumberEnd,
+                IdentityEpisodeRangeCaptured = epSnap != null
             };
             var (who, lastWatched, lastActivity) = WatchState(item);
             entry.WatchedBy = string.Join(", ", who);
@@ -2794,7 +2827,14 @@ public class StubService
                     if (live.State != "awaiting-restoration") return (false, "State changed meanwhile (" + live.State + ") - nothing changed");
                     _registry.Mutate(live.ItemId, x => x.State = "restored");
                     var savedNow = _registry.Save();
-                    StripMarkers(GetItemById(live.ItemId));
+                    var (ritem, ritemFailed) = LookupItem(live.ItemId);
+                    if (ritemFailed)
+                    {
+                        _registry.Mutate(live.ItemId, x => x.MarkersPending = true);
+                        _registry.Save();
+                    }
+                    else if (ritem != null) StripMarkers(ritem);
+                    else { _registry.Mutate(live.ItemId, x => { x.MarkersPending = false; x.ApplyPending = false; }); _registry.Save(); TryDeleteBadgeStash(live.ItemId); }
                     if (!savedNow) _log.LogWarning("Archive on Delete: registry save failed after restoring {ItemId} - a restart reconciles from the file evidence", live.ItemId);
                 }
                 finally { System.Threading.Monitor.Exit(rlk); }
@@ -3082,7 +3122,7 @@ public class StubService
                             // same honesty as the Unarchive retry branch - a
                             // deferred persist is logged (the file evidence stands either way).
                             if (!_registry.Save()) _log.LogWarning("Archive on Delete: registry save failed after play-to-restore of {ItemId} - a restart reconciles from the file evidence", entry.ItemId);
-                            StripMarkers(GetItemById(live.ItemId));
+                            StripMarkers(item);
                             committed = true;
                         }
                     }
@@ -3638,7 +3678,17 @@ public class StubService
             _log.LogError("Archive on Delete: reconciliation could not persist registry - journal records retained for next startup");
             return;
         }
-        foreach (var id in restoredItemIds) StripMarkers(GetItemById(id)); // manual restore clears our markers, user metadata untouched
+        foreach (var id in restoredItemIds)
+        {
+            var (ritem, ritemFailed) = LookupItem(id);
+            if (ritemFailed)
+            {
+                _registry.Mutate(id, x => x.MarkersPending = true);
+                _registry.Save(); // best effort: ensures restored+pending retry branch can run next pass
+            }
+            else if (ritem != null) StripMarkers(ritem);
+            else { _registry.Mutate(id, x => { x.MarkersPending = false; x.ApplyPending = false; }); _registry.Save(); TryDeleteBadgeStash(id); }
+        }
         foreach (var op in resolvedOpIds) StubJournal.Remove(jf, op);
     }
 private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);

@@ -60,6 +60,10 @@ public class StubEntry
     /// parent chain) - part of the exact identity together with IdentitySeriesPuk.</summary>
     public int? IdentitySeason { get; set; }
     public int? IdentityEpisode { get; set; }
+    /// <summary>Episodes: end episode number for multi-episode files (S01E01-E02). Null for single episodes.</summary>
+    public int? IdentityEpisodeEnd { get; set; }
+    /// <summary>True when episode range (including null end) was captured at stub time. Legacy records without this are ambiguous for range matching.</summary>
+    public bool IdentityEpisodeRangeCaptured { get; set; }
 
     public StubEntry ShallowCopy() => (StubEntry)base.MemberwiseClone();
 }
