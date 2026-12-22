@@ -7862,6 +7862,167 @@ Test("AUD5 modern confirmed placeholder missing op-id is refused (legacy still o
     Check("AUD5 modern damaged/missing-opid refused", !ok && msg.Contains("match"), msg);
     Check("AUD5 file intact", File.Exists(pth));
 });
+Test("AUD13 recent unfinished playback by another user blocks auto-archival", () =>
+{
+    var data = Path.Combine(tmpRoot, "aud13-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "M.mkv"), 400000);
+    var mv = MovieFile(pth, "M");
+    var alice = HU.NewUser("alice");
+    var bob = HU.NewUser("bob");
+    object Ud(bool played, DateTime lastPlayed)
+    {
+        var o = System.Runtime.Serialization.FormatterServices.GetUninitializedObject(HU.UserDataT);
+        HU.UserDataT.GetProperty("Played")?.SetValue(o, played);
+        HU.UserDataT.GetProperty("LastPlayedDate")?.SetValue(o, lastPlayed);
+        return o;
+    }
+    // alice finished M 35 days ago; bob started playing it 10 minutes ago (unfinished).
+    // Auto-archival must weigh the LAST ACTIVITY of every user, not just finished views.
+    var ud = (IUserDataManager)MakeProxy(typeof(IUserDataManager), (m, a) => m.Name != "GetUserData" ? null
+        : a[0] is User u && u.Id == alice.Id ? Ud(true, DateTime.UtcNow.AddDays(-35))
+        : Ud(false, DateTime.UtcNow.AddMinutes(-10)));
+    var env = MakeEnv(item: mv, data: data, cfg: c => c.AutoStubDaysOld = 30,
+        userOverride: (m, a) =>
+        {
+            if (m.Name == "GetUsers") return new List<User> { alice, bob };
+            if (m.Name == "GetUserById" && a[0].Equals(alice.Id)) return alice;
+            return null;
+        },
+        svcFactory: (lib, _, users, reg, sess, log) => new StubService(lib, ud, users, reg, sess, log));
+    env.Svc.AutoStubAsync(new Progress<double>(), System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+    Check("AUD13 blocked while bob's unfinished session is recent", !StubFormat.Inspect(pth).IsConfirmedStub && env.Reg.Snapshot().Count == 0,
+        "stubbed=" + StubFormat.Inspect(pth).IsConfirmedStub + " entries=" + env.Reg.Snapshot().Count);
+
+    // control: alice's old finished watch alone (no other user) still auto-archives
+    var data2 = Path.Combine(tmpRoot, "aud13c-" + Guid.NewGuid().ToString("N"));
+    var pth2 = BigFile(Path.Combine(data2, "M.mkv"), 400000);
+    var mv2 = MovieFile(pth2, "M2");
+    var env2 = MakeEnv(item: mv2, data: data2, cfg: c => c.AutoStubDaysOld = 30,
+        userOverride: (m, a) =>
+        {
+            if (m.Name == "GetUsers") return new List<User> { alice };
+            if (m.Name == "GetUserById" && a[0].Equals(alice.Id)) return alice;
+            return null;
+        },
+        svcFactory: (lib, _, users, reg, sess, log) => new StubService(lib, ud, users, reg, sess, log));
+    env2.Svc.AutoStubAsync(new Progress<double>(), System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+    Check("AUD13 control: old finished watch alone archives", env2.Reg.Snapshot().Count == 1 && StubFormat.Inspect(pth2).IsConfirmedStub,
+        "entries=" + env2.Reg.Snapshot().Count + " stubbed=" + StubFormat.Inspect(pth2).IsConfirmedStub);
+});
+Test("AUD2/AUD9 crash recovery keeps the journal record under uncertain or ambiguous evidence", () =>
+{
+    // Case 1: inaccessible (uncertain) storage - the record must survive for a retry,
+    // then complete once the evidence turns definite.
+    var data = Path.Combine(tmpRoot, "aud2-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = BigFile(Path.Combine(data, "unc.mkv"), 400000);
+    var id = Guid.NewGuid().ToString();
+    var reg = new StubRegistry(data);
+    var env = MakeEnv(item: null, data: data, reg: reg); // ctor Reconcile: nothing to recover yet
+    StubJournal.Upsert(data, new JournalEntry { OpId = "opAUD2", Phase = JournalPhase.Preparing, Action = "stub", ItemId = id, Path = pth, TempPath = pth + ".aod-opAUD2.tmp", CreatedAt = DateTime.UtcNow.ToString("o") });
+    ArchiveFileProbe.TestSeam = p => p == pth ? ArchiveFileState.Uncertain : ArchiveFileProbe.ProbeReal(p);
+    try { env.Svc.Reconcile(); }
+    finally { ArchiveFileProbe.TestSeam = null; }
+    Check("AUD2 uncertain evidence keeps the journal record", StubJournal.Load(data).Any(x => x.OpId == "opAUD2"));
+    Check("AUD2 uncertain evidence invents no registry entry", reg.Snapshot().Count == 0, "entries=" + reg.Snapshot().Count);
+    WriteStub(pth, "opAUD2"); // evidence now definite: the retained record completes the commit
+    env.Svc.Reconcile();
+    Check("AUD2 confirmed evidence completes the recovery", StubJournal.Load(data).Count == 0 && EntryState(reg, pth) == "stubbed",
+        "journal=" + StubJournal.Load(data).Count + " state=" + (EntryState(reg, pth) ?? "null"));
+
+    // Case 2: ambiguous file at the recorded path - neither stub nor definitely real:
+    // keep the journal record and invent nothing.
+    var data2 = Path.Combine(tmpRoot, "aud9-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data2);
+    var pth2 = Path.Combine(data2, "amb.mkv");
+    File.WriteAllBytes(pth2, new byte[1000]); // small unsigned file = ambiguous
+    var reg2 = new StubRegistry(data2);
+    var env2 = MakeEnv(item: null, data: data2, reg: reg2);
+    StubJournal.Upsert(data2, new JournalEntry { OpId = "opAUD9", Phase = JournalPhase.Preparing, Action = "stub", ItemId = Guid.NewGuid().ToString(), Path = pth2, TempPath = pth2 + ".aod-opAUD9.tmp", CreatedAt = DateTime.UtcNow.ToString("o") });
+    env2.Svc.Reconcile();
+    Check("AUD9 ambiguous evidence keeps the journal record", StubJournal.Load(data2).Any(x => x.OpId == "opAUD9"));
+    Check("AUD9 ambiguous evidence invents nothing", reg2.Snapshot().Count == 0 && File.Exists(pth2),
+        "entries=" + reg2.Snapshot().Count + " file=" + File.Exists(pth2));
+});
+Test("AUD3 repointed old library item survives fulfilment (a moved item is never deleted)", () =>
+{
+    // Case A: stub present at the recorded path - the stub is removed and the record
+    // retired, but the moved library item is NOT deleted (it no longer describes the stub).
+    var (env, added, _, deletes, oldPath, oldItem, data) = FulfilEnv("aud3a");
+    Check("AUD3a archived", env.Svc.StubItemCore(oldItem).ok);
+    var rep = Replacement(data, "Restored.mkv");
+    oldItem.Path = Path.Combine(data, "Moved Elsewhere.mkv"); // library repointed the old item
+    added?.Invoke(null, new ItemChangeEventArgs { Item = rep });
+    Check("AUD3a moved item NOT deleted", deletes.Count == 0, "deletes=" + deletes.Count);
+    Check("AUD3a stub removed and record retired", !File.Exists(oldPath) && env.Reg.Snapshot().Count == 0,
+        "stub=" + File.Exists(oldPath) + " entries=" + env.Reg.Snapshot().Count);
+    Check("AUD3a replacement untouched", File.Exists(rep.Path) && new FileInfo(rep.Path).Length == 500000);
+
+    // Case B: recorded path definitely gone - the moved item is still not deleted.
+    var (env2, added2, _, deletes2, oldPath2, oldItem2, data2) = FulfilEnv("aud3b");
+    Check("AUD3b archived", env2.Svc.StubItemCore(oldItem2).ok);
+    File.Delete(oldPath2); // placeholder gone before the replacement arrives
+    var rep2 = Replacement(data2, "Restored2.mkv");
+    oldItem2.Path = Path.Combine(data2, "Moved Elsewhere.mkv");
+    added2?.Invoke(null, new ItemChangeEventArgs { Item = rep2 });
+    Check("AUD3b moved item NOT deleted", deletes2.Count == 0, "deletes=" + deletes2.Count);
+    Check("AUD3b record retired", env2.Reg.Snapshot().Count == 0, "entries=" + env2.Reg.Snapshot().Count);
+    Check("AUD3b replacement untouched", File.Exists(rep2.Path));
+});
+Test("AUD12 throwing GetItemList leaves existing container indicators intact", () =>
+{
+    var data = Path.Combine(tmpRoot, "aud12-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var series = new FakeSeries(); series.Id = Guid.NewGuid(); series.Name = "Show [Archived]"; series.Path = showDir;
+    series.Overview = StubService.OverviewNotice; series.Tags = new[] { StubService.ArchiveTag };
+    File.WriteAllText(CTSidecar(data, series), "name notice tag");
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.SeriesId = series.Id; e1.ParentId = series.Id;
+    e1.Path = Path.Combine(showDir, "S01E01.mkv"); WriteStub(e1.Path, "op-aud12");
+    EventHandler<ItemChangeEventArgs> upd = null;
+    var env = MakeEnv(item: e1, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "add_ItemUpdated") { upd = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") throw new InvalidOperationException("db boom");
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == series.Id ? (object)series : g == e1.Id ? e1 : null) : null;
+        return null;
+    });
+    env.Reg.Put(new StubEntry { ItemId = e1.Id.ToString(), Title = "E1", Path = e1.Path, Kind = "episode", State = "stubbed", OpId = "op-aud12" });
+    env.Reg.Save();
+    var r = env.Svc.RepairIndicators();
+    Check("AUD12 repair kept the marked container untouched", series.Name == "Show [Archived]" && File.Exists(CTSidecar(data, series)), series.Name);
+    Check("AUD12 unknown container evidence counted unresolved", r.Unresolved >= 1, "unresolved=" + r.Unresolved + " repaired=" + r.Repaired);
+    upd?.Invoke(null, new ItemChangeEventArgs { Item = series }); // event-driven recompute must not strip either
+    Check("AUD12 recompute event kept the marked container untouched", series.Name == "Show [Archived]" && File.Exists(CTSidecar(data, series)), series.Name);
+});
+Test("AUD4 restored real media with stale registry state never marks the parent container archived", () =>
+{
+    var data = Path.Combine(tmpRoot, "aud4c-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var series = new FakeSeries(); series.Id = Guid.NewGuid(); series.Name = "Show"; series.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.SeriesId = series.Id; e1.ParentId = series.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000); // REAL media back at the recorded path
+    var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E2"; e2.SeriesId = series.Id; e2.ParentId = series.Id;
+    e2.Path = Path.Combine(showDir, "S01E02.mkv"); WriteStub(e2.Path, "op-aud4c2"); // still archived
+    var children = new List<BaseItem> { e1, e2, series };
+    var reg = new StubRegistry(data);
+    PutEntry(reg, e1.Id.ToString(), e1.Path, "stubbed", "op-aud4c1"); // stale: file evidence says restored
+    PutEntry(reg, e2.Id.ToString(), e2.Path, "stubbed", "op-aud4c2");
+    var env = MakeEnv(item: e1, data: data, reg: reg, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(x => x.Id == g) : null;
+        return null;
+    });
+    Check("AUD4 stale stubbed state repaired from file evidence", env.Reg.FindByItem(e1.Id.ToString())?.State == "restored",
+        env.Reg.FindByItem(e1.Id.ToString())?.State);
+    var r = env.Svc.RepairIndicators();
+    Check("AUD4 parent container NOT marked archived", !series.Name.EndsWith(StubService.TitleMarker), series.Name);
+    Check("AUD4 no container sidecar written", !File.Exists(CTSidecar(data, series)));
+    Check("AUD4 truly archived sibling untouched", StubFormat.Inspect(e2.Path).IsConfirmedStub && env.Reg.FindByItem(e2.Id.ToString())?.State == "stubbed",
+        "e2state=" + env.Reg.FindByItem(e2.Id.ToString())?.State);
+});
 Test("FF6 movie identity guards: shared-key requirement, conflicts, foreign library root", () =>
 {
     var (env, added, _, _, oldPath, oldItem, data) = FulfilEnv("ff6");
