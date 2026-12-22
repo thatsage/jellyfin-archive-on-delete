@@ -239,6 +239,13 @@ public class StubService
                         var needTag = (tagOurs || (_tagOwnershipPending.TryGetValue(id, out var pendRetry) && ReferenceEquals(pendRetry, item.Tags))) && ent != null && !ent.TagAdded;
                         if (needTag || applyPending)
                         {
+                            // Known limitation (audit #5, deferred to 1.3.2): ownership is
+                            // durable only when THIS save lands. If it fails and no later
+                            // save precedes a restart, TagAdded is lost while the repo
+                            // carries the tag - the strip then (correctly) cannot prove
+                            // ownership and a stale Archived tag survives. Full closure
+                            // needs a journal-backed record (new mechanism, disproportionate
+                            // for the contrived trigger).
                             _registry.Mutate(id, x => { if (needTag) x.TagAdded = true; if (applyPending) x.ApplyPending = false; });
                             _registry.Save();
                         }
@@ -436,6 +443,12 @@ public class StubService
         // memory, so old claims can never resurrect.
         if (container && _containerClaimRetry.TryGetValue(item.Id.ToString(), out var pendingClaims))
             foreach (var c in ParseContainerClaims(pendingClaims)) claims.Add(c);
+        // Known asymmetry (audit #7, documented not changed): a LEAF assumes it owns its
+        // name suffix / notice (its registry history proves the plugin archived it), so a
+        // USER-authored marker wearing the exact plugin string on a leaf is removed on
+        // restore. Containers carry per-marker sidecar claims and are exact. Closing the
+        // leaf gap needs per-marker registry fields + a legacy fallback - disproportionate
+        // for the atypical cosmetic trigger.
         var ownsName = !container || claims.Contains("name");
         var ownsNotice = !container || claims.Contains("notice");
         var changed = false;
@@ -2059,7 +2072,7 @@ public class StubService
                 if (ep.IsVirtualItem) { virt++; continue; }
                 total++;
                 var ent = _registry.FindByItem(ep.Id.ToString());
-                if (ent != null && ent.State == "stubbed") archived++;
+                if (ent != null && IsFulfillable(ent.State)) archived++; // same eligibility rule as ContainerArchiveStatus (documented above)
             }
             return (total, archived, virt);
         }
@@ -2413,6 +2426,16 @@ public class StubService
         return false;
     }
 
+    // RG1 contract on EVERY stub-failure path: Put() already evicted records sharing
+    // the ItemId or the Path (another item's tombstone at this path, this item's own
+    // prior record) - restore them so a failed archive never destroys registry history.
+    private void RollbackDisplaced(StubEntry entry, StubEntry prevItem, StubEntry prevPathOther)
+    {
+        _registry.Remove(entry.ItemId);
+        if (prevItem != null) _registry.Put(prevItem);
+        if (prevPathOther != null) _registry.Put(prevPathOther);
+    }
+
     private (List<string> who, DateTime? lastWatched, DateTime? lastActivity) WatchState(BaseItem item)
     {
         var who = new List<string>();
@@ -2440,7 +2463,10 @@ public class StubService
     {
         try
         {
-            foreach (var s in _sessions.GetSessions(Guid.Empty, null, null, null, false))
+            // isApiKey=true: the trusted enumeration - sees EVERY session. The
+            // false+empty-user form filters to sessions of the (empty) requested user
+            // and is blind to all real sessions (audit: dead playing-guard).
+            foreach (var s in _sessions.GetSessions(Guid.Empty, null, null, null, true))
                 if (s.NowPlayingItem?.Id == item.Id) return true;
         }
         catch
@@ -2603,6 +2629,7 @@ public class StubService
             if (ResolveScope(item) != ScopeVerdict.InScope) continue; // unresolved/out-of-scope never auto-archives
             var path = item.Path;
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) continue;
+            if (IsExcluded(path)) continue; // excluded paths are never listed (StubItemCore stays the execution authority)
             long size;
             try { size = new FileInfo(path).Length; }
             catch { continue; } // vanished between probe and read - skip, never sink the whole listing
@@ -2726,7 +2753,7 @@ public class StubService
             var jf = JournalPath();
 
             // 1. journal intent MUST persist before anything else
-            if (!StubJournal.Upsert(jf, new JournalEntry { OpId = opId, Phase = JournalPhase.Preparing, Action = "stub", ItemId = entry.ItemId, Path = path, TempPath = staged, CreatedAt = entry.StubbedAt }))
+            if (!StubJournal.Upsert(jf, new JournalEntry { OpId = opId, Phase = JournalPhase.Preparing, Action = "stub", ItemId = entry.ItemId, Path = path, TempPath = staged, Kind = entry.Kind, CreatedAt = entry.StubbedAt }))
                 return (false, "Journal could not be persisted - archive aborted, original file untouched");
             // capture displaced in-memory state so a failed pre-swap save can roll back fully
             var prevItem = _registry.FindByItem(entry.ItemId);
@@ -2741,9 +2768,7 @@ public class StubService
             if (!_registry.Save())
             {
                 // rollback in-memory state to pre-Put (journal removed; original media untouched)
-                _registry.Remove(entry.ItemId);
-                if (prevItem != null) _registry.Put(prevItem);
-                if (prevPathOther != null) _registry.Put(prevPathOther);
+                RollbackDisplaced(entry, prevItem, prevPathOther);
                 StubJournal.Remove(jf, opId);
                 _log.LogError("Archive on Delete: registry save failed for {Path} - original file untouched", path);
                 return (false, "Registry save failed - archive aborted, original file untouched");
@@ -2766,8 +2791,9 @@ public class StubService
             }
             catch (Exception ex)
             {
+                TryDelete(staged);
                 StubJournal.Remove(jf, opId);
-                _registry.RemoveForPath(path);
+                RollbackDisplaced(entry, prevItem, prevPathOther);
                 _registry.Save();
                 return (false, "Could not prepare stub file - original untouched: " + ex.Message);
             }
@@ -2778,7 +2804,7 @@ public class StubService
             {
                 TryDelete(staged);
                 StubJournal.Remove(jf, opId);
-                _registry.RemoveForPath(path);
+                RollbackDisplaced(entry, prevItem, prevPathOther);
                 _registry.Save();
                 return (false, "File changed after placeholder preparation - swap aborted, original untouched");
             }
@@ -2792,7 +2818,7 @@ public class StubService
             {
                 TryDelete(staged);
                 StubJournal.Remove(jf, opId);
-                _registry.RemoveForPath(path);
+                RollbackDisplaced(entry, prevItem, prevPathOther);
                 _registry.Save();
                 return (false, "File swap failed - original untouched: " + ex.Message);
             }
@@ -3535,6 +3561,7 @@ public class StubService
                             OpId = fj.OpId,
                             State = "stubbed",
                             StubbedAt = fj.CreatedAt,
+                            Kind = string.IsNullOrEmpty(fj.Kind) ? "movie" : fj.Kind, // legacy journal records predate Kind
                             Title = fj.Path == null ? null : System.IO.Path.GetFileNameWithoutExtension(fj.Path)
                         });
                         changed = true;
@@ -3546,10 +3573,17 @@ public class StubService
                     }
                     resolvedOpIds.Add(fj.OpId);
                 }
-                else if (pfs == ArchiveFileState.Exists && insp != null && insp.Kind == StubFormat.Kind.NotStub)
+                else if (pfs == ArchiveFileState.VerifiedMissing
+                    || (pfs == ArchiveFileState.Exists && insp != null && insp.Kind == StubFormat.Kind.NotStub))
                 {
-                    // original (or some real non-stub file) still in place: abort cleanly. Only remove the staged
-                    // temp when it verifiably is OUR stub for THIS operation.
+                    // original (or some real non-stub file) still in place, or the path
+                    // VERIFIABLY empty (swap never landed / stub removed since): abort
+                    // cleanly. A CONCLUSIVE absence must never defer: branch 2 keeps a
+                    // stubbing entry while the journal references its OpId, so deferring
+                    // it dead-ends the pair (the item refuses every operation until the
+                    // registry is hand-edited). Only genuinely inconclusive evidence
+                    // (uncertain storage, ambiguous format, foreign stub) defers.
+                    // Only remove the staged temp when it verifiably is OUR stub for THIS operation.
                     if (!string.IsNullOrEmpty(fj.TempPath) && File.Exists(fj.TempPath) && fj.TempPath.Contains(fj.OpId))
                     {
                         var t = StubFormat.Inspect(fj.TempPath);

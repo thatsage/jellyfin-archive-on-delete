@@ -111,11 +111,23 @@ public class StubRegistry
 
     private string CorruptionMarker => Path.Combine(_dataFolder, "registry.corruption.lock");
 
+    /// <summary>True when a corrupt-registry quarantine copy survives in the data
+    /// folder (the lockout marker may have failed to persist - see the ctor).</summary>
+    private bool HasQuarantinedCorruption()
+    {
+        try { return Directory.GetFiles(_dataFolder, Path.GetFileName(RegistryPath) + ".corrupt-*").Length > 0; }
+        catch { return false; } // data folder absent (first start) or unreadable: nothing proven
+    }
+
     public StubRegistry(string dataFolder)
     {
         _dataFolder = dataFolder;
         // the lockout marker survives restarts: quarantine is not self-healing
         if (File.Exists(CorruptionMarker)) CorruptionDetected = true;
+        // ...and the lockout must survive even when the marker write itself FAILED
+        // (disk-full hits the allocating marker write, not the metadata-only move):
+        // a surviving quarantine copy without a live registry.json is conclusive.
+        if (!CorruptionDetected && !File.Exists(RegistryPath) && HasQuarantinedCorruption()) CorruptionDetected = true;
         if (!File.Exists(RegistryPath)) { _entries = new List<StubEntry>(); return; }
         try
         {
@@ -263,17 +275,26 @@ public class StubRegistry
     {
         lock (_lock)
         {
+            string tmp = null;
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(RegistryPath));
                 var snapshot = _entries.Select(e => e.ShallowCopy()).ToList();
-                var tmp = RegistryPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                tmp = RegistryPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 File.WriteAllText(tmp, JsonConvert.SerializeObject(snapshot, Formatting.Indented), new UTF8Encoding(false));
                 using (var fs = new FileStream(tmp, FileMode.Open, FileAccess.Write)) fs.Flush(true); // power-cut durability before the rename
                 File.Move(tmp, RegistryPath, true);
+                tmp = null; // renamed: nothing left to clean
                 return true;
             }
-            catch { DiagnosticsLog.Record("registry-save-failed", "Registry persistence failed - changes are in memory only and will be retried"); return false; }
+            catch { TryCleanupTmp(tmp); DiagnosticsLog.Record("registry-save-failed", "Registry persistence failed - changes are in memory only and will be retried"); return false; }
         }
+    }
+
+    /// <summary>Best-effort removal of a half-written temp file (failed-save litter).</summary>
+    private static void TryCleanupTmp(string tmp)
+    {
+        if (tmp == null) return;
+        try { File.Delete(tmp); } catch { }
     }
 }

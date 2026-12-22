@@ -15,6 +15,7 @@ public class JournalEntry
     public string ItemId { get; set; }
     public string Path { get; set; }
     public string TempPath { get; set; }        // staged stub waiting to be swapped in
+    public string Kind { get; set; }            // item kind at intent time ("movie"/"episode"/...); null on legacy records
     public string CreatedAt { get; set; }
 }
 
@@ -102,6 +103,7 @@ public static class StubJournal
     {
         lock (Lock)
         {
+            string tmp = null;
             try
             {
                 if (IsLockedOut(dataFolder)) return false; // lockout stands: refuse, never write
@@ -112,13 +114,14 @@ public static class StubJournal
                     catch { QuarantineCorrupt(dataFolder, f); return false; } // corrupt existing: quarantine + lock, refuse
                 }
                 Directory.CreateDirectory(dataFolder);
-                var tmp = f + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                tmp = f + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 File.WriteAllText(tmp, JsonConvert.SerializeObject(entries, Formatting.None), new System.Text.UTF8Encoding(false));
                 using (var fs = new FileStream(tmp, FileMode.Open, FileAccess.Write)) fs.Flush(true); // power-cut durability before the rename
                 File.Move(tmp, f, true);
+                tmp = null; // renamed: nothing left to clean
                 return true;
             }
-            catch { return false; }
+            catch { if (tmp != null) { try { File.Delete(tmp); } catch { } } return false; } // failed-write litter never stays behind
         }
     }
 

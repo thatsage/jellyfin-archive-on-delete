@@ -8165,6 +8165,164 @@ Test("TAG2 user replaces tags after failed apply: repair never claims them, rest
     Check("TAG2 user Archived tag survives restore/strip", item.Tags != null && item.Tags.Any(t => string.Equals(t, "Archived", StringComparison.OrdinalIgnoreCase)), item.Tags == null ? "null" : string.Join(",", item.Tags));
     Check("TAG2 user Favorite tag survives restore/strip", item.Tags != null && item.Tags.Any(t => string.Equals(t, "Favorite", StringComparison.OrdinalIgnoreCase)), item.Tags == null ? "null" : string.Join(",", item.Tags));
 });
+// ============ final independent-audit round (86b0824): SESS1/JRNL1/JRNL2/ROLL1/QUAR1/CENS1/EXCL1 ============
+Test("SESS1 IsPlayingNow sees real user sessions (dead-guard regression)", () =>
+{
+    // Replicates REAL Jellyfin SessionManager.GetSessions filtering (v12.4): with
+    // isApiKey=false and an empty requested user the caller is non-admin, so only
+    // sessions of the requested (empty) user survive - every REAL session is
+    // filtered out. isApiKey=true takes the trusted branch: no user filtering.
+    var playingUser = Guid.NewGuid();
+    var env0 = MakeEnv();
+    var item = MovieFile(BigFile(Path.Combine(env0.Data, "s1.mkv"), 300000));
+    var live = new List<MediaBrowser.Model.Dto.SessionInfoDto>
+    {
+        new MediaBrowser.Model.Dto.SessionInfoDto { UserId = playingUser, DeviceId = "dev1", NowPlayingItem = new MediaBrowser.Model.Dto.BaseItemDto { Id = item.Id } }
+    };
+    List<MediaBrowser.Model.Dto.SessionInfoDto> RealFilter(Guid req, bool isApiKey) =>
+        isApiKey ? live : live.Where(s => s.UserId == Guid.Empty || s.UserId == req).ToList();
+    var env = MakeEnv(item: item, sessOverride: (m, a) => m.Name == "GetSessions" ? RealFilter((Guid)a[0], a.Length > 4 && a[4] is bool b && b) : null);
+    Check("SESS1 control: session survives owner-scoped query", RealFilter(playingUser, false).Count == 1, "fake not faithful");
+    Check("SESS1 IsPlayingNow true while a real user session plays", env.Svc.IsPlayingNow(item), "guard blind: real session filtered out");
+});
+Test("JRNL1 conclusive absence resolves the journal record; stubbing entry never wedges", () =>
+{
+    // Variant A: commit-save failed, then the stub file vanishes before restart.
+    // VerifiedMissing is CONCLUSIVE absence: Reconcile must abort cleanly (record
+    // resolved, stubbing entry dropped) - deferring it forever dead-ends the pair
+    // because branch 2 keeps the entry while the journal references its OpId.
+    var data = Path.Combine(tmpRoot, "jrnl1-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = Path.Combine(data, "M.mkv");
+    var item = MovieFile(BigFile(pth, 400000), "M");
+    var reg = new FailAfterSave(data) { FailFrom = 2 }; // pre-swap intent save OK, COMMIT save fails
+    var env = MakeEnv(item: item, data: data, reg: reg);
+    var (ok, msg) = env.Svc.StubItemCoreForUser(item, "api-key");
+    Check("JRNL1 archive reported persist-pending", ok && StubService.IsPersistPending(msg), msg ?? "null");
+    File.Delete(pth); // stub vanishes (OS delete / storage loss) before any restart
+    var reg2 = new StubRegistry(data); // disk still says "stubbing"
+    var env2 = MakeEnv(item: item, data: data, reg: reg2); // restart: Reconcile
+    Check("JRNL1 entry not stuck in stubbing", reg2.FindByItem(item.Id.ToString()) == null, reg2.FindByItem(item.Id.ToString())?.State ?? "null");
+    Check("JRNL1 journal record resolved", StubJournal.Load(data).Count == 0, "count=" + StubJournal.Load(data).Count);
+    // Variant B: commit-save failed, user purges before restart (purge removes the
+    // stub file) - the record must resolve on restart, not linger as log noise.
+    var dataB = Path.Combine(tmpRoot, "jrnl1b-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dataB);
+    var pthB = Path.Combine(dataB, "M.mkv");
+    var itemB = MovieFile(BigFile(pthB, 400000), "M");
+    var regB = new FailAfterSave(dataB) { FailFrom = 2 };
+    var envB = MakeEnv(item: itemB, data: dataB, reg: regB);
+    var (okB, msgB) = envB.Svc.StubItemCoreForUser(itemB, "api-key");
+    Check("JRNL1B archive reported persist-pending", okB && StubService.IsPersistPending(msgB), msgB ?? "null");
+    regB.FailFrom = int.MaxValue;
+    var (pok, pmsg) = envB.Svc.PurgeItem(itemB.Id.ToString());
+    Check("JRNL1B purge ok", pok, pmsg ?? "null");
+    var reg2B = new StubRegistry(dataB);
+    var env2B = MakeEnv(item: itemB, data: dataB, reg: reg2B); // restart: Reconcile
+    Check("JRNL1B state deleted after restart", reg2B.FindByItem(itemB.Id.ToString())?.State == "deleted", reg2B.FindByItem(itemB.Id.ToString())?.State ?? "null");
+    Check("JRNL1B journal record resolved (not deferred forever)", StubJournal.Load(dataB).Count == 0, "count=" + StubJournal.Load(dataB).Count);
+});
+Test("JRNL2 rebuild records the journaled Kind (episode stays episode)", () =>
+{
+    var data = Path.Combine(tmpRoot, "jrnl2-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = Path.Combine(data, "v.mkv");
+    WriteStub(pth, "opK");
+    var id = Guid.NewGuid().ToString();
+    StubJournal.Upsert(data, new JournalEntry { OpId = "opK", Phase = JournalPhase.Preparing, Action = "stub", ItemId = id, Path = pth, TempPath = pth + ".aod-opK.tmp", Kind = "episode", CreatedAt = DateTime.UtcNow.ToString("o") });
+    var reg = new FailAfterSave(data) { FailFrom = 1 }; // the reconcile commit save fails
+    var env = MakeEnv(item: null, data: data, reg: reg);
+    var reg2 = new StubRegistry(data); // restart: disk never got the rebuild
+    var env2 = MakeEnv(item: null, data: data, reg: reg2);
+    Check("JRNL2 rebuilt after restart", reg2.FindByItem(id) != null && reg2.FindByItem(id).State == "stubbed", reg2.FindByItem(id)?.State ?? "null");
+    Check("JRNL2 rebuilt Kind from journal (episode)", reg2.FindByItem(id)?.Kind == "episode", reg2.FindByItem(id)?.Kind ?? "null");
+});
+Test("ROLL1 stub-failure paths keep displaced records (tombstone + prior)", () =>
+{
+    var data = Path.Combine(tmpRoot, "roll1-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(Path.Combine(data, "M"));
+    var pth = Path.Combine(data, "M", "M.mkv");
+    BigFile(pth, 400000);
+    var item = MovieFile(pth);
+    var env = MakeEnv(item: item, data: data);
+    // seed AFTER construction: the ctor's Reconcile would flip a tombstone whose file
+    // reappeared (IsDefinitelyReal) to restored
+    var otherId = Guid.NewGuid().ToString();
+    PutEntry(env.Reg, otherId, pth, "deleted", "old-op");
+    var priorId = item.Id.ToString();
+    var prior = new StubEntry { ItemId = priorId, Path = Path.Combine(data, "M", "OldName.mkv"), State = "restored", Kind = "movie", Title = "Old", StubbedAt = DateTime.UtcNow.AddDays(-2).ToString("o") };
+    env.Reg.Put(prior); env.Reg.Save();
+    Check("ROLL1 preconditions", env.Reg.FindByItem(otherId) != null && env.Reg.FindByItem(priorId) != null);
+    // block the swap: an open handle whose share excludes Delete makes the replace fail
+    using (var blocker = new FileStream(pth, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Write))
+    {
+        var (ok, msg) = env.Svc.StubItemCoreForUser(item, env.User.Id.ToString());
+        Check("ROLL1 swap failed honestly", !ok && msg.Contains("swap failed"), msg ?? "null");
+    }
+    Check("ROLL1 original untouched", File.Exists(pth) && new FileInfo(pth).Length == 400000 && !StubFormat.Inspect(pth).IsConfirmedStub);
+    var tomb = env.Reg.FindByItem(otherId);
+    var own = env.Reg.FindByItem(priorId);
+    Check("ROLL1 other item's tombstone preserved", tomb != null && tomb.State == "deleted", tomb == null ? "GONE" : tomb.State);
+    Check("ROLL1 own prior record preserved", own != null && own.State == "restored", own == null ? "GONE" : own.State);
+    var disk = System.IO.File.ReadAllText(Path.Combine(data, "registry.json"));
+    Check("ROLL1 tombstone NOT lost on disk", disk.Contains(otherId), "tombstone missing from registry.json");
+    Check("ROLL1 prior record NOT lost on disk", disk.Contains(priorId), "prior record missing from registry.json");
+});
+Test("QUAR1 quarantine lockout survives marker-write failure across restart", () =>
+{
+    var data = Path.Combine(tmpRoot, "quar1-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    File.WriteAllText(Path.Combine(data, "registry.json"), "{ this is not json !!!");
+    Directory.CreateDirectory(Path.Combine(data, "registry.corruption.lock")); // blocks the marker write
+    var reg = new StubRegistry(data);
+    Check("QUAR1 first run locked (in-memory)", reg.CorruptionDetected, "flag=" + reg.CorruptionDetected);
+    Check("QUAR1 corrupt file preserved", Directory.GetFiles(data, "registry.json.corrupt-*").Length == 1, string.Join(",", Directory.GetFiles(data)));
+    var reg2 = new StubRegistry(data); // restart: the marker write had failed
+    Check("QUAR1 restart still locked out (derived from quarantine copy)", reg2.CorruptionDetected, "flag=" + reg2.CorruptionDetected);
+    var pth = BigFile(Path.Combine(data, "v.mkv"), 100000);
+    var item = MovieFile(pth);
+    var env = MakeEnv(item: item, data: data, reg: reg2);
+    var r = env.Svc.StubItemCore(item);
+    Check("QUAR1 archive refused while locked out", !r.ok, r.message ?? "null");
+});
+Test("CENS1 repair census counts every fulfillable archived state", () =>
+{
+    var data = Path.Combine(tmpRoot, "cens1-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var series = new FakeSeries(); series.Id = Guid.NewGuid(); series.Name = "Show"; series.Path = showDir;
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir; season.ParentId = series.Id; season.SeriesId = series.Id;
+    var ep1 = new FakeEpisode(); ep1.Id = Guid.NewGuid(); ep1.Name = "E1"; ep1.SeriesId = series.Id; ep1.ParentId = season.Id; ep1.Path = Path.Combine(showDir, "S01E01.mkv");
+    var ep2 = new FakeEpisode(); ep2.Id = Guid.NewGuid(); ep2.Name = "E2"; ep2.SeriesId = series.Id; ep2.ParentId = season.Id; ep2.Path = Path.Combine(showDir, "S01E02.mkv");
+    var ep3 = new FakeEpisode(); ep3.Id = Guid.NewGuid(); ep3.Name = "E3"; ep3.SeriesId = series.Id; ep3.ParentId = season.Id; ep3.Path = Path.Combine(showDir, "S01E03.mkv");
+    WriteStub(ep1.Path, "op-c1");   // stubbed: fulfillable
+    BigFile(ep3.Path, 300000);      // real media, no entry: not archived
+    // ep2: entry "missing", no file at the path - fulfillable, stays missing
+    var children = new List<BaseItem> { series, season, ep1, ep2, ep3 };
+    var env = MakeEnv(item: ep1, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(x => x.Id == g) : null;
+        return null;
+    });
+    PutEntry(env.Reg, ep1.Id.ToString(), ep1.Path, "stubbed", "op-c1");
+    PutEntry(env.Reg, ep2.Id.ToString(), ep2.Path, "missing", "op-c2");
+    DiagnosticsLog.Clear();
+    env.Svc.RepairIndicators();
+    var msg = DiagnosticsLog.Snapshot().FirstOrDefault(x => x.Code == "repair-partial")?.Message ?? "";
+    Check("CENS1 census counts stubbed+missing (2/3)", msg.Contains("2/3"), msg.Length == 0 ? "no repair-partial recorded" : msg);
+});
+Test("EXCL1 candidate listing honors excluded paths", () =>
+{
+    var data = Path.Combine(tmpRoot, "excl1-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "M.mkv"), 300000);
+    var item = MovieFile(pth, "M");
+    var env = MakeEnv(item: item, data: data, cfg: c => c.ExcludedPaths = data);
+    var cands = env.Svc.GetCandidates(true);
+    Check("EXCL1 excluded path not listed", !cands.Any(c => c.Path == pth), "list=" + string.Join(",", cands.Select(c => c.Path)));
+    var env2 = MakeEnv(item: item, data: data);
+    Check("EXCL1 control: listed when not excluded", env2.Svc.GetCandidates(true).Any(c => c.Path == pth), "not listed");
+});
 Test("RPE1 repair requires our own stub evidence: ambiguous or foreign files never mark leaf or containers", () =>
 {
     // leaf: ambiguous file at the recorded path
