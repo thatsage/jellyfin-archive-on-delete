@@ -8087,6 +8087,169 @@ Test("AUD7b legacy episode record: renamed match still refused, exact-path resto
     Check("AUD7b exact-path restoration works on legacy record", env.Reg.FindByItem(oldItem.Id.ToString())?.State == "restored", env.Reg.FindByItem(oldItem.Id.ToString())?.State);
     Check("AUD7b restored item markers stripped", oldItem.Name == "E01", oldItem.Name);
 });
+Test("AS1 auto-archive age gate requires an established completed-watch date (release blocker)", () =>
+{
+    var alice = HU.NewUser("alice");
+    var bob = HU.NewUser("bob");
+    object Ud(User u, bool played, DateTime? lastPlayed)
+    {
+        var o = System.Runtime.Serialization.FormatterServices.GetUninitializedObject(HU.UserDataT);
+        HU.UserDataT.GetProperty("Played")?.SetValue(o, played);
+        if (lastPlayed != null) HU.UserDataT.GetProperty("LastPlayedDate")?.SetValue(o, lastPlayed.Value);
+        return o;
+    }
+    (bool stubbed, int entries) RunEnv(string tag, Func<User, object> udFor)
+    {
+        var data = Path.Combine(tmpRoot, tag + "-" + Guid.NewGuid().ToString("N"));
+        var pth = BigFile(Path.Combine(data, "M.mkv"), 400000);
+        var mv = MovieFile(pth, "M");
+        var ud = (IUserDataManager)MakeProxy(typeof(IUserDataManager), (m, a) => m.Name != "GetUserData" ? null : udFor((User)a[0]));
+        var env = MakeEnv(item: mv, data: data, cfg: c => c.AutoStubDaysOld = 30,
+            userOverride: (m, a) =>
+            {
+                if (m.Name == "GetUsers") return new List<User> { alice, bob };
+                if (m.Name == "GetUserById" && a[0] is Guid g) return g == alice.Id ? alice : bob;
+                return null;
+            },
+            svcFactory: (lib, _, users, reg, sess, log) => new StubService(lib, ud, users, reg, sess, log));
+        env.Svc.AutoStubAsync(new Progress<double>(), System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+        return (StubFormat.Inspect(pth).IsConfirmedStub, env.Reg.Snapshot().Count);
+    }
+    // blocker scenario: alice watched with NO recorded playback date; bob started 60 days
+    // ago and never finished. No established completed-watch date => never auto-archived.
+    var a = RunEnv("as1a", u => u.Id == alice.Id ? Ud(u, true, null) : Ud(u, false, DateTime.UtcNow.AddDays(-60)));
+    Check("AS1 no completed-watch date => original preserved", !a.stubbed && a.entries == 0, "stub=" + a.stubbed + " entries=" + a.entries);
+    // control: established OLD completed watch + an older unfinished session => archives.
+    var b = RunEnv("as1b", u => u.Id == alice.Id ? Ud(u, true, DateTime.UtcNow.AddDays(-45)) : Ud(u, false, DateTime.UtcNow.AddDays(-60)));
+    Check("AS1 established old completed watch archives", b.stubbed && b.entries == 1, "stub=" + b.stubbed + " entries=" + b.entries);
+});
+Test("TAG1 failed tag persist + restore before retry leaves no archived tag on restored media", () =>
+{
+    var data = Path.Combine(tmpRoot, "tag1-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var item = MovieFile(BigFile(Path.Combine(data, "M.mkv"), 400000));
+    var env = MakeEnv(item: item, data: data, persistResult: false); // every metadata persist fails
+    env.Svc.StubItemCoreForUser(item, env.User.Id.ToString());
+    Check("TAG1 tag present in memory after failed apply", item.Tags != null && item.Tags.Any(t => string.Equals(t, StubService.ArchiveTag, StringComparison.Ordinal)), string.Join(",", item.Tags ?? Array.Empty<string>()));
+    // restoration lands BEFORE any retry could record ownership
+    env.Reg.Mutate(item.Id.ToString(), e => e.State = "restored");
+    env.Reg.Save();
+    env.Svc.RepairIndicators(); // restored entry -> StripMarkers
+    Check("TAG1 no archived tag on restored media", item.Tags == null || !item.Tags.Any(t => string.Equals(t, StubService.ArchiveTag, StringComparison.Ordinal)), string.Join(",", item.Tags ?? Array.Empty<string>()));
+});
+Test("RPE1 repair requires our own stub evidence: ambiguous or foreign files never mark leaf or containers", () =>
+{
+    // leaf: ambiguous file at the recorded path
+    var data = Path.Combine(tmpRoot, "rpe1-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = Path.Combine(data, "M.mkv");
+    File.WriteAllBytes(pth, new byte[1000]); // small unsigned = ambiguous
+    var item = MovieFile(pth, "M");
+    var env = MakeEnv(item: item, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return new List<BaseItem> { item };
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g && g == item.Id ? item : null;
+        return null;
+    });
+    PutEntry(env.Reg, item.Id.ToString(), pth, "stubbed", "op-rpe1");
+    var r = env.Svc.RepairIndicators();
+    Check("RPE1 ambiguous file not marked", !item.Name.EndsWith(StubService.TitleMarker), item.Name);
+    Check("RPE1 ambiguous counted unresolved", r.Unresolved >= 1, "unresolved=" + r.Unresolved);
+
+    // leaf: a stub belonging to ANOTHER operation
+    var data2 = Path.Combine(tmpRoot, "rpe1f-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data2);
+    var pth2 = Path.Combine(data2, "F.mkv"); WriteStub(pth2, "op-FOREIGN");
+    var item2 = MovieFile(pth2, "F");
+    var env2 = MakeEnv(item: item2, data: data2, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") return VFs(data2);
+        if (m.Name == "GetItemList") return new List<BaseItem> { item2 };
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g && g == item2.Id ? item2 : null;
+        return null;
+    });
+    PutEntry(env2.Reg, item2.Id.ToString(), pth2, "stubbed", "op-mine");
+    env2.Svc.RepairIndicators();
+    Check("RPE1 foreign-op stub not marked", !item2.Name.EndsWith(StubService.TitleMarker), item2.Name);
+
+    // container: an ambiguous episode keeps series/season unmarked
+    var data3 = Path.Combine(tmpRoot, "rpe1c-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data3, "Show"); Directory.CreateDirectory(showDir);
+    var series = new FakeSeries(); series.Id = Guid.NewGuid(); series.Name = "Show"; series.Path = Path.Combine(data3, "Show");
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir; season.ParentId = series.Id; season.SeriesId = series.Id;
+    var ep = new FakeEpisode(); ep.Id = Guid.NewGuid(); ep.Name = "E1"; ep.SeriesId = series.Id; ep.ParentId = season.Id;
+    ep.Path = Path.Combine(showDir, "S01E01.mkv");
+    File.WriteAllBytes(ep.Path, new byte[1000]); // ambiguous
+    var children = new List<BaseItem> { series, season, ep };
+    var env3 = MakeEnv(item: ep, data: data3, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") return VFs(data3);
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(x => x.Id == g) : null;
+        return null;
+    });
+    PutEntry(env3.Reg, ep.Id.ToString(), ep.Path, "stubbed", "op-rpe1c");
+    env3.Svc.RepairIndicators();
+    Check("RPE1 ambiguous episode: series not marked", !series.Name.EndsWith(StubService.TitleMarker), series.Name);
+    Check("RPE1 ambiguous episode: season not marked", !season.Name.EndsWith(StubService.TitleMarker), season.Name);
+});
+Test("RPO1 damaged modern stub without op-id never promotes missing (legacy still promotes)", () =>
+{
+    var data = Path.Combine(tmpRoot, "rpo1-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = Path.Combine(data, "x.mkv");
+    File.WriteAllText(pth, StubFormat.MagicPrefix + "\n"); // modern confirmed header, NO op-id
+    var reg = new StubRegistry(data);
+    PutEntry(reg, Guid.NewGuid().ToString(), pth, "missing", "op-rpo1");
+    var env = MakeEnv(item: null, data: data, reg: reg);
+    Check("RPO1 stays missing (damaged modern header proves nothing)", EntryState(reg, pth) == "missing", EntryState(reg, pth) ?? "null");
+
+    // control: a LEGACY placeholder (no op-id by design) still promotes - AUD5 compat kept
+    var data2 = Path.Combine(tmpRoot, "rpo1l-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data2);
+    var pth2 = Path.Combine(data2, "y.mkv");
+    File.WriteAllText(pth2, StubFormat.LegacyMagic);
+    var reg2 = new StubRegistry(data2);
+    PutEntry(reg2, Guid.NewGuid().ToString(), pth2, "missing", "op-rpo1l");
+    var env2 = MakeEnv(item: null, data: data2, reg: reg2);
+    Check("RPO1 legacy placeholder still promotes", EntryState(reg2, pth2) == "stubbed", EntryState(reg2, pth2) ?? "null");
+});
+Test("RPH1 strip persist failure is not counted as repaired (honest cleanup)", () =>
+{
+    var data = Path.Combine(tmpRoot, "rph1-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var pth = Path.Combine(data, "M.mkv");
+    WriteStub(pth, "op-rph1");
+    var item = MovieFile(pth, "M");
+    var env = MakeEnv(item: item, data: data, persistResult: false); // every metadata persist fails
+    PutEntry(env.Reg, item.Id.ToString(), pth, "restored", "op-rph1");
+    item.Name = "M" + StubService.TitleMarker;
+    var r = env.Svc.RepairIndicators();
+    Check("RPH1 rejected strip persist NOT counted as repaired", r.Repaired == 0, "repaired=" + r.Repaired);
+    Check("RPH1 the attempt still ran in memory (pending retry stands)", item.Name == "M", item.Name);
+});
+Test("RPC1 repair visits parent containers when all archived episodes went missing", () =>
+{
+    var data = Path.Combine(tmpRoot, "rpc1-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var series = new FakeSeries(); series.Id = Guid.NewGuid(); series.Name = "Show"; series.Path = Path.Combine(data, "Show");
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir; season.ParentId = series.Id; season.SeriesId = series.Id;
+    var ep = new FakeEpisode(); ep.Id = Guid.NewGuid(); ep.Name = "E1"; ep.SeriesId = series.Id; ep.ParentId = season.Id;
+    ep.Path = Path.Combine(showDir, "S01E01.mkv"); // no file: every placeholder is gone
+    var children = new List<BaseItem> { series, season, ep };
+    var env = MakeEnv(item: ep, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(x => x.Id == g) : null;
+        return null;
+    });
+    PutEntry(env.Reg, ep.Id.ToString(), ep.Path, "missing", "op-rpc1");
+    env.Svc.RepairIndicators();
+    Check("RPC1 series visited and marked (missing episodes are still archive records)", series.Name.EndsWith(StubService.TitleMarker), series.Name);
+    Check("RPC1 season visited and marked", season.Name.EndsWith(StubService.TitleMarker), season.Name);
+});
 Test("FF6 movie identity guards: shared-key requirement, conflicts, foreign library root", () =>
 {
     var (env, added, _, _, oldPath, oldItem, data) = FulfilEnv("ff6");

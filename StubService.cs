@@ -184,7 +184,7 @@ public class StubService
                 AddArchiveTag(item);
                 changed = true;
                 tagOurs = true;
-                _tagOwnershipPending[id] = 0; // retry can record ownership even if this persist fails
+                _tagOwnershipPending[id] = item.Tags; // retry can record ownership even if this persist fails
                 // Remember that OUR tag is on the item: only this tag is removed on
                 // verified restore; a pre-created "Archived" tag is never touched.
                 // Ownership is recorded in the registry only after a successful metadata persist.
@@ -380,7 +380,9 @@ public class StubService
     // Session-only: we added the Archived tag in memory but metadata persist failed before
     // ownership could be recorded. Same-session retry must still record TagAdded (restart
     // is covered because the failed persist left no tag in DB, so apply will re-add it).
-    private readonly ConcurrentDictionary<string, byte> _tagOwnershipPending = new(StringComparer.Ordinal);
+    // The value is the exact Tags array instance we built: a strip may only remove THAT
+    // instance (ours, never persisted) - a since-replaced array is someone else's tag.
+    private readonly ConcurrentDictionary<string, string[]> _tagOwnershipPending = new(StringComparer.Ordinal);
 
     private bool StripMarkers(BaseItem item)
     {
@@ -463,10 +465,14 @@ public class StubService
         if (tags != null && tags.Any(t => string.Equals(t, ArchiveTag, StringComparison.OrdinalIgnoreCase)))
         {
             // Leaves: ONLY the tag the plugin recorded adding (registry TagAdded) goes -
-            // a pre-existing user/provider tag stays. Containers have no registry entry;
-            // the sidecar carries the same proof (a "tag" claim) - a user-created tag
-            // on a container is never removed.
-            var removeTag = ent != null ? ent.TagAdded : claims != null && claims.Contains("tag");
+            // a pre-existing user/provider tag stays. The one exception: a tag whose
+            // ownership persist FAILED this session is provably ours when the item still
+            // carries the exact array instance we built (a restore before any retry must
+            // not ship it to the repository); a replaced array is never ours to remove.
+            // Containers have no registry entry; the sidecar carries the same proof.
+            var removeTag = ent != null
+                ? (ent.TagAdded || (_tagOwnershipPending.TryGetValue(item.Id.ToString(), out var pendTags) && ReferenceEquals(pendTags, item.Tags)))
+                : claims != null && claims.Contains("tag");
             if (removeTag)
             {
                 item.Tags = tags.Where(t => !string.Equals(t, ArchiveTag, StringComparison.OrdinalIgnoreCase)).ToArray();
@@ -483,9 +489,10 @@ public class StubService
         // failed (sidecar/claims were retained). Retry the persist so same-session
         // cleanup can complete; restart is covered by the sidecar on disk.
         var containerStripRetry = container && ent == null && !changed && (_containerClaimRetry.ContainsKey(item.Id.ToString()) || HasContainerTagMarker(item.Id.ToString()));
+        var persisted = true;
         if (changed || pending || applyPend || containerStripRetry)
         {
-            var persisted = PersistItem(item);
+            persisted = PersistItem(item);
             // The pending flag lives until ALL of the
             // cleanup is done - repository accepted the new image paths (persist), every
             // badge reference is restored (no ImageInfo points at badge artwork) AND the
@@ -515,6 +522,10 @@ public class StubService
             // post-restart retries can still prove ownership.
             if (ent == null && container && (changed || containerStripRetry) && persisted) DeleteContainerTagMarker(item.Id.ToString());
         }
+        // Honest reporting (mirrors ApplyMarkers / S2): a strip whose metadata persist the
+        // repository did NOT confirm is a pending retry (MarkersPending), not a completed
+        // repair - the in-memory cleanup happened, the counts must not claim success.
+        if (changed && !persisted) changed = false;
         return changed;
     }
 
@@ -1351,9 +1362,23 @@ public class StubService
             var ent = _registry.FindByItem(ep.Id.ToString());
             if (ent == null || !IsFulfillable(ent.State)) continue;
             var pfs = ArchiveFileProbe.Probe(ent.Path);
-            if (pfs == ArchiveFileState.Uncertain || (pfs == ArchiveFileState.Exists && IsDefinitelyReal(ent.Path))) return true;
+            if (pfs == ArchiveFileState.Uncertain) return true;
+            if (pfs == ArchiveFileState.Exists && !StubEvidenceOurs(ent)) return true;
         }
         return false;
+    }
+
+    /// <summary>Repair evidence gate: the file at a recorded path proves "this record is
+    /// archived" ONLY when it is a confirmed plugin stub - and for a modern record with an
+    /// op-id, one whose op-id matches (the RemoveStubVerified / AUD5 rule). Real media,
+    /// ambiguous files and another operation's stub prove nothing: repair is cosmetic and
+    /// must never mark on those.</summary>
+    private static bool StubEvidenceOurs(StubEntry e)
+    {
+        var insp = StubFormat.Inspect(e.Path);
+        if (!insp.IsConfirmedStub) return false;
+        return insp.Kind != StubFormat.Kind.Confirmed || string.IsNullOrEmpty(e.OpId)
+            || (!string.IsNullOrEmpty(insp.OpId) && string.Equals(insp.OpId, e.OpId, StringComparison.Ordinal));
     }
 
     /// <summary>Recompute one container's derived indicators: FULLY archived -> apply the
@@ -1985,7 +2010,11 @@ public class StubService
         var ids = new HashSet<string>();
         foreach (var e in _registry.Snapshot())
         {
-            if (e.State != "stubbed") continue;
+            // Fulfillable states (stubbed AND missing/awaiting-restoration/re-requested):
+            // containers must follow the SAME "archived record" definition
+            // ContainerArchiveStatus uses, so a container whose episodes all went missing
+            // is still visited instead of silently overlooked.
+            if (!IsFulfillable(e.State)) continue;
             var ep = GetItemById(e.ItemId) as Episode;
             if (ep == null) continue;
             if (ep.SeriesId != Guid.Empty) ids.Add(ep.SeriesId.ToString());
@@ -2130,10 +2159,10 @@ public class StubService
                             unresolved++;
                             DiagnosticsLog.Record("repair-uncertain", "Repair: item #" + n + " file evidence uncertain - skipped");
                         }
-                        else if (pfs == ArchiveFileState.Exists && IsDefinitelyReal(e.Path))
+                        else if (pfs == ArchiveFileState.Exists && !StubEvidenceOurs(e))
                         {
                             unresolved++;
-                            DiagnosticsLog.Record("repair-real-file", "Repair: item #" + n + " real file at recorded path - skipped (not marked archived)");
+                            DiagnosticsLog.Record("repair-evidence-not-ours", "Repair: item #" + n + " file at recorded path proves no archive of this record (real/ambiguous/foreign stub) - skipped");
                         }
                         else
                         {
@@ -3676,7 +3705,11 @@ public class StubService
                     var insp2 = StubFormat.Inspect(live.Path);
                     if (insp2.IsConfirmedStub)
                     {
-                        var opMatch = string.IsNullOrEmpty(live.OpId) || string.IsNullOrEmpty(insp2.OpId) || string.Equals(live.OpId, insp2.OpId, StringComparison.Ordinal);
+                        // Mirror RemoveStubVerified (AUD5): a modern record requires a
+                        // matching non-empty op-id on a modern confirmed stub; a damaged
+                        // (op-id-less) modern header proves nothing, legacy stays compatible.
+                        var opMatch = string.IsNullOrEmpty(live.OpId) || insp2.Kind != StubFormat.Kind.Confirmed
+                            || (!string.IsNullOrEmpty(insp2.OpId) && string.Equals(live.OpId, insp2.OpId, StringComparison.Ordinal));
                         if (live.State == "missing" && opMatch)
                         {
                             _registry.Mutate(live.ItemId, x => x.State = "stubbed"); // owned placeholder returned
@@ -3730,10 +3763,12 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
         var candidates = GetCandidates(true)
             .Where(c =>
             {
-                var lastActivity = c.LastActivity ?? c.LastPlayed;
-                return !c.Stubbed && lastActivity != null && lastActivity < cutoff;
+                // The age gate needs an ESTABLISHED completed-watch date; playback activity
+                // from ANY user at/after the cutoff (including unfinished) vetoes archival.
+                return !c.Stubbed && c.LastPlayed != null && c.LastPlayed < cutoff
+                    && (c.LastActivity == null || c.LastActivity < cutoff);
             })
-            .OrderBy(c => c.LastActivity ?? c.LastPlayed)
+            .OrderBy(c => c.LastPlayed)
             .ToList();
         var done = 0;
         foreach (var c in candidates)
@@ -3742,9 +3777,11 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
             // Revalidate immediately before execution: recent playback (including unfinished) or state changes must block.
             var item = GetItemById(c.ItemId);
             if (item == null) { done++; progress.Report(candidates.Count > 0 ? 100.0 * done / candidates.Count : 100); continue; }
-            var (watchedBy, _, lastActivity) = WatchState(item);
-            var activity = lastActivity;
-            if (watchedBy.Count == 0 || activity == null || activity >= cutoff || IsPlaying(item))
+            var (watchedBy, lastWatched, lastActivity) = WatchState(item);
+            // Revalidate immediately before execution: an established completed-watch date
+            // gates the age; recent activity from anyone (incl. unfinished) or playing vetoes.
+            if (watchedBy.Count == 0 || lastWatched == null || lastWatched >= cutoff
+                || (lastActivity != null && lastActivity >= cutoff) || IsPlaying(item))
             {
                 done++; progress.Report(candidates.Count > 0 ? 100.0 * done / candidates.Count : 100); continue;
             }
