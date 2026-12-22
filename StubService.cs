@@ -1334,6 +1334,28 @@ public class StubService
         catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: container episode lookup failed for {Id} - unknown (no destructive action)", container.Id); DiagnosticsLog.Record("container-lookup-failed", "Container episode lookup failed - treated as unknown"); return null; }
     }
 
+    /// <summary>Repair-only file-evidence guard: the registry says "fully archived", but a
+    /// fulfillable episode holds DEFINITELY real media (or uncertain storage) at its recorded
+    /// path - a restoration that happened without events or reconciliation. Repair is
+    /// cosmetic: conflicting evidence must neither MARK the container (the episode is not
+    /// actually archived) nor STRIP it (stripping stays for a definite false status). Never
+    /// runs on the event path - the per-episode file I/O stays scoped to the manual pass.</summary>
+    private bool ContainerFileEvidenceConflicts(BaseItem container)
+    {
+        var q = new InternalItemsQuery { Recursive = true, IncludeItemTypes = new[] { BaseItemKind.Episode }, AncestorIds = new[] { container.Id } };
+        var eps = _library.GetItemList(q);
+        if (eps == null) return false; // ContainerArchiveStatus already answered null for that case
+        foreach (var ep in eps.OfType<Episode>())
+        {
+            if (ep.IsVirtualItem) continue;
+            var ent = _registry.FindByItem(ep.Id.ToString());
+            if (ent == null || !IsFulfillable(ent.State)) continue;
+            var pfs = ArchiveFileProbe.Probe(ent.Path);
+            if (pfs == ArchiveFileState.Uncertain || (pfs == ArchiveFileState.Exists && IsDefinitelyReal(ent.Path))) return true;
+        }
+        return false;
+    }
+
     /// <summary>Recompute one container's derived indicators: FULLY archived -> apply the
     /// leaf markers (and the badge, same throttle/gates); otherwise strip them. Idempotent:
     /// the per-item gates + persist-only-on-change make the inline ItemUpdated bounce a
@@ -2044,10 +2066,15 @@ public class StubService
                         continue;
                     }
                     var cStatus = ContainerArchiveStatus(c);
+                    // registry says archived, file evidence says otherwise (silent restoration):
+                    // treat as unknown for this cosmetic pass - neither mark nor strip
+                    var conflict = cStatus == true && ContainerFileEvidenceConflicts(c);
+                    if (conflict) cStatus = null;
                     if (cStatus == null)
                     {
                         unresolved++;
-                        DiagnosticsLog.Record("repair-container-unknown", "Repair: container #" + n + " episode evidence unknown - skipped");
+                        DiagnosticsLog.Record(conflict ? "repair-container-evidence-conflict" : "repair-container-unknown",
+                            "Repair: container #" + n + (conflict ? " episode file evidence conflicts with registry - skipped" : " episode evidence unknown - skipped"));
                     }
                     else if (cStatus == true)
                     {

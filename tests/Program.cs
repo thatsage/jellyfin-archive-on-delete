@@ -8023,6 +8023,70 @@ Test("AUD4 restored real media with stale registry state never marks the parent 
     Check("AUD4 truly archived sibling untouched", StubFormat.Inspect(e2.Path).IsConfirmedStub && env.Reg.FindByItem(e2.Id.ToString())?.State == "stubbed",
         "e2state=" + env.Reg.FindByItem(e2.Id.ToString())?.State);
 });
+Test("AUD4 silent stub-to-real replacement: repair marks neither episode nor parent containers; state unchanged", () =>
+{
+    var data = Path.Combine(tmpRoot, "aud4d-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show", "Season 1"); Directory.CreateDirectory(showDir);
+    var series = new FakeSeries(); series.Id = Guid.NewGuid(); series.Name = "Show"; series.Path = Path.Combine(data, "Show");
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir; season.ParentId = series.Id; season.SeriesId = series.Id;
+    var ep = new FakeEpisode(); ep.Id = Guid.NewGuid(); ep.Name = "E1"; ep.SeriesId = series.Id; ep.ParentId = season.Id;
+    ep.Path = Path.Combine(showDir, "S01E01.mkv");
+    BigFile(ep.Path, 400000); // the episode's original media, archived (stubbed) below
+    var children = new List<BaseItem> { series, season, ep };
+    var env = MakeEnv(item: ep, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(x => x.Id == g) : null;
+        return null;
+    });
+    var stubRes = env.Svc.StubItemCore(ep);
+    Check("AUD4d archived via service", stubRes.ok, stubRes.message);
+    // silent replacement: real media at the recorded path - no item events, no reconcile, no scan
+    BigFile(ep.Path, 400000);
+    // indicators were applied legitimately at archive time (episode + both containers);
+    // reset them so the repair pass is tested for RE-marking, not for its own idempotence
+    ep.Name = "E1"; series.Name = "Show"; season.Name = "Season 1";
+    var r = env.Svc.RepairIndicators();
+    Check("AUD4d episode not marked from real media", !ep.Name.EndsWith(StubService.TitleMarker), ep.Name);
+    Check("AUD4d series not marked", !series.Name.EndsWith(StubService.TitleMarker), series.Name);
+    Check("AUD4d season not marked", !season.Name.EndsWith(StubService.TitleMarker), season.Name);
+    Check("AUD4d registry lifecycle state unchanged", env.Reg.FindByItem(ep.Id.ToString())?.State == "stubbed", env.Reg.FindByItem(ep.Id.ToString())?.State ?? "null");
+    Check("AUD4d repair counted the evidence conflict", r.Unresolved >= 1, "unresolved=" + r.Unresolved);
+});
+Test("AUD7b legacy episode record: renamed match still refused, exact-path restoration still works", () =>
+{
+    var (env, added, upd, _, oldPath, oldItem, data) = FulfilEnv("aud7path");
+    Check("AUD7b archived", env.Svc.StubItemCore(oldItem).ok);
+    var root = OnlyEntry(env.Reg).IdentityLibraryRoot;
+    var realOp = OnlyEntry(env.Reg).OpId;
+    var epEntry = new StubEntry
+    {
+        ItemId = oldItem.Id.ToString(), Title = "E01", Path = oldPath, Kind = "episode", State = "stubbed",
+        OpId = realOp, IdentitySeriesPuk = "tt9-lib9", IdentitySeason = 1, IdentityEpisode = 1,
+        IdentityEpisodeEnd = null, IdentityEpisodeRangeCaptured = false, // legacy: no range captured
+        IdentityProviderIds = new Dictionary<string, string> { ["Tmdb"] = "555" },
+        IdentityLibraryRoot = root, StubbedAt = DateTime.UtcNow.ToString("o")
+    };
+    env.Reg.Remove(oldItem.Id.ToString()); env.Reg.Put(epEntry); env.Reg.Save();
+    // renamed replacement: AUD7's stricter identity matching still refuses it for the legacy record...
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var single = new FakeEpisode(); single.Id = Guid.NewGuid(); single.Name = "S01E01"; single.SeriesId = Guid.NewGuid(); single.SeriesName = "Show";
+    single.ParentIndexNumber = 1; single.IndexNumber = 1; single.IndexNumberEnd = null; single.SeriesPresentationUniqueKey = "tt9-lib9";
+    single.DateCreated = DateTime.UtcNow.AddSeconds(1);
+    single.ProviderIds = new Dictionary<string, string> { ["Tmdb"] = "555" };
+    single.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    added?.Invoke(null, new ItemChangeEventArgs { Item = single });
+    Check("AUD7b renamed legacy match refused", env.Reg.Snapshot().Count == 1, "count=" + env.Reg.Snapshot().Count);
+    // ...but exact-path restoration is file-evidence based, NEVER identity matching: a
+    // definitely real file back at the recorded path restores the legacy record on the event.
+    File.Delete(oldPath);
+    BigFile(oldPath, 400000);
+    oldItem.Name = "E01" + StubService.TitleMarker;
+    upd?.Invoke(null, new ItemChangeEventArgs { Item = oldItem });
+    Check("AUD7b exact-path restoration works on legacy record", env.Reg.FindByItem(oldItem.Id.ToString())?.State == "restored", env.Reg.FindByItem(oldItem.Id.ToString())?.State);
+    Check("AUD7b restored item markers stripped", oldItem.Name == "E01", oldItem.Name);
+});
 Test("FF6 movie identity guards: shared-key requirement, conflicts, foreign library root", () =>
 {
     var (env, added, _, _, oldPath, oldItem, data) = FulfilEnv("ff6");
