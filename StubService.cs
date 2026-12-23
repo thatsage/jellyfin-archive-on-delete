@@ -1333,17 +1333,25 @@ public class StubService
     /// unresolvable containers are all false - only FULLY archived ones get marked.</summary>
     private bool ContainerFullyArchived(BaseItem container) => ContainerArchiveStatus(container) == true;
 
-    /// <summary>Tri-state archive status for a container: true=fully archived, false=definitely not fully archived,
-    /// null=unknown (episode lookup failed) - unknown must NEVER trigger destructive stripping.</summary>
-    private bool? ContainerArchiveStatus(BaseItem container)
+    /// <summary>One episode query per container per evaluation, shared by every derived
+    /// view (tri-state status, repair evidence conflict, diagnostic census). Query +
+    /// registry only - NO filesystem I/O: discovery and ordinary event paths must never
+    /// pay for probes.</summary>
+    private sealed class ContainerEpisodeSnapshot
     {
-        if (!IsArchiveContainer(container)) return false;
+        public bool QueryFailed; // GetItemList threw or returned null - every view fails closed
+        public int Virtual;      // placeholders excluded (IsVirtualItem)
+        public readonly List<StubEntry> PhysicalEntries = new(); // registry entry of each physical (non-virtual) episode; null when absent
+    }
+
+    private ContainerEpisodeSnapshot SnapshotContainerEpisodes(BaseItem container)
+    {
+        var snap = new ContainerEpisodeSnapshot();
         try
         {
             var q = new InternalItemsQuery { Recursive = true, IncludeItemTypes = new[] { BaseItemKind.Episode }, AncestorIds = new[] { container.Id } };
             var eps = _library.GetItemList(q);
-            if (eps == null) return null;
-            var count = 0;
+            if (eps == null) { snap.QueryFailed = true; return snap; }
             foreach (var ep in eps.OfType<Episode>())
             {
                 // Jellyfin mints pathless PLACEHOLDER episodes for missing/unaired ones
@@ -1352,14 +1360,34 @@ public class StubService
                 // and must never block full-archive classification. Uncertain file
                 // evidence is NOT virtual: only the repository's own flag counts,
                 // never a missing/unreadable file.
-                if (ep.IsVirtualItem) continue;
-                count++;
-                var ent = _registry.FindByItem(ep.Id.ToString());
-                if (ent == null || !IsFulfillable(ent.State)) return false;
+                if (ep.IsVirtualItem) { snap.Virtual++; continue; }
+                snap.PhysicalEntries.Add(_registry.FindByItem(ep.Id.ToString()));
             }
-            return count > 0; // an empty container is never "fully archived"
         }
-        catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: container episode lookup failed for {Id} - unknown (no destructive action)", container.Id); DiagnosticsLog.Record("container-lookup-failed", "Container episode lookup failed - treated as unknown"); return null; }
+        catch (Exception ex)
+        {
+            _log.LogDebug(ex, "Archive on Delete: container episode lookup failed for {Id} - unknown (no destructive action)", container.Id);
+            DiagnosticsLog.Record("container-lookup-failed", "Container episode lookup failed - treated as unknown");
+            snap.QueryFailed = true;
+        }
+        return snap;
+    }
+
+    /// <summary>Tri-state archive status for a container: true=fully archived, false=definitely not fully archived,
+    /// null=unknown (episode lookup failed) - unknown must NEVER trigger destructive stripping.</summary>
+    private bool? ContainerArchiveStatus(ContainerEpisodeSnapshot snap)
+    {
+        if (snap.QueryFailed) return null;
+        if (snap.PhysicalEntries.Count == 0) return false; // an empty container is never "fully archived"
+        foreach (var ent in snap.PhysicalEntries)
+            if (ent == null || !IsFulfillable(ent.State)) return false;
+        return true;
+    }
+
+    private bool? ContainerArchiveStatus(BaseItem container)
+    {
+        if (!IsArchiveContainer(container)) return false;
+        return ContainerArchiveStatus(SnapshotContainerEpisodes(container));
     }
 
     /// <summary>Repair-only file-evidence guard: the registry says "fully archived", but a
@@ -1368,15 +1396,11 @@ public class StubService
     /// cosmetic: conflicting evidence must neither MARK the container (the episode is not
     /// actually archived) nor STRIP it (stripping stays for a definite false status). Never
     /// runs on the event path - the per-episode file I/O stays scoped to the manual pass.</summary>
-    private bool ContainerFileEvidenceConflicts(BaseItem container)
+    private bool ContainerFileEvidenceConflicts(ContainerEpisodeSnapshot snap)
     {
-        var q = new InternalItemsQuery { Recursive = true, IncludeItemTypes = new[] { BaseItemKind.Episode }, AncestorIds = new[] { container.Id } };
-        var eps = _library.GetItemList(q);
-        if (eps == null) return false; // ContainerArchiveStatus already answered null for that case
-        foreach (var ep in eps.OfType<Episode>())
+        if (snap.QueryFailed) return false; // ContainerArchiveStatus already answered null for that case
+        foreach (var ent in snap.PhysicalEntries)
         {
-            if (ep.IsVirtualItem) continue;
-            var ent = _registry.FindByItem(ep.Id.ToString());
             if (ent == null || !IsFulfillable(ent.State)) continue;
             var pfs = ArchiveFileProbe.Probe(ent.Path);
             if (pfs == ArchiveFileState.Uncertain) return true;
@@ -2059,24 +2083,13 @@ public class StubService
     /// episodes, how many are archived, and how many virtual placeholders were excluded
     /// (same eligibility rule as ContainerFullyArchived). Ordinals/counts only - never
     /// titles or ids.</summary>
-    private (int Total, int Archived, int Virtual) ArchiveCensus(BaseItem container)
+    private (int Total, int Archived, int Virtual) ArchiveCensus(ContainerEpisodeSnapshot snap)
     {
-        try
-        {
-            var q = new InternalItemsQuery { Recursive = true, IncludeItemTypes = new[] { BaseItemKind.Episode }, AncestorIds = new[] { container.Id } };
-            var eps = _library.GetItemList(q);
-            if (eps == null) return (0, 0, 0);
-            var total = 0; var archived = 0; var virt = 0;
-            foreach (var ep in eps.OfType<Episode>())
-            {
-                if (ep.IsVirtualItem) { virt++; continue; }
-                total++;
-                var ent = _registry.FindByItem(ep.Id.ToString());
-                if (ent != null && IsFulfillable(ent.State)) archived++; // same eligibility rule as ContainerArchiveStatus (documented above)
-            }
-            return (total, archived, virt);
-        }
-        catch { return (0, 0, 0); }
+        if (snap.QueryFailed) return (0, 0, 0);
+        var archived = 0;
+        foreach (var ent in snap.PhysicalEntries)
+            if (ent != null && IsFulfillable(ent.State)) archived++; // same eligibility rule as the status view
+        return (snap.PhysicalEntries.Count, archived, snap.Virtual);
     }
 
     private int _repairInFlight;
@@ -2111,10 +2124,12 @@ public class StubService
                         DiagnosticsLog.Record("repair-lookup-failed", "Repair: container #" + n + " parent lookup failed - skipped");
                         continue;
                     }
-                    var cStatus = ContainerArchiveStatus(c);
+                    // ONE episode query per container feeds all three derived views
+                    var snap = SnapshotContainerEpisodes(c);
+                    var cStatus = ContainerArchiveStatus(snap);
                     // registry says archived, file evidence says otherwise (silent restoration):
                     // treat as unknown for this cosmetic pass - neither mark nor strip
-                    var conflict = cStatus == true && ContainerFileEvidenceConflicts(c);
+                    var conflict = cStatus == true && ContainerFileEvidenceConflicts(snap);
                     if (conflict) cStatus = null;
                     if (cStatus == null)
                     {
@@ -2129,7 +2144,7 @@ public class StubService
                     }
                     else
                     {
-                        var (total, archived, virt) = ArchiveCensus(c);
+                        var (total, archived, virt) = ArchiveCensus(snap);
                         var isPartial = archived > 0 && archived < total;
                         if (ContainerLooksMarked(c))
                         {
