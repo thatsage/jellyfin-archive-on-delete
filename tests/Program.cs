@@ -8340,6 +8340,130 @@ Test("EXCL1 candidate listing honors excluded paths", () =>
     var env2 = MakeEnv(item: item, data: data);
     Check("EXCL1 control: listed when not excluded", env2.Svc.GetCandidates(true).Any(c => c.Path == pth), "not listed");
 });
+// ============ audit round 2 (3753772): A2-1 container cascade action-time descendant recheck ============
+Test("A2-1 container cascade: media reappearing before the action keeps the entry (audit A2-1, service level)", () =>
+{
+    var data = Path.Combine(tmpRoot, "a21-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var children = new List<BaseItem> { e1 };
+    var deletes = new List<BaseItem>();
+    var env = MakeEnv(item: season, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season.Id ? (object)season : children.FirstOrDefault(c => c.Id == g)) : null;
+        if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); return null; }
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        return null;
+    });
+    // Archive + purge the ONLY child: the container batch is fully clean and every
+    // descendant is CONFIRMED absent - the exact state the clean branch acts on.
+    var (aok, amsg) = env.Svc.StubItemCoreForUser(e1, env.User.Id.ToString());
+    Check("A2-1 precondition: child archived", aok, amsg ?? "null");
+    var (pok, pmsg) = env.Svc.PurgeItemForUser(e1.Id.ToString(), env.User.Id.ToString());
+    Check("A2-1 precondition: child purged (tombstoned, file gone)", pok && !File.Exists(e1.Path), pmsg ?? "null");
+    Check("A2-1 precondition: descendant guard passes (all confirmed absent)", !env.Svc.HasRestoredDescendant(season), "guard");
+    // RACE: a provider import / manual drop lands AFTER the guard - the action-time
+    // check inside RemoveEntryOnly must catch it. The own-path probe is vacuous for
+    // a container (a directory): FileProbe answers VerifiedMissing for any folder.
+    BigFile(e1.Path, 400000);
+    var removed = env.Svc.RemoveEntryOnly(season);
+    Check("A2-1 entry kept while descendant media present at action time", !removed && deletes.Count == 0, "removed=" + removed + " deletes=" + deletes.Count);
+    Check("A2-1 reappeared media untouched", File.Exists(e1.Path) && new FileInfo(e1.Path).Length == 400000, "file");
+});
+Test("A2-1b container cascade: uncertain descendant storage fails closed at action time", () =>
+{
+    var data = Path.Combine(tmpRoot, "a21b-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id;
+    e1.Path = Path.Combine(showDir, "S01E01.mkv");
+    BigFile(e1.Path, 400000);
+    var children = new List<BaseItem> { e1 };
+    var deletes = new List<BaseItem>();
+    var env = MakeEnv(item: season, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season.Id ? (object)season : children.FirstOrDefault(c => c.Id == g)) : null;
+        if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); return null; }
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        return null;
+    });
+    var (aok, amsg) = env.Svc.StubItemCoreForUser(e1, env.User.Id.ToString());
+    Check("A2-1b precondition: child archived", aok, amsg ?? "null");
+    File.Delete(e1.Path); // stub removed since: child CONFIRMED absent on disk ...
+    // ... but storage now answers UNCERTAIN (offline volume / access denied / IO blip):
+    // the action-time descendant check must fail CLOSED - entry kept, no DeleteItem.
+    var prevSeam = ArchiveFileProbe.TestSeam;
+    ArchiveFileProbe.TestSeam = p => p == e1.Path ? ArchiveFileState.Uncertain : ArchiveFileProbe.ProbeReal(p);
+    try
+    {
+        var removed = env.Svc.RemoveEntryOnly(season);
+        Check("A2-1b entry kept under uncertain descendant storage", !removed && deletes.Count == 0, "removed=" + removed + " deletes=" + deletes.Count);
+    }
+    finally { ArchiveFileProbe.TestSeam = prevSeam; }
+});
+Test("A2-1c container cascade: legitimate clean deletion still removes the entry, no filesystem action", () =>
+{
+    var data = Path.Combine(tmpRoot, "a21c-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id;
+    e1.Path = Path.Combine(showDir, "S01E01.mkv"); // never created: confirmed absent
+    var children = new List<BaseItem> { e1 };
+    var deletes = new List<BaseItem>(); var delOpts = new List<DeleteOptions>();
+    var env = MakeEnv(item: season, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season.Id ? (object)season : children.FirstOrDefault(c => c.Id == g)) : null;
+        if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); delOpts.Add((DeleteOptions)a[1]); return null; }
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        return null;
+    });
+    // Every descendant CONFIRMED absent: the clean deletion must proceed - the
+    // action-time check must NOT over-block (control; green before AND after).
+    var removed = env.Svc.RemoveEntryOnly(season);
+    Check("A2-1c clean container deletion proceeds", removed && deletes.Count == 1 && deletes[0].Id == season.Id, "removed=" + removed + " deletes=" + deletes.Count);
+    Check("A2-1c entry-only (no file-location delete)", delOpts.Count == 1 && !delOpts[0].DeleteFileLocation, "opts=" + delOpts.Count);
+    Check("A2-1c container directory untouched (no filesystem operation)", Directory.Exists(showDir), "dir");
+});
+Test("A2-1d bulk caller: reappeared descendant media keeps the container entry and reports it (filter level)", () =>
+{
+    var data = Path.Combine(tmpRoot, "a21d-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var children = new List<BaseItem> { e1 };
+    bool racePhase = false;
+    var deletes = new List<BaseItem>();
+    var env = MakeEnv(item: season, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetItemList")
+        {
+            // RACE injection: during the clean branch's descendant enumeration (the only
+            // enumeration where the stub file is absent) the media reappears.
+            if (racePhase && !File.Exists(e1.Path)) BigFile(e1.Path, 400000);
+            return children;
+        }
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == season.Id ? (object)season : children.FirstOrDefault(c => c.Id == g)) : null;
+        if (m.Name == "DeleteItem") { deletes.Add((BaseItem)a[0]); return null; }
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        return null;
+    });
+    var h1 = MakeHttpContext(env.Svc, "/Items/" + season.Id, "DELETE", userId: env.User.Id);
+    var r1 = RunFilterDelete(env.Svc, h1, "DELETE");
+    Check("A2-1d first delete archived the episode", r1.Status == 204 && StubFormat.Inspect(e1.Path).IsConfirmedStub && deletes.Count == 0, "st=" + r1.Status);
+    racePhase = true;
+    var h2 = MakeHttpContext(env.Svc, "/Items/", "DELETE", season.Id.ToString(), userId: env.User.Id);
+    var r2 = RunFilterDelete(env.Svc, h2, "DELETE");
+    Check("A2-1d no container entry delete while descendant media present", deletes.Count == 0, "deletes=" + deletes.Count);
+    Check("A2-1d reappeared media untouched + tombstone kept", File.Exists(e1.Path) && new FileInfo(e1.Path).Length == 400000 && EntryState(env.Reg, e1.Path) == "deleted", "file/tomb");
+    var report = (r2.Result as Microsoft.AspNetCore.Mvc.ObjectResult)?.Value?.ToString() ?? "";
+    Check("A2-1d report says media reappeared", report.Contains("media reappeared"), "report=" + report);
+});
 Test("RPE1 repair requires our own stub evidence: ambiguous or foreign files never mark leaf or containers", () =>
 {
     // leaf: ambiguous file at the recorded path

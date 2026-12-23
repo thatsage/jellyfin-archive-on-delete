@@ -248,13 +248,9 @@ public class StubOnDeleteFilter : IAsyncActionFilter
                         // (empty or not) are left exactly as they are.
                         // The entry-only container delete cascades descendant entry removal
                         // inside Jellyfin - never discard a descendant whose media reappeared.
-                        if (svc.HasRestoredDescendant(verdict.Item))
-                        {
-                            log.LogWarning("Archive on Delete: '{Name}' clean batch but descendant media reappeared - container entries kept", cname);
-                            context.Result = new ObjectResult("Archive on Delete: '" + cname + "' - media reappeared under this container; its entries were kept. Delete again to re-archive.")
-                            { StatusCode = StatusCodes.Status409Conflict };
-                            return;
-                        }
+                        // The descendant safety check is centralized inside RemoveEntryOnly
+                        // (action time); the failure-path re-check below only refines the
+                        // message - no extra enumeration on the happy path.
                         if (svc.RemoveEntryOnly(verdict.Item))
                         {
                             // Verified: DeleteFileLocation=false cascades the DB-entry removal to
@@ -262,6 +258,12 @@ public class StubOnDeleteFilter : IAsyncActionFilter
                             // normal internal-metadata cleanup; NO media file is ever deleted here.
                             log.LogInformation("Archive on Delete: '{Name}' container clean ({A} archived, {Pu} purged) - entries removed (entry-only, descendant cascade)", cname, a, pu);
                             context.Result = new StatusCodeResult(StatusCodes.Status204NoContent);
+                        }
+                        else if (svc.HasRestoredDescendant(verdict.Item))
+                        {
+                            log.LogWarning("Archive on Delete: '{Name}' clean batch but descendant media reappeared - container entries kept", cname);
+                            context.Result = new ObjectResult("Archive on Delete: '" + cname + "' - media reappeared under this container; its entries were kept. Delete again to re-archive.")
+                            { StatusCode = StatusCodes.Status409Conflict };
                         }
                         else
                         {
@@ -508,9 +510,11 @@ public class StubOnDeleteFilter : IAsyncActionFilter
                     // predicate - one definition of "fully clean batch").
                     if (ContainerBatchClean(a, al, sk, fl, pp))
                     {
-                        if (svc.HasRestoredDescendant(v.Item))
+                        // Same centralized action-time descendant check as the single path;
+                        // the failure-path re-check only refines the report line.
+                        if (svc.RemoveEntryOnly(v.Item)) containersRemoved++;
+                        else if (svc.HasRestoredDescendant(v.Item))
                             report.Add(name + ": media reappeared under the container - entry kept (delete again to re-archive)");
-                        else if (svc.RemoveEntryOnly(v.Item)) containersRemoved++;
                         else report.Add(name + ": container entry kept - retry the delete to finish");
                     }
                     break;

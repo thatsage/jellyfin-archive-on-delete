@@ -3545,7 +3545,12 @@ public class StubService
                 var fj = fresh.FirstOrDefault(x => x.OpId == j.OpId);
                 if (fj == null) continue; // resolved concurrently - leave it alone
                 var regEntry = _registry.FindByItem(fj.ItemId);
-                if (regEntry != null && regEntry.OpId != fj.OpId) continue; // a newer op owns this item - leave record alone
+                // A newer op owns this item - leave the record alone. Known limitation
+                // (audit A1-D1, deferred by decision): while the newer entry persists the
+                // record can never match file evidence again and is deferred on every
+                // startup (journal growth + one log line; no media/state impact). Journal
+                // garbage collection is out of scope for this release.
+                if (regEntry != null && regEntry.OpId != fj.OpId) continue;
 
                 var pfs = ArchiveFileProbe.Probe(fj.Path);
                 var insp = pfs == ArchiveFileState.Exists ? StubFormat.Inspect(fj.Path) : null;
@@ -4076,8 +4081,11 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
     /// metadata-path cleanup (data dir only, never the media tree) - and skips ALL
     /// media-file/directory deletion. For a container the cascade covers every
     /// descendant, so no explicit child loop is needed (and none is done).
-    /// Returns false (entry kept, honest) when the item's file is present (reappeared -
-    /// never discard an entry whose media is back) or when the delete throws.</summary>
+    /// The descendant safety check is centralized HERE, at ACTION time (audit A2-1):
+    /// a caller pre-check alone is a window, and the own-path probe is vacuous for a
+    /// directory. Returns false (entry kept, honest) when the item's file is present
+    /// (reappeared - never discard an entry whose media is back), when a descendant's
+    /// media is present or storage uncertain at action time, or when the delete throws.</summary>
     public bool RemoveEntryOnly(BaseItem item)
     {
         if (item == null) return false;
@@ -4093,6 +4101,14 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
                     _log.LogInformation("Archive on Delete: '{Name}' has media (or uncertain storage) at its path - library entry kept", item.Name);
                     return false;
                 }
+            }
+            // Container: the cascade removes descendant entries recursively, so re-check
+            // descendants HERE - at action time. Fail-closed: uncertain storage or a
+            // lookup failure keeps the entry (HasRestoredDescendant fails closed itself).
+            if (IsContainerLike(item) && HasRestoredDescendant(item))
+            {
+                _log.LogInformation("Archive on Delete: '{Name}' descendant media reappeared (or storage uncertain) at action time - entry kept", item.Name);
+                return false;
             }
             _library.DeleteItem(item, EntryOnlyDelete);
             return true;
