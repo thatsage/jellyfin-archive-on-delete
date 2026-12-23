@@ -1409,18 +1409,29 @@ public class StubService
         return false;
     }
 
+    /// <summary>Ownership verdict shared by the two enforcement points that act on a
+    /// recorded placeholder: manual removal (RemoveStubVerified) and the repair evidence
+    /// gate (StubEvidenceOurs). A confirmed/legacy placeholder is OURS when it carries a
+    /// matching non-empty op-id, or when the record predates op-ids, or when the header
+    /// itself predates them (legacy tolerance). Callers still re-inspect at action time -
+    /// this is only the shared verdict. The journal-recovery sites (reconcile match,
+    /// staged-temp cleanup) deliberately keep their OWN stricter rules and do not use
+    /// this helper.</summary>
+    private static bool StubOwnershipVerdict(StubFormat.Inspection insp, string recordOpId)
+    {
+        if (!insp.IsConfirmedStub) return false;
+        return insp.Kind != StubFormat.Kind.Confirmed
+            || string.IsNullOrEmpty(recordOpId)
+            || (!string.IsNullOrEmpty(insp.OpId) && string.Equals(insp.OpId, recordOpId, StringComparison.Ordinal));
+    }
+
     /// <summary>Repair evidence gate: the file at a recorded path proves "this record is
     /// archived" ONLY when it is a confirmed plugin stub - and for a modern record with an
     /// op-id, one whose op-id matches (the RemoveStubVerified / AUD5 rule). Real media,
     /// ambiguous files and another operation's stub prove nothing: repair is cosmetic and
     /// must never mark on those.</summary>
     private static bool StubEvidenceOurs(StubEntry e)
-    {
-        var insp = StubFormat.Inspect(e.Path);
-        if (!insp.IsConfirmedStub) return false;
-        return insp.Kind != StubFormat.Kind.Confirmed || string.IsNullOrEmpty(e.OpId)
-            || (!string.IsNullOrEmpty(insp.OpId) && string.Equals(insp.OpId, e.OpId, StringComparison.Ordinal));
-    }
+        => StubOwnershipVerdict(StubFormat.Inspect(e.Path), e.OpId);
 
     /// <summary>Recompute one container's derived indicators: FULLY archived -> apply the
     /// leaf markers (and the badge, same throttle/gates); otherwise strip them. Idempotent:
@@ -3479,15 +3490,15 @@ public class StubService
             if (entry == null) return (false, "Registry entry vanished - nothing removed");
             if (entry.State != "stubbed") return (false, "Not archived (state: " + entry.State + ") - nothing removed");
             if (!File.Exists(entry.Path)) return (false, "No file at recorded path - nothing removed");
+            // Ownership verdict shared with the repair evidence gate: legacy compatibility
+            // and modern op-id strictness preserved; action-time revalidation happens here
+            // (the journal-recovery sites keep their own stricter rules). The two distinct
+            // rejection messages are preserved verbatim per failure kind.
             var insp = StubFormat.Inspect(entry.Path);
-            if (!insp.IsConfirmedStub) return (false, "File at recorded path is not a confirmed placeholder - refusing to delete it (it may have been restored)");
-            // Modern records require a matching non-empty op-id on a modern confirmed stub.
-            // Legacy placeholders (no op-id in header) remain compatible.
-            if (!string.IsNullOrEmpty(entry.OpId) && insp.Kind == StubFormat.Kind.Confirmed)
-            {
-                if (string.IsNullOrEmpty(insp.OpId) || !string.Equals(entry.OpId, insp.OpId, StringComparison.Ordinal))
-                    return (false, "Placeholder header does not match the registry record - file may have been replaced or damaged, refusing");
-            }
+            if (!StubOwnershipVerdict(insp, entry.OpId))
+                return (false, insp.IsConfirmedStub
+                    ? "Placeholder header does not match the registry record - file may have been replaced or damaged, refusing"
+                    : "File at recorded path is not a confirmed placeholder - refusing to delete it (it may have been restored)");
             if (IsExcluded(entry.Path)) return (false, "Path is excluded by configuration");
             try { File.Delete(entry.Path); }
             catch (Exception ex)
