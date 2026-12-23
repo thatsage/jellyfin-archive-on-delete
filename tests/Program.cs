@@ -151,6 +151,10 @@ void PutEntry(StubRegistry reg, string itemId, string path, string state, string
 void WriteStub(string path, string opId) => File.WriteAllBytes(path, StubFormat.Build(opId, "body"));
 string EntryState(StubRegistry reg, string path)
     => reg.Snapshot().FirstOrDefault(x => string.Equals(x.Path, path, StringComparison.OrdinalIgnoreCase))?.State;
+// Pin the user-facing repair summary (dashboard string, built once in RepairIndicators):
+// every counter-asserting repair test also pins the wording, so a silent reword fails.
+void CheckRepairMsg(string name, (int Checked, int Repaired, int Partial, int Unresolved, string Message) r)
+    => Check(name + " summary message pinned", r.Message == $"Checked {r.Checked} item(s) - {r.Repaired} repaired, {r.Partial} partially archived, {r.Unresolved} unresolved", r.Message);
 
 // ---- HTTP fakes ----
 HttpContext MakeHttpContext(StubService svc, string urlPath, string method, string queryIds = null, bool apiKey = false, bool authed = true, Guid? userId = null, string userName = "tester", bool nameIdOnly = false)
@@ -3989,6 +3993,7 @@ Test("RP11 repair isolates per-item exception and continues to next item", () =>
     var r = env.Svc.RepairIndicators();
     Check("RP11 bad item counted as unresolved, good item repaired", r.Unresolved >= 1 && r.Repaired >= 1, "unresolved=" + r.Unresolved + " repaired=" + r.Repaired + " checked=" + r.Checked + " msg=" + r.Message);
     Check("RP11 good item markers applied despite bad item exception", good.Name.EndsWith(" [Archived]"), good.Name);
+    CheckRepairMsg("RP11", r);
 });
 // ================= finding 2: container strip persist failure retains sidecar/claims for retry =================
 Test("CONT12 failed strip persist retains container sidecar and retries (same session + restart)", () =>
@@ -7974,6 +7979,7 @@ Test("AUD4 repair does not mark real media as archived (file evidence required)"
     var r = env.Svc.RepairIndicators();
     Check("AUD4 did not mark real file as archived", !item.Name.EndsWith(StubService.TitleMarker), item.Name);
     Check("AUD4 counted as unresolved (evidence mismatch)", r.Unresolved >= 1, "unresolved=" + r.Unresolved);
+    CheckRepairMsg("AUD4", r);
 });
 
 Test("AUD8 repair reports partially archived container when stripping stale indicators", () =>
@@ -7995,6 +8001,7 @@ Test("AUD8 repair reports partially archived container when stripping stale indi
     env.Reg.Save();
     var r = env.Svc.RepairIndicators();
     Check("AUD8 partial count reported", r.Partial >= 1, "partial=" + r.Partial + " repaired=" + r.Repaired + " checked=" + r.Checked);
+    CheckRepairMsg("AUD8", r);
     Check("AUD8 stale container markers stripped", !series.Name.EndsWith(" [Archived]"), series.Name);
 });
 Test("AUD1 missing owned placeholder returns => stubbed; deleted tombstone preserved", () => {
@@ -8158,6 +8165,7 @@ Test("AUD12 throwing GetItemList leaves existing container indicators intact", (
     var r = env.Svc.RepairIndicators();
     Check("AUD12 repair kept the marked container untouched", series.Name == "Show [Archived]" && File.Exists(CTSidecar(data, series)), series.Name);
     Check("AUD12 unknown container evidence counted unresolved", r.Unresolved >= 1, "unresolved=" + r.Unresolved + " repaired=" + r.Repaired);
+    CheckRepairMsg("AUD12", r);
     upd?.Invoke(null, new ItemChangeEventArgs { Item = series }); // event-driven recompute must not strip either
     Check("AUD12 recompute event kept the marked container untouched", series.Name == "Show [Archived]" && File.Exists(CTSidecar(data, series)), series.Name);
 });
@@ -8219,6 +8227,7 @@ Test("AUD4 silent stub-to-real replacement: repair marks neither episode nor par
     Check("AUD4d season not marked", !season.Name.EndsWith(StubService.TitleMarker), season.Name);
     Check("AUD4d registry lifecycle state unchanged", env.Reg.FindByItem(ep.Id.ToString())?.State == "stubbed", env.Reg.FindByItem(ep.Id.ToString())?.State ?? "null");
     Check("AUD4d repair counted the evidence conflict", r.Unresolved >= 1, "unresolved=" + r.Unresolved);
+    CheckRepairMsg("AUD4d", r);
 });
 Test("AUD7b legacy episode record: renamed match still refused, exact-path restoration still works", () =>
 {
@@ -8649,6 +8658,7 @@ Test("RPE1 repair requires our own stub evidence: ambiguous or foreign files nev
     var r = env.Svc.RepairIndicators();
     Check("RPE1 ambiguous file not marked", !item.Name.EndsWith(StubService.TitleMarker), item.Name);
     Check("RPE1 ambiguous counted unresolved", r.Unresolved >= 1, "unresolved=" + r.Unresolved);
+    CheckRepairMsg("RPE1", r);
 
     // leaf: a stub belonging to ANOTHER operation
     var data2 = Path.Combine(tmpRoot, "rpe1f-" + Guid.NewGuid().ToString("N"));
@@ -8720,6 +8730,7 @@ Test("RPH1 strip persist failure is not counted as repaired (honest cleanup)", (
     item.Name = "M" + StubService.TitleMarker;
     var r = env.Svc.RepairIndicators();
     Check("RPH1 rejected strip persist NOT counted as repaired", r.Repaired == 0, "repaired=" + r.Repaired);
+    CheckRepairMsg("RPH1", r);
     Check("RPH1 the attempt still ran in memory (pending retry stands)", item.Name == "M", item.Name);
 });
 Test("RPC1 repair visits parent containers when all archived episodes went missing", () =>
@@ -9348,6 +9359,7 @@ Test("RP1 repair restores a missing series indicator while the season stays corr
     Check("RP1 season untouched", season.Name.EndsWith(" [Archived]"), season.Name);
     Check("RP1 honest counts", r.Checked >= 2 && r.Repaired >= 1 && r.Unresolved == 0,
         $"checked={r.Checked} repaired={r.Repaired} partial={r.Partial} unresolved={r.Unresolved}");
+    CheckRepairMsg("RP1", r);
 });
 
 Test("RP2 repair reports a partially archived container honestly (census in diagnostics)", () =>
@@ -9361,6 +9373,7 @@ Test("RP2 repair reports a partially archived container honestly (census in diag
     Check("RP2 not marked while partial", !series.Name.Contains("[Archived]"), series.Name);
     var r = env.Svc.RepairIndicators();
     Check("RP2 partial counted", r.Partial >= 1 && r.Unresolved == 0, $"partial={r.Partial} unresolved={r.Unresolved}");
+    CheckRepairMsg("RP2", r);
     var diag = string.Join("|", DiagnosticsLog.Snapshot().Select(e => e.Code + ":" + e.Message));
     Check("RP2 census in diagnostics (1/2)", diag.Contains("repair-partial") && diag.Contains("1/2 episodes archived"), diag);
 });
@@ -9373,6 +9386,8 @@ Test("RP3 repeated repair is idempotent and never counts already-correct indicat
     Check("RP3 stale episode repaired once", r1.Repaired == 1 && ep.Name.EndsWith(" [Archived]"), $"repaired={r1.Repaired} name={ep.Name}");
     var r2 = env.Svc.RepairIndicators(); // the second pass changes nothing
     Check("RP3 second pass repairs nothing", r2.Repaired == 0 && r2.Partial == 0, $"repaired={r2.Repaired} partial={r2.Partial}");
+    CheckRepairMsg("RP3 pass1", r1);
+    CheckRepairMsg("RP3 pass2", r2);
     Check("RP3 series stays marked", series.Name.EndsWith(" [Archived]"), series.Name);
 });
 
@@ -9382,6 +9397,7 @@ Test("RP4 repair resolves a missing SeriesId through the parent chain", () =>
     var r = env.Svc.RepairIndicators();
     Check("RP4 series healed via parent chain", series.Name.EndsWith(" [Archived]"), series.Name);
     Check("RP4 no unresolved", r.Unresolved == 0, "unresolved=" + r.Unresolved);
+    CheckRepairMsg("RP4", r);
 });
 
 Test("RP4b repair: episode AND season both lack a SeriesId - heal via the season's parent", () =>
@@ -9392,6 +9408,7 @@ Test("RP4b repair: episode AND season both lack a SeriesId - heal via the season
     var r = env.Svc.RepairIndicators();
     Check("RP4b series healed via the season's parent", series.Name.EndsWith(" [Archived]"), series.Name);
     Check("RP4b no unresolved", r.Unresolved == 0, "unresolved=" + r.Unresolved);
+    CheckRepairMsg("RP4b", r);
 });
 
 Test("RP5 repair with an extra empty season: marked series keeps its indicators", () =>
@@ -9402,6 +9419,7 @@ Test("RP5 repair with an extra empty season: marked series keeps its indicators"
     var r = env.Svc.RepairIndicators();
     Check("RP5 series still marked after repair", series.Name.EndsWith(" [Archived]"), series.Name);
     Check("RP5 no false partial for the empty season (not registry-owned)", r.Unresolved == 0, "unresolved=" + r.Unresolved);
+    CheckRepairMsg("RP5", r);
 });
 
 Test("RP6 repair respects the badge setting (markers applied, no badge work, no crash)", () =>
@@ -9410,6 +9428,7 @@ Test("RP6 repair respects the badge setting (markers applied, no badge work, no 
     var r = env.Svc.RepairIndicators();
     Check("RP6 markers still applied", series.Name.EndsWith(" [Archived]"), series.Name);
     Check("RP6 ran clean", r.Unresolved == 0, "unresolved=" + r.Unresolved);
+    CheckRepairMsg("RP6", r);
 });
 
 Test("RP7 repair strips only plugin-claimed indicators - a user tag survives", () =>
@@ -9438,6 +9457,7 @@ Test("RP8 repair re-marks a stubbed movie leaf that lost its indicators", () =>
     var r = env.Svc.RepairIndicators();
     Check("RP8 movie re-marked", mv.Name.EndsWith(" [Archived]"), mv.Name);
     Check("RP8 counted as repaired", r.Repaired >= 1, "repaired=" + r.Repaired);
+    CheckRepairMsg("RP8", r);
 });
 
 Test("RP9 repair never counts a pass whose metadata persist Jellyfin rejected (S2)", () =>
@@ -9453,6 +9473,7 @@ Test("RP9 repair never counts a pass whose metadata persist Jellyfin rejected (S
     mv.Name = "M"; // indicators lost AFTER construction (the startup Reconcile re-marks otherwise)
     var r = env.Svc.RepairIndicators();
     Check("RP9 rejected persist is NOT counted as repaired", r.Repaired == 0, "repaired=" + r.Repaired);
+    CheckRepairMsg("RP9", r);
     Check("RP9 the attempt still ran in memory (deferred retry stands)", mv.Name.EndsWith(" [Archived]"), mv.Name);
 });
 
