@@ -9,11 +9,11 @@
     "versions": [
       {
         "version": "1.3.1.0",
-        "changelog": "Reliability release: audit-driven hardening across archiving, restoration and repair. Auto-archive is stricter: it requires an established, old completed-watch date, and any recent playback activity (including another user's unfinished session) prevents archiving. Archived-tag ownership is now provable: tags the user edited, replaced or added are never persisted by the plugin nor removed on restore, and restored titles never keep a stale plugin tag. The repair pass acts only on the plugin's own stub evidence - never on real, ambiguous or damaged files, and never on media silently replaced after archiving - visits every fully archived container (including those whose episodes all went missing), reports repository persist failures honestly, and isolates per-item failures. Fulfilment and cleanup act only on proven ownership: episode ranges are required for fulfilment, modern placeholders must match their operation id before purge or delete, moved old library items are never deleted, and crash-recovery journal records survive inconclusive evidence. Container entry-only deletion re-checks descendant media at action time - media that reappears during a container delete always keeps its library entry. Internal consolidation with no behavior change: container evaluation shares one episode snapshot per pass, and stub-ownership verification is shared by manual removal and the repair evidence gate.",
+        "changelog": "Reliability and safety improvements\n\n- Improved protection for currently playing and recently watched media.\n- Safer handling of restored files, multi-episode titles and interrupted archive operations.\n- More reliable archive indicators and repair results.\n- Improved preservation of user-added tags and archive records.\n- Fixed several edge cases involving library exclusions and container deletion.",
         "targetAbi": "12.4.0.0",
         "sourceUrl": "https://github.com/thatsage/jellyfin-archive-on-delete/releases/download/v1.3.1/ArchiveOnDelete_1.3.1.0.zip",
-        "checksum": "bc2d68c7b557690ef3d5dd8fe5142056",
-        "timestamp": "2026-12-23T02:13:40Z"
+        "checksum": "4a53c5a4a8887432ec4dcc66d3a3621c",
+        "timestamp": "2026-12-23T03:03:11Z"
       },
       {
         "version": "1.3.0.0",
