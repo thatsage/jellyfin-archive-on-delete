@@ -534,6 +534,28 @@ Test("R10 generic video + legacy toggles still work (no library ids)", () =>
     var http3 = MakeHttpContext(e3.Svc, "/Items/" + vid.Id, "DELETE", userId: e3.User.Id);
     Check("R10 toggle on -> Stub", Evaluate(e3.Svc, http3, vid.Id.ToString()).Kind == "Stub");
 });
+Test("R10b home video full round-trip persists cleanly (Video persist-success path)", () =>
+{
+    // FakeVideo used to lack the UpdateToRepositoryAsync override the Movie family has,
+    // so every persist/badge-image call on a Video "threw" in-harness and the success
+    // path had zero positive coverage. With the override the whole cycle must run
+    // warning-free: stub -> registry+stub file -> unstub -> awaiting-restoration.
+    var warns = new List<string>();
+    var data = Path.Combine(tmpRoot, "r10b-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var vid = new FakeVideo(); vid.Id = Guid.NewGuid(); vid.Name = "Home video";
+    vid.Path = BigFile(Path.Combine(data, "hv.mkv"), 400000);
+    var env = MakeEnv(item: vid, data: data, cfg: c => { c.UseLibrarySelection = false; c.StubOtherVideo = true; },
+        svcFactory: (lib, ud, users, reg, sess, _) => new StubService(lib, ud, users, reg, sess, WarnLogger<StubService>(warns)));
+    var r = env.Svc.StubItemCore(vid);
+    Check("R10b stub ok", r.ok, r.message);
+    Check("R10b registry stubbed", EntryState(env.Reg, vid.Path) == "stubbed", EntryState(env.Reg, vid.Path) ?? "null");
+    Check("R10b stub file confirmed", StubFormat.Inspect(vid.Path).Kind.ToString() == "Confirmed");
+    var (ok2, msg2) = env.Svc.UnstubItem(vid.Id.ToString(), false);
+    Check("R10b unstub ok", ok2, msg2);
+    Check("R10b awaiting restoration", EntryState(env.Reg, vid.Path) == "awaiting-restoration", EntryState(env.Reg, vid.Path) ?? "null");
+    Check("R10b no warnings on the success path", warns.Count == 0, string.Join(" | ", warns));
+});
 Test("R11 unauthenticated request -> fall through (core 401s)", () =>
 {
     var data = Path.Combine(tmpRoot, "r11-" + Guid.NewGuid().ToString("N"));
@@ -9403,15 +9425,23 @@ static class WinPaths
     [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
     public static extern uint GetShortPathName(string lpszLongPath, System.Text.StringBuilder lpszShortPath, uint cchBuffer);
 }
+// UpdateToRepositoryAsync overrides mirror the Movie family: the real BaseItem needs
+// Jellyfin's repository infrastructure and throws in this harness - without the override
+// every persist on these types "failed" and the video/audio persist-success path had zero
+// positive coverage (audit theoretical a3).
 class FakeVideo : MediaBrowser.Controller.Entities.Video
 {
     public bool CanDeleteResult = true;
     public override bool CanDelete(User user) => CanDeleteResult;
+    public override System.Threading.Tasks.Task UpdateToRepositoryAsync(MediaBrowser.Controller.Library.ItemUpdateType updateType, System.Threading.CancellationToken cancellationToken)
+        => System.Threading.Tasks.Task.CompletedTask;
 }
 class FakeAudio : MediaBrowser.Controller.Entities.Audio.Audio
 {
     public bool CanDeleteResult = true;
     public override bool CanDelete(User user) => CanDeleteResult;
+    public override System.Threading.Tasks.Task UpdateToRepositoryAsync(MediaBrowser.Controller.Library.ItemUpdateType updateType, System.Threading.CancellationToken cancellationToken)
+        => System.Threading.Tasks.Task.CompletedTask;
 }
 class TestQueryFeature : IQueryFeature
 {
