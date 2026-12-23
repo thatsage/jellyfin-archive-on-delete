@@ -1,15 +1,17 @@
 {
-  "category": "General",
-  "changelog": "Reliability release: audit-driven hardening across archiving, restoration and repair. Auto-archive is stricter: it requires an established, old completed-watch date, and any recent playback activity (including another user's unfinished session) prevents archiving. Archived-tag ownership is now provable: tags the user edited, replaced or added are never persisted by the plugin nor removed on restore, and restored titles never keep a stale plugin tag. The repair pass acts only on the plugin's own stub evidence - never on real, ambiguous or damaged files, and never on media silently replaced after archiving - visits every fully archived container (including those whose episodes all went missing), reports repository persist failures honestly, and isolates per-item failures. Fulfilment and cleanup act only on proven ownership: episode ranges are required for fulfilment, modern placeholders must match their operation id before purge or delete, moved old library items are never deleted, and crash-recovery journal records survive inconclusive evidence. Container entry-only deletion re-checks descendant media at action time - media that reappears during a container delete always keeps its library entry.",
-  "description": "Free up disk space without losing your Jellyfin collection: deleting a title replaces its media file with a tiny stub, keeping the library item, metadata and watch history. Delete again to remove the archived entry; press Play to request the title back through Radarr, Sonarr or Seerr (all optional). Supports movies, TV, anime, seasons and series with standard Jellyfin clients. Not a backup - the original file is removed. Requires Jellyfin 12.4+.",
-  "guid": "7c9f2a1e-9b3d-4f6a-b8e1-2d5a8c4e9f17",
-  "name": "Archive on Delete",
-  "overview": "Free up disk space without losing your Jellyfin collection.",
-  "owner": "thatsage",
-  "targetAbi": "12.4.0.0",
-  "timestamp": "2026-12-23T01:29:35Z",
-  "version": "1.3.1.0",
-  "status": "Active",
-  "autoUpdate": false,
-  "assemblies": []
+    "category":  "General",
+    "changelog":  "Reliability release: audit-driven hardening across archiving, restoration and repair. Auto-archive is stricter: it requires an established, old completed-watch date, and any recent playback activity (including another user\u0027s unfinished session) prevents archiving. Archived-tag ownership is now provable: tags the user edited, replaced or added are never persisted by the plugin nor removed on restore, and restored titles never keep a stale plugin tag. The repair pass acts only on the plugin\u0027s own stub evidence - never on real, ambiguous or damaged files, and never on media silently replaced after archiving - visits every fully archived container (including those whose episodes all went missing), reports repository persist failures honestly, and isolates per-item failures. Fulfilment and cleanup act only on proven ownership: episode ranges are required for fulfilment, modern placeholders must match their operation id before purge or delete, moved old library items are never deleted, and crash-recovery journal records survive inconclusive evidence. Container entry-only deletion re-checks descendant media at action time - media that reappears during a container delete always keeps its library entry. Internal consolidation with no behavior change: container evaluation shares one episode snapshot per pass, and stub-ownership verification is shared by manual removal and the repair evidence gate.",
+    "description":  "Free up disk space without losing your Jellyfin collection: deleting a title replaces its media file with a tiny stub, keeping the library item, metadata and watch history. Delete again to remove the archived entry; press Play to request the title back through Radarr, Sonarr or Seerr (all optional). Supports movies, TV, anime, seasons and series with standard Jellyfin clients. Not a backup - the original file is removed. Requires Jellyfin 12.4+.",
+    "guid":  "7c9f2a1e-9b3d-4f6a-b8e1-2d5a8c4e9f17",
+    "name":  "Archive on Delete",
+    "overview":  "Free up disk space without losing your Jellyfin collection.",
+    "owner":  "thatsage",
+    "targetAbi":  "12.4.0.0",
+    "timestamp":  "2026-12-23T01:52:18Z",
+    "version":  "1.4.0.0",
+    "status":  "Active",
+    "autoUpdate":  false,
+    "assemblies":  [
+
+                   ]
 }
