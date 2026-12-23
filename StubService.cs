@@ -1446,7 +1446,6 @@ public class StubService
     /// still strips). Returns true when the container ends up marked/kept.</summary>
     private bool RecomputeContainer(BaseItem container, bool allowApply = true, bool addWalk = false)
     {
-        if (!IsArchiveContainer(container)) return false;
         if (!allowApply && !ContainerLooksMarked(container)) return false; // nothing marked -> nothing to strip
         var status = ContainerArchiveStatus(container);
         if (status == null) return ContainerLooksMarked(container); // unknown evidence: never strip/apply destructively
