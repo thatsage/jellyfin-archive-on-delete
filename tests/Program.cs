@@ -67,37 +67,48 @@ PluginConfiguration UseConfig(Action<PluginConfiguration> setup = null)
 var tmpRoot = Path.Combine(Path.GetTempPath(), "aod-r3-" + Guid.NewGuid().ToString("N"));
 Directory.CreateDirectory(tmpRoot);
 
-Env MakeEnv(bool watched = true, Action<PluginConfiguration> cfg = null, BaseItem item = null, Func<string, bool> sees = null, string data = null, Func<MethodInfo, object[], object> libOverride = null, StubRegistry reg = null, Func<MethodInfo, object[], object> userOverride = null, Func<MethodInfo, object[], object> sessOverride = null, bool? persistResult = null, Func<ILibraryManager, IUserDataManager, IUserManager, StubRegistry, ISessionManager, ILogger<StubService>, StubService> svcFactory = null)
+Env MakeEnv(bool watched = true, Action<PluginConfiguration> cfg = null, BaseItem item = null, Func<string, bool> sees = null, string data = null, Func<MethodInfo, object[], object> libOverride = null, StubRegistry reg = null, Func<MethodInfo, object[], object> userOverride = null, Func<MethodInfo, object[], object> sessOverride = null, bool? persistResult = null, Func<ILibraryManager, IUserDataManager, IUserManager, StubRegistry, ISessionManager, ILogger<StubService>, StubService> svcFactory = null, IEnumerable<User> users = null, Func<Guid, string, bool> permits = null)
 {
     UseConfig(cfg);
     data ??= Path.Combine(tmpRoot, Guid.NewGuid().ToString("N"));
     Directory.CreateDirectory(data);
     reg ??= new StubRegistry(data);
-    var env = new Env { Reg = reg, Data = data, Sees = sees ?? (_ => true) };
+    // multi-user fidelity: env.User stays the first user (every existing test relies on
+    // it); extraUsers register additional principals. permits (userId, itemId) -> bool,
+    // when provided, backs the user-scoped GetItemById overload exactly like Jellyfin's
+    // permission-filtered lookup (the single-arg overload keeps the Sees behaviour).
+    var allUsers = new List<User> { HU.NewUser() };
+    if (users != null) allUsers.AddRange(users);
+    var env = new Env { Reg = reg, Data = data, Sees = sees ?? (_ => true), User = allUsers[0], Users = allUsers };
     var lib = MakeProxy(typeof(ILibraryManager), libOverride ?? ((m, a) =>
     {
         // default: one fake library covering the whole test tree (items always live under it)
         if (m.Name == "GetVirtualFolders") return VFs(data);
         if (item == null) return null;
         if (m.Name == "GetItemList") return new List<BaseItem> { item };
-        if (m.Name == "GetItemById") return a[0] is Guid g && g == item.Id && env.Sees(item.Id.ToString()) ? item : null;
+        if (m.Name == "GetItemById")
+        {
+            if (permits != null && a.Length > 1 && a[1] is User req)
+                return a[0] is Guid gp && gp == item.Id && permits(req.Id, item.Id.ToString()) ? item : null;
+            return a[0] is Guid g && g == item.Id && env.Sees(item.Id.ToString()) ? item : null;
+        }
         return null;
     }));
     var ud = MakeProxy(typeof(IUserDataManager), (m, a) => m.Name == "GetUserData" ? (watched ? NewUserData(true) : NewUserData(false)) : null);
-    var users = userOverride != null ? MakeProxy(typeof(IUserManager), userOverride)
+    var usersProxy = userOverride != null ? MakeProxy(typeof(IUserManager), userOverride)
         : MakeProxy(typeof(IUserManager), (m, a) =>
-            m.Name == "GetUserById" ? (a[0].Equals(env.User.Id) ? env.User : null)
-            : m.Name == "GetUsers" ? new List<User> { env.User } : null);
+            m.Name == "GetUserById" ? allUsers.FirstOrDefault(u => u.Id.Equals(a[0]))
+            : m.Name == "GetUsers" ? allUsers.ToList() : null);
     var sessions = (ISessionManager)(sessOverride != null
         ? MakeProxy(typeof(ISessionManager), sessOverride)
         : MakeProxy(typeof(ISessionManager), (m, a) => m.Name == "GetSessions" ? Activator.CreateInstance(typeof(List<>).MakeGenericType(m.ReturnType.GetGenericArguments()[0])) : null));
     env.Sessions = sessions;
     TestStubService.PersistPinned = persistResult;
     env.Svc = svcFactory != null
-        ? svcFactory((ILibraryManager)lib, (IUserDataManager)ud, (IUserManager)users, reg, sessions, LoggerFor<StubService>())
+        ? svcFactory((ILibraryManager)lib, (IUserDataManager)ud, (IUserManager)usersProxy, reg, sessions, LoggerFor<StubService>())
         : persistResult.HasValue
-            ? new TestStubService((ILibraryManager)lib, (IUserDataManager)ud, (IUserManager)users, reg, sessions, LoggerFor<StubService>(), persistResult.Value)
-            : new StubService((ILibraryManager)lib, (IUserDataManager)ud, (IUserManager)users, reg, sessions, LoggerFor<StubService>());
+            ? new TestStubService((ILibraryManager)lib, (IUserDataManager)ud, (IUserManager)usersProxy, reg, sessions, LoggerFor<StubService>(), persistResult.Value)
+            : new StubService((ILibraryManager)lib, (IUserDataManager)ud, (IUserManager)usersProxy, reg, sessions, LoggerFor<StubService>());
     return env;
 }
 FakeMovie MovieFile(string path, string name = "T")
@@ -575,6 +586,67 @@ Test("R12 unknown user id -> fall through", () =>
     var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: Guid.NewGuid());
     var v = Evaluate(e2.Svc, http, item.Id.ToString());
     Check("R12 NotApplicable", v.Kind == "NotApplicable", v.Kind);
+});
+Test("MU1 a second user is first-class through the full auth chain", () =>
+{
+    // The harness used to know exactly ONE user: FindUser(second) missed and every
+    // cross-user scenario collapsed into "no user matches". With users+permits wired,
+    // user B must pass the whole chain (lookup -> user-scoped item -> CanDelete -> act).
+    var data = Path.Combine(tmpRoot, "mu1-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var item = MovieFile(BigFile(Path.Combine(data, "mu1.mkv"), 400000));
+    var b = HU.NewUser("second");
+    var e2 = MakeEnv(item: item, data: data, users: new[] { b }, permits: (uid, iid) => true);
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: b.Id, userName: "second");
+    var v = Evaluate(e2.Svc, http, item.Id.ToString());
+    Check("MU1 verdict Stub for user B", v.Kind == "Stub", v.Kind + " " + v.Message);
+    var r = RunFilterDelete(e2.Svc, http, "DELETE");
+    Check("MU1 native delete not called", !r.NextCalled);
+    Check("MU1 file stubbed under B", StubFormat.Inspect(item.Path).Kind.ToString() == "Confirmed");
+    Check("MU1 registry entry", EntryState(e2.Reg, item.Path) == "stubbed", EntryState(e2.Reg, item.Path) ?? "null");
+});
+Test("MU2 user-scoped visibility boundary: B denied, A control passes", () =>
+{
+    var data = Path.Combine(tmpRoot, "mu2-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var item = MovieFile(BigFile(Path.Combine(data, "mu2.mkv"), 400000));
+    var a = HU.NewUser("alpha"); var b = HU.NewUser("beta");
+    var e2 = MakeEnv(item: item, data: data, users: new[] { a, b }, permits: (uid, iid) => uid == a.Id);
+    var httpB = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: b.Id, userName: "beta");
+    var vB = Evaluate(e2.Svc, httpB, item.Id.ToString());
+    Check("MU2 B denied (falls through to core)", vB.Kind == "NotApplicable", vB.Kind + " " + vB.Message);
+    Check("MU2 B left file intact", File.Exists(item.Path) && new FileInfo(item.Path).Length > 300000);
+    Check("MU2 B left no registry entry", EntryState(e2.Reg, item.Path) == null, EntryState(e2.Reg, item.Path) ?? "null");
+    var httpA = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: a.Id, userName: "alpha");
+    var vA = Evaluate(e2.Svc, httpA, item.Id.ToString());
+    Check("MU2 A control authorized", vA.Kind == "Stub", vA.Kind + " " + vA.Message);
+    var r = RunFilterDelete(e2.Svc, httpA, "DELETE");
+    Check("MU2 A archives", EntryState(e2.Reg, item.Path) == "stubbed", EntryState(e2.Reg, item.Path) ?? "null");
+});
+Test("MU3 api-key requests bypass user scoping entirely", () =>
+{
+    var data = Path.Combine(tmpRoot, "mu3-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var item = MovieFile(BigFile(Path.Combine(data, "mu3.mkv"), 400000));
+    var scoped = false;
+    var e2 = MakeEnv(item: item, data: data, permits: (uid, iid) => { scoped = true; return true; });
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", apiKey: true);
+    var v = Evaluate(e2.Svc, http, item.Id.ToString());
+    Check("MU3 verdict Stub (api-key)", v.Kind == "Stub", v.Kind + " " + v.Message);
+    Check("MU3 user-scoped lookup never consulted", !scoped);
+});
+Test("MU4 FindUserByName resolves across registered users", () =>
+{
+    // 13-style principals may carry only the username (no Jellyfin-UserId claim):
+    // the name must resolve through the full user registry, not just the first user.
+    var data = Path.Combine(tmpRoot, "mu4-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var item = MovieFile(BigFile(Path.Combine(data, "mu4.mkv"), 400000));
+    var b = HU.NewUser("beta");
+    var e2 = MakeEnv(item: item, data: data, users: new[] { b }, permits: (uid, iid) => true);
+    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: b.Id, userName: "beta", nameIdOnly: true);
+    var v = Evaluate(e2.Svc, http, item.Id.ToString());
+    Check("MU4 username-resolved user authorized", v.Kind == "Stub", v.Kind + " " + v.Message);
 });
 
 // ================= scope, authorization & restoration =================
@@ -9338,6 +9410,7 @@ class Env
     public string Data;
     public ISessionManager Sessions;
     public User User = HU.NewUser();
+    public List<User> Users = new(); // every registered principal (User first) - multi-user fidelity
     public Func<string, bool> Sees = _ => true;
 }
 class EventFiringStubService : StubService
