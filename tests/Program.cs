@@ -67,7 +67,7 @@ PluginConfiguration UseConfig(Action<PluginConfiguration> setup = null)
 var tmpRoot = Path.Combine(Path.GetTempPath(), "aod-r3-" + Guid.NewGuid().ToString("N"));
 Directory.CreateDirectory(tmpRoot);
 
-Env MakeEnv(bool watched = true, Action<PluginConfiguration> cfg = null, BaseItem item = null, Func<string, bool> sees = null, string data = null, Func<MethodInfo, object[], object> libOverride = null, StubRegistry reg = null, Func<MethodInfo, object[], object> userOverride = null, Func<MethodInfo, object[], object> sessOverride = null, bool? persistResult = null, Func<ILibraryManager, IUserDataManager, IUserManager, StubRegistry, ISessionManager, ILogger<StubService>, StubService> svcFactory = null, IEnumerable<User> users = null, Func<Guid, string, bool> permits = null)
+Env MakeEnv(bool watched = true, Action<PluginConfiguration> cfg = null, BaseItem item = null, Func<string, bool> sees = null, string data = null, Func<MethodInfo, object[], object> libOverride = null, StubRegistry reg = null, Func<MethodInfo, object[], object> userOverride = null, Func<MethodInfo, object[], object> sessOverride = null, bool? persistResult = null, Func<ILibraryManager, IUserDataManager, IUserManager, StubRegistry, ISessionManager, ILogger<StubService>, StubService> svcFactory = null, IEnumerable<User> users = null, Func<Guid, string, bool> permits = null, IEnumerable<BaseItem> items = null)
 {
     UseConfig(cfg);
     data ??= Path.Combine(tmpRoot, Guid.NewGuid().ToString("N"));
@@ -80,17 +80,35 @@ Env MakeEnv(bool watched = true, Action<PluginConfiguration> cfg = null, BaseIte
     var allUsers = new List<User> { HU.NewUser() };
     if (users != null) allUsers.AddRange(users);
     var env = new Env { Reg = reg, Data = data, Sees = sees ?? (_ => true), User = allUsers[0], Users = allUsers };
+    // query fidelity: `items` turns the default GetItemList fake into a real pool -
+    // IncludeItemTypes and AncestorIds (generic parent-chain walk) are honoured, so a
+    // production query built around the wrong ids/types comes back empty instead of
+    // being silently absorbed. Null items keeps the legacy single-item behaviour.
+    var pool = items != null ? items.ToList() : (item != null ? new List<BaseItem> { item } : null);
     var lib = MakeProxy(typeof(ILibraryManager), libOverride ?? ((m, a) =>
     {
         // default: one fake library covering the whole test tree (items always live under it)
         if (m.Name == "GetVirtualFolders") return VFs(data);
-        if (item == null) return null;
-        if (m.Name == "GetItemList") return new List<BaseItem> { item };
+        if (pool == null) return null;
+        if (m.Name == "GetItemList")
+        {
+            var q = a[0] as MediaBrowser.Controller.Entities.InternalItemsQuery;
+            if (q == null) return pool.ToList();
+            var res = pool;
+            if (q.IncludeItemTypes is { Length: > 0 } types)
+                res = res.Where(i => types.Any(t => KindOfQ(i) == t)).ToList();
+            if (q.AncestorIds is { Length: > 0 } anc)
+                res = res.Where(i => AncsQ(i, pool).Any(x => anc.Contains(x))).ToList();
+            return res.ToList();
+        }
         if (m.Name == "GetItemById")
         {
+            if (!(a[0] is Guid g)) return null;
+            var hit = pool.FirstOrDefault(x => x.Id == g);
+            if (hit == null) return null;
             if (permits != null && a.Length > 1 && a[1] is User req)
-                return a[0] is Guid gp && gp == item.Id && permits(req.Id, item.Id.ToString()) ? item : null;
-            return a[0] is Guid g && g == item.Id && env.Sees(item.Id.ToString()) ? item : null;
+                return permits(req.Id, hit.Id.ToString()) ? hit : null;
+            return env.Sees(hit.Id.ToString()) ? hit : null;
         }
         return null;
     }));
@@ -647,6 +665,60 @@ Test("MU4 FindUserByName resolves across registered users", () =>
     var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: b.Id, userName: "beta", nameIdOnly: true);
     var v = Evaluate(e2.Svc, http, item.Id.ToString());
     Check("MU4 username-resolved user authorized", v.Kind == "Stub", v.Kind + " " + v.Message);
+});
+Test("Q1 multi-season: the season-scoped query sees only its own episodes", () =>
+{
+    // items: pool mode makes the fake honour AncestorIds via a generic parent-chain walk.
+    // s1 fully stubbed, s2 real: s1 must be marked, the series held by ep3, and a query
+    // that leaked across seasons (s1 seeing ep3, or the series query missing ep3) fails.
+    var data = Path.Combine(tmpRoot, "q1-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var series = new FakeSeries { Id = Guid.NewGuid(), Name = "ShowQ1" };
+    var s1 = new FakeSeason { Id = Guid.NewGuid(), Name = "S1", ParentId = series.Id, SeriesId = series.Id };
+    var s2 = new FakeSeason { Id = Guid.NewGuid(), Name = "S2", ParentId = series.Id, SeriesId = series.Id };
+    var ep1 = new FakeEpisode { Id = Guid.NewGuid(), Name = "E1", ParentId = s1.Id, SeriesId = series.Id, IndexNumber = 1, ParentIndexNumber = 1, Path = Path.Combine(data, "E1.mkv") };
+    var ep2 = new FakeEpisode { Id = Guid.NewGuid(), Name = "E2", ParentId = s1.Id, SeriesId = series.Id, IndexNumber = 2, ParentIndexNumber = 1, Path = Path.Combine(data, "E2.mkv") };
+    var ep3 = new FakeEpisode { Id = Guid.NewGuid(), Name = "E3", ParentId = s2.Id, SeriesId = series.Id, IndexNumber = 1, ParentIndexNumber = 2, Path = Path.Combine(data, "E3.mkv") };
+    WriteStub(ep1.Path, "o1"); WriteStub(ep2.Path, "o2"); BigFile(ep3.Path, 1000);
+    var reg = new StubRegistry(data);
+    reg.Put(new StubEntry { ItemId = ep1.Id.ToString(), Title = "E1", Path = ep1.Path, State = "stubbed", OpId = "o1", Kind = "episode", StubbedAt = DateTime.UtcNow.ToString("o") });
+    reg.Put(new StubEntry { ItemId = ep2.Id.ToString(), Title = "E2", Path = ep2.Path, State = "stubbed", OpId = "o2", Kind = "episode", StubbedAt = DateTime.UtcNow.ToString("o") });
+    reg.Save();
+    var e2 = MakeEnv(item: null, items: new BaseItem[] { series, s1, s2, ep1, ep2, ep3 }, data: data, reg: reg);
+    Check("Q1 s1 fully archived -> marked", s1.Name.EndsWith(" [Archived]"), s1.Name);
+    Check("Q1 series held by real ep3 -> unmarked", !series.Name.Contains("[Archived]"), series.Name);
+    Check("Q1 s2 untouched", !s2.Name.Contains("[Archived]"), s2.Name);
+});
+Test("Q2 episode directly under the series (no season) still counts in the series query", () =>
+{
+    var data = Path.Combine(tmpRoot, "q2-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var series = new FakeSeries { Id = Guid.NewGuid(), Name = "ShowQ2" };
+    var ep = new FakeEpisode { Id = Guid.NewGuid(), Name = "E1", ParentId = series.Id, SeriesId = Guid.Empty, IndexNumber = 1, ParentIndexNumber = 1, Path = Path.Combine(data, "E1.mkv") };
+    WriteStub(ep.Path, "o1");
+    var reg = new StubRegistry(data);
+    reg.Put(new StubEntry { ItemId = ep.Id.ToString(), Title = "E1", Path = ep.Path, State = "stubbed", OpId = "o1", Kind = "episode", StubbedAt = DateTime.UtcNow.ToString("o") });
+    reg.Save();
+    MakeEnv(item: null, items: new BaseItem[] { series, ep }, data: data, reg: reg);
+    Check("Q2 seasonless episode marks the series", series.Name.EndsWith(" [Archived]"), series.Name);
+});
+Test("Q3 a container query never leaks a sibling container's episodes", () =>
+{
+    var data = Path.Combine(tmpRoot, "q3-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var sa = new FakeSeries { Id = Guid.NewGuid(), Name = "ShowQA" };
+    var sb = new FakeSeries { Id = Guid.NewGuid(), Name = "ShowQB" };
+    var sea = new FakeSeason { Id = Guid.NewGuid(), Name = "SA", ParentId = sa.Id, SeriesId = sa.Id };
+    var seb = new FakeSeason { Id = Guid.NewGuid(), Name = "SB", ParentId = sb.Id, SeriesId = sb.Id };
+    var epa = new FakeEpisode { Id = Guid.NewGuid(), Name = "EA", ParentId = sea.Id, SeriesId = sa.Id, IndexNumber = 1, ParentIndexNumber = 1, Path = Path.Combine(data, "EA.mkv") };
+    var epb = new FakeEpisode { Id = Guid.NewGuid(), Name = "EB", ParentId = seb.Id, SeriesId = sb.Id, IndexNumber = 1, ParentIndexNumber = 1, Path = Path.Combine(data, "EB.mkv") };
+    WriteStub(epa.Path, "oa"); BigFile(epb.Path, 1000);
+    var reg = new StubRegistry(data);
+    reg.Put(new StubEntry { ItemId = epa.Id.ToString(), Title = "EA", Path = epa.Path, State = "stubbed", OpId = "oa", Kind = "episode", StubbedAt = DateTime.UtcNow.ToString("o") });
+    reg.Save();
+    MakeEnv(item: null, items: new BaseItem[] { sa, sb, sea, seb, epa, epb }, data: data, reg: reg);
+    Check("Q3 fully archived series marked", sa.Name.EndsWith(" [Archived]"), sa.Name);
+    Check("Q3 sibling series with real media unmarked", !sb.Name.Contains("[Archived]"), sb.Name);
 });
 
 // ================= scope, authorization & restoration =================
@@ -9563,6 +9635,29 @@ static class Helpers
         UserDataT.GetProperty("Played")?.SetValue(o, played);
         if (played) UserDataT.GetProperty("LastPlayedDate")?.SetValue(o, DateTime.UtcNow.AddHours(-3));
         return o;
+    }
+    // query-fidelity pool helpers (MakeEnv items: mode): type mapping + generic
+    // parent-chain ancestor walk (no hand-rolled per-fixture special cases).
+    public static Jellyfin.Data.Enums.BaseItemKind KindOfQ(BaseItem i)
+        => i is MediaBrowser.Controller.Entities.Movies.Movie ? Jellyfin.Data.Enums.BaseItemKind.Movie
+         : i is MediaBrowser.Controller.Entities.TV.Episode ? Jellyfin.Data.Enums.BaseItemKind.Episode
+         : i is MediaBrowser.Controller.Entities.TV.Series ? Jellyfin.Data.Enums.BaseItemKind.Series
+         : i is MediaBrowser.Controller.Entities.TV.Season ? Jellyfin.Data.Enums.BaseItemKind.Season
+         : i is MediaBrowser.Controller.Entities.Audio.Audio ? Jellyfin.Data.Enums.BaseItemKind.Audio
+         : i is MediaBrowser.Controller.Entities.Video ? Jellyfin.Data.Enums.BaseItemKind.Video
+         : Jellyfin.Data.Enums.BaseItemKind.Folder;
+    public static List<Guid> AncsQ(BaseItem i, List<BaseItem> pool)
+    {
+        var res = new List<Guid>();
+        var p = i.ParentId;
+        for (var d = 0; d < 8 && p != Guid.Empty; d++)
+        {
+            var parent = pool.FirstOrDefault(x => x.Id == p);
+            if (parent == null) break;
+            res.Add(p);
+            p = parent.ParentId;
+        }
+        return res;
     }
 }
 
