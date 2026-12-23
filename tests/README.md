@@ -49,6 +49,13 @@ runs this on ubuntu-latest and windows-latest).
 - **Dashboard:** settings page behavior (prefill, Save gating, library discovery),
   status endpoints, honest standalone wording.
 
+Harness fidelity notes: the default library fake is query-aware when given an `items:`
+pool (`AncestorIds` via a generic parent-chain walk, `IncludeItemTypes`), and the user
+fake is a registry with a permission-scoped `GetItemById` overload - so wrongly-scoped
+queries and cross-user visibility boundaries fail instead of being silently absorbed.
+Video/audio items carry the same persist overrides as the Movie family, giving their
+persist-success path positive coverage.
+
 ## Not covered (needs a real server)
 
 Live authentication against a real Jellyfin, whether Web / Android TV / Moonfin clients
