@@ -3,7 +3,7 @@
     "category": "General",
     "guid": "7c9f2a1e-9b3d-4f6a-b8e1-2d5a8c4e9f17",
     "name": "Archive on Delete",
-    "description": "Free up disk space without losing your Jellyfin collection: deleting a title replaces its media file with a tiny stub, keeping the library item, metadata and watch history. Delete again to remove the archived entry; press Play to request the title back through Radarr, Sonarr or Seerr (all optional). Supports movies, TV, anime, seasons and series with standard Jellyfin clients. Not a backup - the original file is removed. Requires Jellyfin 12.4+.",
+    "description": "Replaces deleted media with tiny placeholders, keeping titles, metadata and watch history in your Jellyfin library. Supports movies, episodes and entire series. Works standalone, with optional Radarr, Sonarr and Seerr integration.\n\nArchiving removes the original media file. This is not a backup.",
     "overview": "Free up disk space without losing your Jellyfin collection.",
     "owner": "thatsage",
     "versions": [

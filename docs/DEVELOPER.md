@@ -79,6 +79,15 @@ the caller's existing native delete permission.
   purged title is re-resolved) using the same evidence checks and per-path locking as
   reconciliation - no polling, no watchers; startup, the dashboard and Play remain the
   immediate paths.
+- **Replacement identity matching:** when the same title comes back under a different
+  file name - or as an independent file next to a surviving stub - it is matched by
+  native library metadata identity (same library, same provider ids; for episodes:
+  same series identity and episode numbers); the obsolete archive record is retired
+  and only a verified plugin stub is removed. The replacement itself is never touched
+  and no provider call is made; ambiguous, conflicting and identity-less matches are
+  left alone, and genuine version groupings are never guessed between - a verified
+  plugin stub at the recorded path is the sole exception, removed even when Jellyfin
+  itself folds the pair into one version group.
 
 ## Optional Docker smoke test
 
