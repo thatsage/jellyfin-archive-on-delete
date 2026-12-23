@@ -310,9 +310,10 @@ public class StubOnDeleteFilter : IAsyncActionFilter
         }
     }
 
-    /// <summary>User id claim candidates in priority order. Jellyfin 13 puts the GUID in the
-    /// internal "Jellyfin-UserId" claim while ClaimTypes.NameIdentifier carries the USERNAME,
-    /// so a bare name must never be mistaken for an id.</summary>
+    /// <summary>User id claim candidates in priority order. Jellyfin (v12.4 source-verified:
+    /// InternalClaimTypes.UserId + CustomAuthenticationHandler) puts the user GUID in the
+    /// internal "Jellyfin-UserId" claim while ClaimTypes.Name carries the USERNAME, so a bare
+    /// name must never be mistaken for an id.</summary>
     private static readonly string[] UserIdClaims = { "Jellyfin-UserId", ClaimTypes.NameIdentifier, "UserId", "Id" };
 
     private static string FirstClaimValue(HttpContext http, string[] types)
