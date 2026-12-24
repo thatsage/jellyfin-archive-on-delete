@@ -2,6 +2,10 @@
 <html lang="en">
 <head><meta charset="utf-8"><title>Archive on Delete</title></head>
 <body>
+    <!-- Checkbox rows carry inline height:auto/min-height: the native .emby-checkbox-label
+         pins rows to 2.35em (one line); long labels wrap at narrow widths and the overflow
+         collides with the next row. Inline (not <style>): jellyfin-web strips style tags on
+         injection. Single-line rows keep the native height via min-height. -->
     <div id="AodConfigPage" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-input,emby-button,emby-checkbox">
         <div data-role="content">
             <div class="content-primary">
@@ -9,11 +13,11 @@
                     <p><b>Archive on Delete</b> frees disk space without losing your library: deleting a video replaces its file with a tiny stub at the same path - the Jellyfin item, metadata and watch history survive. Delete it again and the verified stub is purged (tombstoned, so the title can be re-requested); real media is never purged. A delayed HTTP retry of the first delete can trigger that purge, so delete once and wait for the success response. Deleting a season, series or a multi-item selection decides the mode BEFORE any file is touched: everything regular archives; existing stubs are kept - they are purged only when the WHOLE selection is already archived. Restoration is <b>on by default</b>: with a provider connected (section 1), pressing Play on an archived title re-requests its real file. Without one, Play cannot re-request - but dropping the real file back at the original recorded path and filename is detected automatically and restores the title; detection depends on Jellyfin emitting item events during library scans. Archiving is <b>not a backup</b>: keep backups of anything irreplaceable.</p>
 
                     <div class="checkboxContainer">
-                        <label><input is="emby-checkbox" type="checkbox" id="StubOnDelete" name="StubOnDelete" /> <span><b>Archive on delete</b> - deleting a title archives it instead of really deleting (a second delete purges the verified stub)</span></label>
+                        <label style="height:auto;min-height:2.35em"><input is="emby-checkbox" type="checkbox" id="StubOnDelete" name="StubOnDelete" /> <span><b>Archive on delete</b> - deleting a title archives it instead of really deleting (a second delete purges the verified stub)</span></label>
                     </div>
 
                     <div class="checkboxContainer">
-                        <label><input is="emby-checkbox" type="checkbox" id="UseLibrarySelection" name="UseLibrarySelection" /> <span><b>Library coverage</b> - on (default): every library is covered regardless of name or media type, and new libraries are included automatically - uncheck libraries below to exclude them. Off: legacy per-kind toggles (Advanced settings).</span></label>
+                        <label style="height:auto;min-height:2.35em"><input is="emby-checkbox" type="checkbox" id="UseLibrarySelection" name="UseLibrarySelection" /> <span><b>Library coverage</b> - on (default): every library is covered regardless of name or media type, and new libraries are included automatically - uncheck libraries below to exclude them. Off: legacy per-kind toggles (Advanced settings).</span></label>
                     </div>
                     <div id="aod-libraries">
                         <label class="inputLabel inputLabelUnfocused">Libraries covered by archiving</label>
@@ -29,7 +33,7 @@
                     </div>
 
                     <div class="checkboxContainer">
-                        <label><input is="emby-checkbox" type="checkbox" id="RequireWatched" name="RequireWatched" /> <span>Only archive titles someone has watched - optional safety net, OFF by default (watched and unwatched titles are archived)</span></label>
+                        <label style="height:auto;min-height:2.35em"><input is="emby-checkbox" type="checkbox" id="RequireWatched" name="RequireWatched" /> <span>Only archive titles someone has watched - optional safety net, OFF by default (watched and unwatched titles are archived)</span></label>
                     </div>
 
                     <details style="margin:14px 0">
@@ -39,10 +43,10 @@
                             <input id="StubSizeBytes" name="StubSizeBytes" type="number" is="emby-input" min="500" />
                         </div>
                         <div class="checkboxContainer">
-                            <label><input is="emby-checkbox" type="checkbox" id="StubEpisodes" name="StubEpisodes" /> <span>Legacy mode only: also archive TV episodes (only used when Library coverage is switched off)</span></label>
+                            <label style="height:auto;min-height:2.35em"><input is="emby-checkbox" type="checkbox" id="StubEpisodes" name="StubEpisodes" /> <span>Legacy mode only: also archive TV episodes (only used when Library coverage is switched off)</span></label>
                         </div>
                         <div class="checkboxContainer">
-                            <label><input is="emby-checkbox" type="checkbox" id="StubOtherVideo" name="StubOtherVideo" /> <span>Legacy mode only: also archive other videos (music videos, home videos) - a stub is NOT a backup for irreplaceable files</span></label>
+                            <label style="height:auto;min-height:2.35em"><input is="emby-checkbox" type="checkbox" id="StubOtherVideo" name="StubOtherVideo" /> <span>Legacy mode only: also archive other videos (music videos, home videos) - a stub is NOT a backup for irreplaceable files</span></label>
                         </div>
                         <div class="inputContainer">
                             <label class="inputLabel inputLabelUnfocused" for="AutoStubDaysOld">Auto-stub watched titles older than (days, 0=off)</label>
@@ -79,7 +83,7 @@
                     <h2 style="margin:18px 0 4px 0">1b. Seerr - Optional media restoration fallback</h2>
                     <p style="opacity:.8;margin:4px 0 10px 0">Seerr sits in front of Radarr/Sonarr as the request portal and is consulted only when <b>no direct Radarr/Sonarr match exists</b> for an archived title - movies, TV shows and anime alike. Movies are requested by title; episodes are requested by <b>SEASON</b>: the specific season containing the archived episode, never the whole series just for one episode. <b>Note:</b> a Seerr season request re-acquires the <b>ENTIRE season</b>, not the single episode. A season Seerr cannot re-acquire leaves the placeholder untouched. Seerr's permissions and approval rules apply untouched. Never reads credentials from any other plugin.</p>
                     <div class="checkboxContainer">
-                        <label><input is="emby-checkbox" type="checkbox" id="SeerrEnabled" name="SeerrEnabled" /> <span><b>Enable Seerr as a restoration fallback</b> (off by default)</span></label>
+                        <label style="height:auto;min-height:2.35em"><input is="emby-checkbox" type="checkbox" id="SeerrEnabled" name="SeerrEnabled" /> <span><b>Enable Seerr as a restoration fallback</b> (off by default)</span></label>
                     </div>
                     <div class="inputContainer">
                         <label class="inputLabel inputLabelUnfocused" for="SeerrUrl">Seerr URL - empty = auto-detect (a Moonfin/Moonbase hint, then the default port)</label>
@@ -91,25 +95,25 @@
                     </div>
                     <label class="inputLabel inputLabelUnfocused" style="margin-top:10px">What Archive on Delete does with your provider (all on by default)</label>
                     <div class="checkboxContainer">
-                        <label><input is="emby-checkbox" type="checkbox" id="UnmonitorOnStub" name="UnmonitorOnStub" /> <span>Unmonitor in Radarr / Sonarr when archiving (stops "missing, re-grab me")</span></label>
+                        <label style="height:auto;min-height:2.35em"><input is="emby-checkbox" type="checkbox" id="UnmonitorOnStub" name="UnmonitorOnStub" /> <span>Unmonitor in Radarr / Sonarr when archiving (stops "missing, re-grab me")</span></label>
                     </div>
                     <div class="checkboxContainer">
-                        <label><input is="emby-checkbox" type="checkbox" id="RemonitorOnUnstub" name="RemonitorOnUnstub" /> <span>Re-mark as monitored in Radarr / Sonarr when unarchiving</span></label>
+                        <label style="height:auto;min-height:2.35em"><input is="emby-checkbox" type="checkbox" id="RemonitorOnUnstub" name="RemonitorOnUnstub" /> <span>Re-mark as monitored in Radarr / Sonarr when unarchiving</span></label>
                     </div>
                     <div class="checkboxContainer">
-                        <label><input is="emby-checkbox" type="checkbox" id="TriggerSearchOnUnstub" name="TriggerSearchOnUnstub" /> <span>On unarchive, also press the provider's targeted search (off = re-mark only)</span></label>
+                        <label style="height:auto;min-height:2.35em"><input is="emby-checkbox" type="checkbox" id="TriggerSearchOnUnstub" name="TriggerSearchOnUnstub" /> <span>On unarchive, also press the provider's targeted search (off = re-mark only)</span></label>
                     </div>
                     <div class="checkboxContainer">
-                        <label><input is="emby-checkbox" type="checkbox" id="TriggerSearchOnReacquire" name="TriggerSearchOnReacquire" /> <span>On re-request, also press the provider's targeted search (off = re-mark only)</span></label>
+                        <label style="height:auto;min-height:2.35em"><input is="emby-checkbox" type="checkbox" id="TriggerSearchOnReacquire" name="TriggerSearchOnReacquire" /> <span>On re-request, also press the provider's targeted search (off = re-mark only)</span></label>
                     </div>
                     <div class="checkboxContainer">
-                        <label><input is="emby-checkbox" type="checkbox" id="RestoreOnPlayback" name="RestoreOnPlayback" /> <span><b>Request restoration when playing archived videos</b> (on by default) - <span id="restorePromise"></span> Off = play does nothing.</span></label>
+                        <label style="height:auto;min-height:2.35em"><input is="emby-checkbox" type="checkbox" id="RestoreOnPlayback" name="RestoreOnPlayback" /> <span><b>Request restoration when playing archived videos</b> (on by default) - <span id="restorePromise"></span> Off = play does nothing.</span></label>
                     </div>
                     <div class="checkboxContainer">
-                        <label><input is="emby-checkbox" type="checkbox" id="BadgeEnabled" name="BadgeEnabled" /> <span><b>Show an "ARCHIVED" badge on pictures</b> (on by default) - a centered badge on a darkened poster/thumbnail so grids and lists show what is archived; untouched originals return on verified restore. Archived items also carry an "Archived" tag and a description notice (standard Jellyfin metadata, removed on verified restore).</span></label>
+                        <label style="height:auto;min-height:2.35em"><input is="emby-checkbox" type="checkbox" id="BadgeEnabled" name="BadgeEnabled" /> <span><b>Show an "ARCHIVED" badge on pictures</b> (on by default) - a centered badge on a darkened poster/thumbnail so grids and lists show what is archived; untouched originals return on verified restore. Archived items also carry an "Archived" tag and a description notice (standard Jellyfin metadata, removed on verified restore).</span></label>
                     </div>
                     <div class="checkboxContainer">
-                        <label><input is="emby-checkbox" type="checkbox" id="HideArchivedFromSuggestions" name="HideArchivedFromSuggestions" /> <span><b>Hide archived content from recommendations and home-screen suggestions</b> (on by default) - archived titles stay fully browsable (library, item pages, search, favorites, collections untouched) but stop appearing in the native suggestion rows (Suggestions, movie Recommendations, Latest, Resume, Next Up) until they are restored. Fully archived series/seasons are hidden the same way; an archived Next Up episode drops its row instead of being replaced by a later episode (a series page's own Next Up row is in-series browsing and stays untouched). Rows may come back shorter - they are never refilled.</span></label>
+                        <label style="height:auto;min-height:2.35em"><input is="emby-checkbox" type="checkbox" id="HideArchivedFromSuggestions" name="HideArchivedFromSuggestions" /> <span><b>Hide archived content from recommendations and home-screen suggestions</b> (on by default) - archived titles stay fully browsable (library, item pages, search, favorites, collections untouched) but stop appearing in the native suggestion rows (Suggestions, movie Recommendations, Latest, Resume, Next Up) until they are restored. Fully archived series/seasons are hidden the same way; an archived Next Up episode drops its row instead of being replaced by a later episode (a series page's own Next Up row is in-series browsing and stays untouched). Rows may come back shorter - they are never refilled.</span></label>
                     </div>
                     <p style="opacity:.7;margin:4px 0"><i>Episodes are matched by file path at archive time; a file shared by several episodes is never unmonitored automatically. Titles you archived before a provider existed simply stay manual until you connect one.</i></p>
 
@@ -234,7 +238,7 @@
                             var id = aodNormId(lib.ItemId || lib.Id);
                             if (!id) return;
                             var on = (!aodLibAllowMode || sel.indexOf(id) >= 0) && exc.indexOf(id) < 0;
-                            html += '<li><label><input is="emby-checkbox" type="checkbox" class="aod-lib" data-id="' + aodEsc(id) + '"' + (on ? ' checked' : '') + ' /> <span>' + aodEsc(lib.Name || id) + '</span></label></li>';
+                            html += '<li><label style="height:auto;min-height:2.35em"><input is="emby-checkbox" type="checkbox" class="aod-lib" data-id="' + aodEsc(id) + '"' + (on ? ' checked' : '') + ' /> <span>' + aodEsc(lib.Name || id) + '</span></label></li>';
                         });
                         html += '</ul><p style="opacity:.75;margin:0 0 10px 0"><i>Delete inside an excluded library performs a normal Jellyfin delete: item and file are removed permanently - no stub, no watch history.</i></p>';
                         box.innerHTML = html;
