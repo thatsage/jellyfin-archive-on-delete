@@ -53,7 +53,20 @@ the caller's existing native delete permission.
   missing-file retries remove the leftover entry entry-only; entry-removal
   failures are reported honestly (entry kept, retryable); media that reappeared
   under a container keeps its entries; purged directories are retained (no
-  directory cleanup).
+  directory cleanup - see the residue rule below).
+- **Residue rule:** purges leave empty or sidecar-only directories behind, which a
+  later scan would re-import as empty Series/Season/Movie shells. `ResidueIgnoreRule`
+  (an `IResolverIgnoreRule` export) suppresses only positively identified remnants:
+  candidates derive from existing deletion records alone (the recorded path's directory
+  plus ancestors, stopping below the first library root - no registry expansion, no new
+  persisted state), and a candidate is hidden only while everything beneath it is empty,
+  a known sidecar, or an empty/sidecar-only subdirectory. Real media, unknown files,
+  reparse points, inaccessible storage and depth overflow all fail open (visible); the
+  index rebuilds only when the registry changes (in-memory version counter, never a
+  per-call registry scan). The rule performs no filesystem operations; real-time
+  monitoring is unaffected (it consults only the file-based `.ignore` rule), and
+  visibility returns by itself when media returns. Removing the plugin can re-expose
+  the residual directories to the next scan.
 - **Indicators:** ` [Archived]` suffix, `Archived` tag and a fixed description notice —
   applied idempotently, re-applied after refreshes, removed on verified restore
   (only a plugin-added tag goes; user tags/description untouched). The notice
