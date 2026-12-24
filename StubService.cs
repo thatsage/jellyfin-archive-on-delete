@@ -2150,9 +2150,10 @@ public class StubService
     /// <summary>Container ids (series + seasons) that own at least one stubbed registry
     /// entry, resolved through each episode's SeriesId AND parent chain - the fallback
     /// covers rows with an empty SeriesId so the SERIES still gets healed (a season-only
-    /// recompute would leave it unmarked). GetItemById is a primary-key lookup: no
-    /// enumeration per episode, dedup via the set. Shared by the startup self-heal and
-    /// the manual repair pass.</summary>
+    /// recompute would leave it unmarked) - PLUS every container whose ownership sidecar
+    /// still exists (a container can outlive its last fulfillable entry; see the scan
+    /// below). GetItemById is a primary-key lookup: no enumeration per episode, dedup
+    /// via the set. Shared by the startup self-heal and the manual repair pass.</summary>
     private HashSet<string> CollectArchivedContainerIds()
     {
         var ids = new HashSet<string>();
@@ -2183,6 +2184,26 @@ public class StubService
                 }
             }
         }
+        // Orphaned containers: when the LAST archived episode of a container restores, no
+        // fulfillable entry points at it anymore - yet a strip deferred under gate
+        // contention recorded nothing (containers carry no registry entry) and no further
+        // episode event can ever come. The plugin's ownership sidecar still proves the
+        // markers: scan it so the startup self-heal and the repair pass revisit what the
+        // episode data no longer revisits. Best effort - the registry-driven collection
+        // stands on its own if the scan fails.
+        try
+        {
+            var df = BadgeDataFolder();
+            if (!string.IsNullOrEmpty(df))
+            {
+                foreach (var f in Directory.GetFiles(df, "container-tag-*"))
+                {
+                    var cid = Path.GetFileName(f).Substring("container-tag-".Length);
+                    if (Guid.TryParse(cid, out _)) ids.Add(cid);
+                }
+            }
+        }
+        catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: container sidecar scan during collection failed - registry-driven collection stands"); }
         return ids;
     }
 

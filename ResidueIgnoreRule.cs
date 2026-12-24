@@ -29,8 +29,17 @@ namespace Jellyfin.Plugin.ArchiveOnDelete;
 /// - Reacquisition is automatic: real media present => not a remnant => visible
 ///   at the next resolution. Nothing is written to the media tree; no files,
 ///   no .ignore, no tasks, no polling, no settings.
-/// - The candidate index is rebuilt only when the registry changes (version
-///   counter); per resolver call the hot path is one dictionary probe.
+/// - The candidate index is rebuilt when the registry changes (version counter)
+///   OR when the root-recheck window elapses: GetVirtualFolders is disk enumeration
+///   per call and this rule runs for EVERY directory of EVERY scan, so root drift is
+///   re-enumerated at most once per RootRecheckIntervalMs window - never per
+///   directory. Drift is rare and late detection is safe (a candidate set built on
+///   a slightly stale root is no wider than before the change). The per-resolver-call
+///   hot path is one version probe plus one clock read; the candidate probe itself
+///   stays one dictionary hit. When root discovery fails (throw/null/zero roots) NO
+///   index is built or widened: candidates stay inside confirmed library boundaries,
+///   directories stay visible, and the next window retries on its own - no registry
+///   mutation involved.
 /// </summary>
 public class ResidueIgnoreRule : IResolverIgnoreRule
 {
@@ -52,9 +61,19 @@ public class ResidueIgnoreRule : IResolverIgnoreRule
     private readonly StubRegistry _registry;
     private readonly ILibraryManager _library;
 
+    /// <summary>Root re-enumeration window in monotonic ms: GetVirtualFolders does
+    /// disk enumeration per call and EnsureIndex runs for every scanned directory,
+    /// so root drift is picked up at most once per window - the per-call hot path
+    /// must never enumerate.</summary>
+    internal const long RootRecheckIntervalMs = 30_000;
+
     private volatile HashSet<string> _candidates = new(PathComparer);
     private long _indexedVersion = long.MinValue;
+    private long _nextRootRecheckMs; // deadline (ClockMs) for the next root re-enumeration; 0 = due immediately
     private readonly object _rebuildLock = new();
+
+    /// <summary>Test/inspection seam: monotonic milliseconds (default: system tick clock).</summary>
+    internal Func<long> ClockMs { get; set; } = () => Environment.TickCount64;
 
     public ResidueIgnoreRule(StubRegistry registry, ILibraryManager library)
     {
@@ -89,43 +108,62 @@ public class ResidueIgnoreRule : IResolverIgnoreRule
     private void EnsureIndex()
     {
         var version = _registry.Version;
-        if (Volatile.Read(ref _indexedVersion) == version) return;
+        // Hot path: one version probe + one clock read. Root enumeration (disk work)
+        // and any rebuild happen only when the registry changed OR the recheck window
+        // elapsed - never per scanned directory.
+        if (Volatile.Read(ref _indexedVersion) == version && !RootRecheckDue()) return;
         lock (_rebuildLock)
         {
             version = _registry.Version;
-            if (Volatile.Read(ref _indexedVersion) == version) return;
-            if (!TryBuildCandidateSet(out var set)) return; // build failed: retry next call, keep previous set
+            var roots = LibraryRoots();
+            if (roots == null)
+            {
+                // Boundary unconfirmed: keep the last good set; back the retry off to the
+                // next window so a persistently throwing lookup cannot tax every directory.
+                Volatile.Write(ref _nextRootRecheckMs, ClockMs() + RootRecheckIntervalMs);
+                return;
+            }
+            if (Volatile.Read(ref _indexedVersion) == version && !RootRecheckDue()) return;
+            if (!TryBuildCandidateSet(roots, out var set)) return; // build failed: retry next call, keep previous set
             _candidates = set;
             Volatile.Write(ref _indexedVersion, version);
+            Volatile.Write(ref _nextRootRecheckMs, ClockMs() + RootRecheckIntervalMs);
         }
     }
+
+    private bool RootRecheckDue() => ClockMs() >= Volatile.Read(ref _nextRootRecheckMs);
 
     /// <summary>Candidate set: for every deletion record ("deleted" and
     /// "re-requested" - both are purged-title states whose directory remnant must
     /// stay hidden until real media returns), the recorded path's containing
-    /// directory plus its ancestors, stopping below the first library root.
+    /// directory plus its ancestors, stopping below the first library root. A
+    /// record that never reaches a confirmed root is OUTSIDE the plugin's scope:
+    /// it derives no candidates at all (fail open - never an unbounded walk).
     /// Pure string work - no filesystem access here.</summary>
-    private bool TryBuildCandidateSet(out HashSet<string> set)
+    private bool TryBuildCandidateSet(HashSet<string> roots, out HashSet<string> set)
     {
         set = new HashSet<string>(PathComparer);
         try
         {
-            var roots = LibraryRoots();
             foreach (var entry in _registry.All())
             {
                 if (entry == null || !IsCandidateState(entry.State) || string.IsNullOrEmpty(entry.Path)) continue;
                 var dir = Path.GetDirectoryName(entry.Path);
+                var chain = new List<string>();
+                var hitRoot = false;
                 for (int i = 0; i < MaxAncestors; i++)
                 {
                     if (string.IsNullOrEmpty(dir)) break;
                     var norm = Normalize(dir);
                     if (norm.Length == 0) break;
-                    if (roots.Contains(norm)) break; // the library root itself is never a candidate
-                    set.Add(norm);
+                    if (roots.Contains(norm)) { hitRoot = true; break; } // the library root itself is never a candidate
+                    chain.Add(norm);
                     var parentDir = Path.GetDirectoryName(dir);
                     if (string.IsNullOrEmpty(parentDir) || string.Equals(parentDir, dir, StringComparison.Ordinal)) break;
                     dir = parentDir;
                 }
+                if (!hitRoot) continue; // record outside every confirmed library boundary: derive nothing
+                foreach (var c in chain) set.Add(c);
             }
             return true;
         }
@@ -135,29 +173,47 @@ public class ResidueIgnoreRule : IResolverIgnoreRule
         }
     }
 
+    /// <summary>Re-entrancy guard: Jellyfin's GetVirtualFolders enumerates paths
+    /// THROUGH this resolver, so a lookup started inside IgnoreFile can have the
+   /// whole chain called back on the SAME thread (the rebuild lock is reentrant
+   /// and cannot stop it). On a cold query cache the nested GetVirtualFolders
+   /// recursed until the stack died (observed 2026-12-24, fresh disposable DB).
+    /// A nested lookup therefore declines: the boundary reads UNCONFIRMED, the
+   /// last good set stands, and the outer (completing) lookup feeds the build.
+    /// Thread-static: the nesting is synchronous on one thread.</summary>
+    [ThreadStatic] private static bool _rootsLookupActive;
+
     /// <summary>Normalized library roots for the ancestor-walk boundary (virtual
-    /// folder locations). Roots are only a boundary, never a candidate source; if
-    /// they cannot be resolved the walk simply widens - IsRemnant stays the
-    /// safety net.</summary>
+    /// folder locations). Roots are only a boundary, never a candidate source.
+    /// NULL = boundary UNCONFIRMED (lookup threw, returned null, zero roots, or
+    /// re-entrant): the caller must not build an index then - an unbounded walk
+    /// would suppress directories outside the library. The last good set stands
+    /// and the next recheck window retries; nothing here ever touches the registry.</summary>
     private HashSet<string> LibraryRoots()
     {
-        var roots = new HashSet<string>(PathComparer);
+        if (_rootsLookupActive) return null;
+        _rootsLookupActive = true;
         try
         {
+            var roots = new HashSet<string>(PathComparer);
             var vfs = _library?.GetVirtualFolders();
-            if (vfs != null)
-                foreach (var vf in vfs)
-                foreach (var loc in vf?.Locations ?? Array.Empty<string>())
-                {
-                    var p = Normalize(loc ?? "");
-                    if (p.Length > 0) roots.Add(p);
-                }
+            if (vfs == null) return null;
+            foreach (var vf in vfs)
+            foreach (var loc in vf?.Locations ?? Array.Empty<string>())
+            {
+                var p = Normalize(loc ?? "");
+                if (p.Length > 0) roots.Add(p);
+            }
+            return roots.Count == 0 ? null : roots;
         }
         catch
         {
-            // boundary unavailable: walk wider; IsRemnant still guards correctness
+            return null;
         }
-        return roots;
+        finally
+        {
+            _rootsLookupActive = false;
+        }
     }
 
     /// <summary>Registry states whose records make their directory a residue

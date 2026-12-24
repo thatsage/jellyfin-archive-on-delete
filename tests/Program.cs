@@ -2726,6 +2726,9 @@ Test("PR19 cold start: PlaybackStart subscribed at host startup - no dashboard/A
     foreach (var h in handlers) h(null, ev);
     WaitUntil(() => reg19.FindByItem(id19).State == "awaiting-restoration");
     Check("PR19 cold playback drove restoration without any dashboard", reg19.FindByItem(id19).State == "awaiting-restoration", reg19.FindByItem(id19).State);
+    // The provider chain is asynchronous relative to the state flip (sibling restore
+    // tests use the same bounded wait): wait for the PUT instead of assuming it.
+    WaitUntil(() => calls.Any(c => c.StartsWith("PUT")));
     Check("PR19 provider chain ran from cold start", calls.Any(c => c.StartsWith("PUT")), string.Join(" | ", calls));
     UseConfig(); // sane static state for the tests that follow
 });
@@ -4046,6 +4049,114 @@ Test("CONT12 failed strip persist retains container sidecar and retries (same se
     });
     upd2?.Invoke(null, new ItemChangeEventArgs { Item = season2 });
     Check("CONT12 restart retry strips markers and removes sidecar", season2.Name == "Season 1" && !CTHasTag(season2) && !File.Exists(CTSidecar(data2, season2)), "name=" + season2.Name + " tagged=" + CTHasTag(season2) + " sidecar=" + File.Exists(CTSidecar(data2, season2)));
+});
+
+// ================= finding: deferred container strip when the LAST archived episode restores =================
+Test("CONT13 deferred container strip after the last archived episode restores: restart heals via the ownership sidecar", () =>
+{
+    var data = Path.Combine(tmpRoot, "cont13-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var series = new FakeSeries(); series.Id = Guid.NewGuid(); series.Name = "Show";
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.ParentId = series.Id; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id; e1.SeriesId = series.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var children = new List<BaseItem> { e1 };
+    List<BaseItem> All() => new() { series, season, e1 };
+    EventHandler<ItemChangeEventArgs> captured = null;
+    var env = MakeEnv(item: e1, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "add_ItemUpdated") { captured = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (object)All().FirstOrDefault(x => x.Id == g) : null;
+        return null;
+    }, svcFactory: (l, u2, us, rg, se, lg) => new BlockingPersistStubService(l, u2, us, rg, se, lg));
+    var svc = (BlockingPersistStubService)env.Svc;
+    Check("CONT13 archived", svc.StubItemCore(e1).ok);
+    Check("CONT13 season marked", season.Name == "Season 1 [Archived]", season.Name);
+    // Command-side apply holds the season's gate (persist blocked) ...
+    season.Name = "Season 1"; // in-memory overwrite: the command apply has work to do
+    svc.Block = true;
+    var release = new System.Threading.ManualResetEventSlim(false); svc.Release = release;
+    var inPersist = new System.Threading.ManualResetEventSlim(false); svc.InPersist = inPersist;
+    var x = System.Threading.Tasks.Task.Run(() => InvokePriv(env.Svc, "ApplyMarkers", season, false));
+    Check("CONT13 command holds the gate", inPersist.Wait(5000));
+    // ... and the LAST archived episode restores under contention: the container strip
+    // defers, and a container has no registry entry that could record the deferral.
+    BigFile(e1.Path); // real file back at the recorded path
+    var done = new System.Threading.ManualResetEventSlim(false);
+    System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+    {
+        try { captured?.Invoke(null, new ItemChangeEventArgs { Item = e1 }); }
+        finally { done.Set(); }
+    });
+    Check("CONT13 restore handler returned (no block)", done.Wait(5000));
+    release.Set(); svc.Block = false;
+    try { x.Wait(5000); } catch (Exception ex) { Console.WriteLine("CONT13 x: " + ex.Message); }
+    Check("CONT13 series stripped by the walk (its gate was free)", series.Name == "Show", series.Name);
+    // Deferral premise: the container strip was deferred under gate contention and
+    // recorded NOTHING (containers carry no registry entry) - the season must still be
+    // stale here, or the restart check below would pass without the sidecar path.
+    Check("CONT13 season still stale pre-restart (deferral premise)", season.Name == "Season 1 [Archived]" && File.Exists(CTSidecar(data, season)), "name=" + season.Name + " sidecar=" + File.Exists(CTSidecar(data, season)));
+    // Restart: the startup self-heal must revisit the container through its ownership
+    // sidecar - no episode event can ever come again (the last episode is restored).
+    var env2 = MakeEnv(item: e1, data: data, reg: env.Reg, persistResult: true, libOverride: (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (object)All().FirstOrDefault(x => x.Id == g) : null;
+        return null;
+    });
+    _ = env2.Svc;
+    Check("CONT13 restart healed the stale container", season.Name == "Season 1" && !CTHasTag(season) && !File.Exists(CTSidecar(data, season)), "name=" + season.Name + " sidecar=" + File.Exists(CTSidecar(data, season)));
+});
+
+Test("CONT14 deferred container strip after the last archived episode restores: the repair pass heals via the ownership sidecar", () =>
+{
+    var data = Path.Combine(tmpRoot, "cont14-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var series = new FakeSeries(); series.Id = Guid.NewGuid(); series.Name = "Show";
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.ParentId = series.Id; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id; e1.SeriesId = series.Id;
+    e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var children = new List<BaseItem> { e1 };
+    List<BaseItem> All() => new() { series, season, e1 };
+    EventHandler<ItemChangeEventArgs> captured = null;
+    var env = MakeEnv(item: e1, data: data, libOverride: (m, a) =>
+    {
+        if (m.Name == "add_ItemUpdated") { captured = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (object)All().FirstOrDefault(x => x.Id == g) : null;
+        return null;
+    }, svcFactory: (l, u2, us, rg, se, lg) => new BlockingPersistStubService(l, u2, us, rg, se, lg));
+    var svc = (BlockingPersistStubService)env.Svc;
+    Check("CONT14 archived", svc.StubItemCore(e1).ok);
+    Check("CONT14 season marked", season.Name == "Season 1 [Archived]", season.Name);
+    season.Name = "Season 1";
+    svc.Block = true;
+    var release = new System.Threading.ManualResetEventSlim(false); svc.Release = release;
+    var inPersist = new System.Threading.ManualResetEventSlim(false); svc.InPersist = inPersist;
+    var x = System.Threading.Tasks.Task.Run(() => InvokePriv(env.Svc, "ApplyMarkers", season, false));
+    Check("CONT14 command holds the gate", inPersist.Wait(5000));
+    BigFile(e1.Path);
+    var done = new System.Threading.ManualResetEventSlim(false);
+    System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+    {
+        try { captured?.Invoke(null, new ItemChangeEventArgs { Item = e1 }); }
+        finally { done.Set(); }
+    });
+    Check("CONT14 restore handler returned (no block)", done.Wait(5000));
+    release.Set(); svc.Block = false;
+    try { x.Wait(5000); } catch (Exception ex) { Console.WriteLine("CONT14 x: " + ex.Message); }
+    Check("CONT14 series stripped by the walk", series.Name == "Show", series.Name);
+    // Deferral premise: same as CONT13 - the season must still be stale before the
+    // repair pass, or the heal check below would pass without the sidecar path.
+    Check("CONT14 season still stale pre-repair (deferral premise)", season.Name == "Season 1 [Archived]" && File.Exists(CTSidecar(data, season)), "name=" + season.Name + " sidecar=" + File.Exists(CTSidecar(data, season)));
+    // No further episode event will ever come: the manual repair pass must find the
+    // container through its ownership sidecar and strip it.
+    var r = env.Svc.RepairIndicators();
+    Check("CONT14 repair healed the stale container", season.Name == "Season 1" && !CTHasTag(season) && !File.Exists(CTSidecar(data, season)), "name=" + season.Name + " msg=" + r.Message);
 });
 // ================= finding 1: initial registry-save failure rolls back in-memory state =================
 Test("RG1 initial registry save failure restores previous in-memory entry and retries without restart", () =>
@@ -9503,6 +9614,8 @@ ResidueIgnoreRule NewRule(StubRegistry reg, string data) =>
         (m, a) => m.Name == "GetVirtualFolders" ? VFs(data) : null));
 MediaBrowser.Model.IO.FileSystemMetadata DirMeta(string path) =>
     new() { FullName = path, IsDirectory = true, Exists = true };
+List<MediaBrowser.Model.Entities.VirtualFolderInfo> VFsRoots(params string[] locs) => new()
+{ new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = locs } };
 
 Test("RR1 candidates come only from deletion records (episode tombstone), never from unrelated dirs", () =>
 {
@@ -9717,6 +9830,70 @@ Test("RR8 re-requested tombstones keep shell-only dirs hidden until media return
         !rule.CandidatesForTest.Contains(Path.Combine(data, "tv", "Back")) && !rule.CandidatesForTest.Contains(Path.Combine(data, "tv", "Miss")));
 });
 
+Test("RR9 library-root lookup failure stays fail-open; recovery rebuilds without a registry mutation", () =>
+{
+    var data = Path.Combine(tmpRoot, "rr9-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
+    var reg = new StubRegistry(data);
+    var ep = Path.Combine(data, "tv", "Show", "Season 01", "Show S01E01.mkv");
+    Directory.CreateDirectory(Path.GetDirectoryName(ep)); BigFile(ep, 100000);
+    PutEntry(reg, Guid.NewGuid().ToString(), ep, "deleted", "op1");
+    File.Delete(ep); // purge semantics: the directory remnant remains
+    var s1 = Path.Combine(data, "tv", "Show", "Season 01");
+    File.WriteAllText(Path.Combine(s1, "Show S01E01.nfo"), "<x/>");
+    var v0 = reg.Version;
+    bool libDown = true;
+    long clock = 0;
+    var rule = new ResidueIgnoreRule(reg, (ILibraryManager)MakeProxy(typeof(ILibraryManager), (m, a) =>
+    {
+        if (m.Name != "GetVirtualFolders") return null;
+        if (libDown) throw new IOException("virtual folders unavailable");
+        return VFsRoots(Path.Combine(data, "tv"));
+    })) { ClockMs = () => clock };
+    Check("RR9 lookup failure leaves the remnant VISIBLE (no unbounded index)", !rule.ShouldIgnore(DirMeta(s1), null));
+    libDown = false;
+    clock += ResidueIgnoreRule.RootRecheckIntervalMs; // the failed lookup backed the retry off to the next window
+    Check("RR9 recovery re-hides it - retry without any registry mutation", rule.ShouldIgnore(DirMeta(s1), null));
+    Check("RR9 registry version untouched", reg.Version == v0, "before=" + v0 + " after=" + reg.Version);
+    Check("RR9 candidates stop at the confirmed root", rule.CandidatesForTest.Contains(s1) && !rule.CandidatesForTest.Contains(data), "candidates=" + string.Join(" | ", rule.CandidatesForTest));
+});
+
+Test("RR10 a library-root change rebuilds the index (no registry mutation)", () =>
+{
+    var data = Path.Combine(tmpRoot, "rr10-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
+    var reg = new StubRegistry(data);
+    var ep = Path.Combine(data, "tv", "Show", "Season 01", "Show S01E01.mkv");
+    Directory.CreateDirectory(Path.GetDirectoryName(ep)); BigFile(ep, 100000);
+    PutEntry(reg, Guid.NewGuid().ToString(), ep, "deleted", "op1");
+    var roots = new[] { Path.Combine(data, "tv") };
+    long clock = 0;
+    var rule = new ResidueIgnoreRule(reg, (ILibraryManager)MakeProxy(typeof(ILibraryManager),
+        (m, a) => m.Name == "GetVirtualFolders" ? VFsRoots(roots) : null)) { ClockMs = () => clock };
+    rule.ShouldIgnore(DirMeta(Path.Combine(data, "tv", "Show")), null);
+    Check("RR10 walk stops below the root", rule.CandidatesForTest.Contains(Path.Combine(data, "tv", "Show")) && !rule.CandidatesForTest.Contains(Path.Combine(data, "tv")));
+    roots = new[] { data }; // root moves UP: the tv-level dir joins the candidate set
+    clock += ResidueIgnoreRule.RootRecheckIntervalMs; // root drift is re-enumerated at most once per window, never per call
+    rule.ShouldIgnore(DirMeta(Path.Combine(data, "tv", "Show")), null);
+    Check("RR10 root change rebuilds without a registry mutation", rule.CandidatesForTest.Contains(Path.Combine(data, "tv")), "candidates=" + string.Join(" | ", rule.CandidatesForTest));
+});
+
+Test("RR11 a record outside every confirmed library root derives no candidates", () =>
+{
+    var data = Path.Combine(tmpRoot, "rr11-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
+    var reg = new StubRegistry(data);
+    var outDir = Path.Combine(tmpRoot, "rr11-out-" + Guid.NewGuid().ToString("N"));
+    var ep = Path.Combine(outDir, "Show", "Season 01", "X S01E01.mkv");
+    Directory.CreateDirectory(Path.GetDirectoryName(ep)); BigFile(ep, 100000);
+    PutEntry(reg, Guid.NewGuid().ToString(), ep, "deleted", "op1");
+    File.Delete(ep);
+    var show = Path.Combine(outDir, "Show");
+    File.WriteAllText(Path.Combine(show, "X S01E01.nfo"), "<x/>");
+    var rule = new ResidueIgnoreRule(reg, (ILibraryManager)MakeProxy(typeof(ILibraryManager),
+        (m, a) => m.Name == "GetVirtualFolders" ? VFsRoots(Path.Combine(data, "tv")) : null));
+    Check("RR11 out-of-boundary remnant stays visible", !rule.ShouldIgnore(DirMeta(show), null));
+    Check("RR11 no candidates derived outside the boundary", rule.CandidatesForTest.Count == 0, "candidates=" + string.Join(" | ", rule.CandidatesForTest));
+    Directory.Delete(outDir, true);
+});
+
 // ============ DL: cross-thread ItemUpdated continuations must never deadlock the marker gate ============
 // The PrMeta hang (evidence 2026-12-24): Jellyfin's UpdateItemsAsync is async - the
 // ItemUpdated raise can run on a THREAD-POOL continuation. A command thread holding a
@@ -9919,11 +10096,16 @@ class BlockingPersistStubService : StubService
     public System.Threading.ManualResetEventSlim Release;
     public System.Threading.ManualResetEventSlim InPersist;
     public bool Result = true;
+    private int _blockArmed;
     public BlockingPersistStubService(ILibraryManager lib, IUserDataManager ud, IUserManager users, StubRegistry reg, ISessionManager sessions, ILogger<StubService> log)
         : base(lib, ud, users, reg, sessions, log) { }
     protected override bool PersistItem(BaseItem item)
     {
-        if (Block && Release != null) { InPersist?.Set(); Release.Wait(); }
+        // Block AT MOST ONE persist - the first after Block flips. A restore handler
+        // fired under the same contention must still run its OWN leaf/container strip
+        // persists through (CONT13/14); only the command-side persist is meant to stall.
+        if (Block && Release != null && System.Threading.Interlocked.CompareExchange(ref _blockArmed, 1, 0) == 0)
+        { InPersist?.Set(); Release.Wait(); }
         return Result;
     }
 }
