@@ -14,10 +14,14 @@ public class PluginConfiguration : BasePluginConfiguration
     /// Applies to single, season/series and bulk archival.</summary>
     public bool RequireWatched { get; set; } = false;
 
-    /// <summary>Allow archiving TV episodes (per-episode watched policy). Off by default: enable deliberately per library style.</summary>
+    /// <summary>Allow archiving TV episodes (per-episode watched policy). Off by default: enable deliberately per library style.
+    /// LEGACY MODE ONLY: with library coverage on (UseLibrarySelection = true, the default) every video
+    /// kind is in scope and this toggle does not gate archiving - see the settings page note.</summary>
     public bool StubEpisodes { get; set; } = false;
 
-    /// <summary>Allow archiving generic videos (music videos, home videos, personal collections). Off by default: conservative for irreplaceable content.</summary>
+    /// <summary>Allow archiving generic videos (music videos, home videos, personal collections). Off by default: conservative for irreplaceable content.
+    /// LEGACY MODE ONLY: with library coverage on (UseLibrarySelection = true, the default) every video
+    /// kind is in scope and this toggle does not gate archiving - see the settings page note.</summary>
     public bool StubOtherVideo { get; set; } = false;
     /// <summary>Auto-stub watched videos whose last playback is older than N days. 0 = disabled.</summary>
     public int AutoStubDaysOld { get; set; } = 0;
