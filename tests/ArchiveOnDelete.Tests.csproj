@@ -34,6 +34,7 @@
     <Reference Include="MediaBrowser.Common"><HintPath>$(JfDirN)MediaBrowser.Common.dll</HintPath></Reference>
     <Reference Include="MediaBrowser.Model"><HintPath>$(JfDirN)MediaBrowser.Model.dll</HintPath></Reference>
     <Reference Include="Jellyfin.Database.Implementations"><HintPath>$(JfDirN)Jellyfin.Database.Implementations.dll</HintPath></Reference>
+    <Reference Include="Jellyfin.Data"><HintPath>$(JfDirN)Jellyfin.Data.dll</HintPath></Reference>
     <Reference Include="Microsoft.AspNetCore.Http"><HintPath>$(JfDirN)Microsoft.AspNetCore.Http.dll</HintPath></Reference>
     <Reference Include="Microsoft.AspNetCore.Http.Abstractions"><HintPath>$(JfDirN)Microsoft.AspNetCore.Http.Abstractions.dll</HintPath></Reference>
     <Reference Include="Microsoft.AspNetCore.Http.Features"><HintPath>$(JfDirN)Microsoft.AspNetCore.Http.Features.dll</HintPath></Reference>
