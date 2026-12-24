@@ -9491,6 +9491,171 @@ Test("H20 repair dashboard wiring: button, API post, text rendering, admin endpo
     Check("H20 controller endpoint is POST", mi != null && mi.GetCustomAttributes(typeof(Microsoft.AspNetCore.Mvc.HttpPostAttribute), false).Length == 1);
 });
 
+// ---- RR: residue ignore rule (v1.3.2: purged-title directory remnants must not resurrect) ----
+ResidueIgnoreRule NewRule(StubRegistry reg, string data) =>
+    new ResidueIgnoreRule(reg, (ILibraryManager)MakeProxy(typeof(ILibraryManager),
+        (m, a) => m.Name == "GetVirtualFolders" ? VFs(data) : null));
+MediaBrowser.Model.IO.FileSystemMetadata DirMeta(string path) =>
+    new() { FullName = path, IsDirectory = true, Exists = true };
+string MkTree(string data, params string[] relDirs)
+{
+    foreach (var d in relDirs) Directory.CreateDirectory(Path.Combine(data, d));
+    return data;
+}
+
+Test("RR1 candidates come only from deletion records (episode tombstone), never from unrelated dirs", () =>
+{
+    var data = Path.Combine(tmpRoot, "rr1-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
+    var reg = new StubRegistry(data);
+    var ep1 = Path.Combine(data, "tv", "Show", "Season 01", "Show S01E01.mkv");
+    var ep2 = Path.Combine(data, "tv", "Show", "Season 01", "Show S01E02.mkv");
+    var other = Path.Combine(data, "tv", "Other", "X.mkv");
+    Directory.CreateDirectory(Path.GetDirectoryName(ep1)); Directory.CreateDirectory(Path.GetDirectoryName(other));
+    BigFile(ep1, 100000); BigFile(ep2, 100000); BigFile(other, 100000);
+    PutEntry(reg, Guid.NewGuid().ToString(), ep1, "deleted", "op1");   // purged episode tombstone
+    PutEntry(reg, Guid.NewGuid().ToString(), ep2, "stubbed", "op2");   // archived (NOT purged): must not create candidates
+    var rule = NewRule(reg, data);
+    rule.ShouldIgnore(DirMeta(Path.Combine(data, "tv")), null); // force index build
+    var c = rule.CandidatesForTest;
+    Check("RR1 tombstone dir + ancestors are candidates",
+        c.Contains(Path.Combine(data, "tv", "Show", "Season 01")) && c.Contains(Path.Combine(data, "tv", "Show")));
+    Check("RR1 unrelated dir is not a candidate", !c.Contains(Path.Combine(data, "tv", "Other")));
+    Check("RR1 stubbed-only path creates no candidate of its own",
+        !c.Contains(Path.Combine(data, "tv", "Show", "Season 01", "Show S01E02.mkv")));
+});
+
+Test("RR2 an old episode tombstone never hides an active dir: media present => visible", () =>
+{
+    var data = Path.Combine(tmpRoot, "rr2-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
+    var reg = new StubRegistry(data);
+    var ep = Path.Combine(data, "tv", "Show", "Season 01", "Show S01E01.mkv");
+    Directory.CreateDirectory(Path.GetDirectoryName(ep)); BigFile(ep, 100000);
+    PutEntry(reg, Guid.NewGuid().ToString(), ep, "deleted", "op1");
+    File.Delete(ep); // purge semantics: the stub file is gone, the directory remains
+    var rule = NewRule(reg, data);
+    // Season 02 holds real media: the Show ancestor must stay visible despite the tombstone
+    var s2 = Path.Combine(data, "tv", "Show", "Season 02");
+    Directory.CreateDirectory(s2); BigFile(Path.Combine(s2, "Show S02E01.mkv"), 100000);
+    Check("RR2 show dir with active season stays visible",
+        !rule.ShouldIgnore(DirMeta(Path.Combine(data, "tv", "Show")), null));
+    // Season 01 itself: sidecar-only remnant => hidden
+    File.WriteAllText(Path.Combine(data, "tv", "Show", "Season 01", "Show S01E01.nfo"), "<x/>");
+    Check("RR2 sidecar-only purged dir is suppressed",
+        rule.ShouldIgnore(DirMeta(Path.Combine(data, "tv", "Show", "Season 01")), null));
+    // archived-but-not-purged stub file (video extension) present => visible
+    var mixed = Path.Combine(data, "tv", "Show", "Season 03");
+    Directory.CreateDirectory(mixed);
+    File.WriteAllBytes(Path.Combine(mixed, "Show S03E01.mkv"), StubFormat.Build("opX", "body"));
+    Check("RR2 dir with a live archive stub stays visible", !rule.ShouldIgnore(DirMeta(mixed), null));
+});
+
+Test("RR3 fail-open: unknown files, deep trees, reparse points and missing dirs are never hidden", () =>
+{
+    var data = Path.Combine(tmpRoot, "rr3-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
+    var reg = new StubRegistry(data);
+    var ep = Path.Combine(data, "tv", "Show", "Season 01", "E01.mkv");
+    Directory.CreateDirectory(Path.GetDirectoryName(ep)); BigFile(ep, 100000);
+    PutEntry(reg, Guid.NewGuid().ToString(), ep, "deleted", "op1");
+    File.Delete(ep); // purge semantics: only the directory remains
+    var rule = NewRule(reg, data);
+    var s1 = Path.Combine(data, "tv", "Show", "Season 01");
+    // unknown file type => visible
+    File.WriteAllText(Path.Combine(s1, "keep.me"), "x");
+    Check("RR3 unknown file keeps dir visible", !rule.ShouldIgnore(DirMeta(s1), null));
+    File.Delete(Path.Combine(s1, "keep.me"));
+    // deep chain (> MaxDepth) => visible (conservative, not judged a remnant)
+    var deep = s1;
+    for (int i = 0; i < 20; i++) deep = Path.Combine(deep, "d" + i);
+    Directory.CreateDirectory(deep);
+    Check("RR3 depth overflow stays visible", !rule.ShouldIgnore(DirMeta(s1), null));
+    // reparse point => visible, target never judged
+    if (OperatingSystem.IsWindows())
+    {
+        var target = Path.Combine(data, "outside"); Directory.CreateDirectory(target);
+        var link = Path.Combine(s1, "link");
+        var psi = new System.Diagnostics.ProcessStartInfo("cmd", "/c mklink /J " + "\"" + link + "\" " + "\"" + target + "\"")
+            { RedirectStandardOutput = true, UseShellExecute = false };
+        using var p = System.Diagnostics.Process.Start(psi); p.WaitForExit();
+        Check("RR3 junction present for fail-open test", Directory.Exists(link));
+        Check("RR3 reparse point keeps dir visible", !rule.ShouldIgnore(DirMeta(s1), null));
+    }
+    // missing dir => visible (Exists=false)
+    Check("RR3 vanished dir is not hidden", !rule.ShouldIgnore(new MediaBrowser.Model.IO.FileSystemMetadata { FullName = Path.Combine(s1, "gone"), IsDirectory = true, Exists = false }, null));
+});
+
+Test("RR4 reacquisition: media returning to a hidden dir makes it visible without a registry change", () =>
+{
+    var data = Path.Combine(tmpRoot, "rr4-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
+    var reg = new StubRegistry(data);
+    var ep = Path.Combine(data, "tv", "Show", "Season 01", "E01.mkv");
+    Directory.CreateDirectory(Path.GetDirectoryName(ep)); BigFile(ep, 100000);
+    PutEntry(reg, Guid.NewGuid().ToString(), ep, "deleted", "op1");
+    File.Delete(ep); // purge semantics
+    var rule = NewRule(reg, data);
+    var s1 = Path.Combine(data, "tv", "Show", "Season 01");
+    File.WriteAllText(Path.Combine(s1, "E01.nfo"), "<x/>");
+    Check("RR4 sidecar-only dir hidden", rule.ShouldIgnore(DirMeta(s1), null));
+    BigFile(Path.Combine(s1, "Show S01E01.mkv"), 200000); // manual restore / Sonarr / Radarr drop
+    Check("RR4 dir with returned media visible again", !rule.ShouldIgnore(DirMeta(s1), null));
+});
+
+Test("RR5 index rebuilds only on registry change (no per-call registry scan)", () =>
+{
+    var data = Path.Combine(tmpRoot, "rr5-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
+    var reg = new StubRegistry(data);
+    var ep = Path.Combine(data, "tv", "Show", "Season 01", "E01.mkv");
+    Directory.CreateDirectory(Path.GetDirectoryName(ep)); BigFile(ep, 100000);
+    PutEntry(reg, Guid.NewGuid().ToString(), ep, "deleted", "op1");
+    var rule = NewRule(reg, data);
+    rule.ShouldIgnore(DirMeta(Path.Combine(data, "tv", "Show")), null);
+    var c1 = rule.CandidatesForTest;
+    for (int i = 0; i < 5; i++) rule.ShouldIgnore(DirMeta(Path.Combine(data, "tv", "Show")), null);
+    Check("RR5 index not rebuilt while registry is unchanged", ReferenceEquals(c1, rule.CandidatesForTest));
+    reg.Save(); // persistence alone must not invalidate
+    rule.ShouldIgnore(DirMeta(Path.Combine(data, "tv", "Show")), null);
+    Check("RR5 save without change does not rebuild", ReferenceEquals(c1, rule.CandidatesForTest));
+    var ep2 = Path.Combine(data, "tv", "Show2", "E01.mkv");
+    Directory.CreateDirectory(Path.GetDirectoryName(ep2)); BigFile(ep2, 100000);
+    PutEntry(reg, Guid.NewGuid().ToString(), ep2, "deleted", "op2"); // bump
+    rule.ShouldIgnore(DirMeta(Path.Combine(data, "tv", "Show2")), null);
+    Check("RR5 registry change rebuilds and picks up the new record",
+        !ReferenceEquals(c1, rule.CandidatesForTest) && rule.CandidatesForTest.Contains(Path.Combine(data, "tv", "Show2")));
+});
+
+Test("RR6 library root is never a candidate; root-level tombstone contributes nothing", () =>
+{
+    var data = Path.Combine(tmpRoot, "rr6-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
+    var reg = new StubRegistry(data);
+    var rootFile = Path.Combine(data, "M.mkv"); BigFile(rootFile, 100000);
+    var subFile = Path.Combine(data, "sub", "M.mkv");
+    Directory.CreateDirectory(Path.GetDirectoryName(subFile)); BigFile(subFile, 100000);
+    PutEntry(reg, Guid.NewGuid().ToString(), rootFile, "deleted", "op1");
+    PutEntry(reg, Guid.NewGuid().ToString(), subFile, "deleted", "op2");
+    var rule = NewRule(reg, data);
+    rule.ShouldIgnore(DirMeta(data), null);
+    var c = rule.CandidatesForTest;
+    Check("RR6 library root never hidden", !rule.ShouldIgnore(DirMeta(data), null) && !c.Contains(data));
+    Check("RR6 child of root is a candidate (sub)", c.Contains(Path.Combine(data, "sub")));
+});
+
+Test("RR7 nested empty/sidecar-only subtree is a remnant; anything else is not", () =>
+{
+    var data = Path.Combine(tmpRoot, "rr7-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
+    var reg = new StubRegistry(data);
+    var ep = Path.Combine(data, "tv", "Show", "E01.mkv");
+    Directory.CreateDirectory(Path.GetDirectoryName(ep)); BigFile(ep, 100000);
+    PutEntry(reg, Guid.NewGuid().ToString(), ep, "deleted", "op1");
+    File.Delete(ep); // purge semantics
+    var rule = NewRule(reg, data);
+    var show = Path.Combine(data, "tv", "Show");
+    Directory.CreateDirectory(Path.Combine(show, "Bonus", "Extras"));
+    File.WriteAllText(Path.Combine(show, "Show.nfo"), "<x/>");
+    File.WriteAllText(Path.Combine(show, "Bonus", "poster.jpg"), "x");
+    Check("RR7 empty + sidecar-only nesting is suppressed", rule.ShouldIgnore(DirMeta(show), null));
+    BigFile(Path.Combine(show, "Bonus", "Extras", "scene.mkv"), 100000);
+    Check("RR7 one real file anywhere in the tree keeps it visible", !rule.ShouldIgnore(DirMeta(show), null));
+});
+
 Console.WriteLine($"=== {pass} passed, {fail} failed ===");
 if (failures.Count > 0) Console.WriteLine("failed: " + string.Join(" | ", failures));
 return fail == 0 ? 0 : 1;

@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using Newtonsoft.Json;
 
 namespace Jellyfin.Plugin.ArchiveOnDelete;
@@ -85,6 +86,13 @@ public class StubRegistry
     private static readonly StringComparer PathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
     private static readonly ConcurrentDictionary<string, object> PathLocks = new(PathComparer);
     private List<StubEntry> _entries = new();
+
+    /// <summary>Monotonic in-memory change counter (NOT persisted - the registry
+    /// schema is untouched). Consumers that cache derived indexes (the residue
+    /// ignore rule) invalidate on it instead of re-reading the registry per call.</summary>
+    private long _version;
+    public long Version => Interlocked.Read(ref _version);
+    private void BumpVersion() => Interlocked.Increment(ref _version);
 
     public string RegistryPath => Path.Combine(_dataFolder, "registry.json");
 
@@ -188,6 +196,7 @@ public class StubRegistry
             try { if (File.Exists(CorruptionMarker)) File.Delete(CorruptionMarker); }
             catch { return false; }
             CorruptionDetected = false;
+            BumpVersion(); // entries reloaded: any cached derived index is stale
             return true;
         }
     }
@@ -231,13 +240,14 @@ public class StubRegistry
                 (entry.ItemId != null && NormId(e.ItemId) == NormId(entry.ItemId)) ||
                 (entry.Path != null && string.Equals(e.Path, entry.Path, PathCmp)));
             _entries.Add(entry);
+            BumpVersion();
         }
     }
 
     /// <summary>Drop every entry for a path (used before re-stubbing: no duplicate tombstones).</summary>
     public void RemoveForPath(string path)
     {
-        lock (_lock) _entries.RemoveAll(e => string.Equals(e.Path, path, PathCmp));
+        lock (_lock) { _entries.RemoveAll(e => string.Equals(e.Path, path, PathCmp)); BumpVersion(); }
     }
 
     /// <summary>Retire exactly one record by item id (archive fulfilment). True when a
@@ -246,7 +256,7 @@ public class StubRegistry
     {
         var norm = NormId(itemId);
         if (norm.Length == 0) return false;
-        lock (_lock) return _entries.RemoveAll(e => NormId(e.ItemId) == norm) > 0;
+        lock (_lock) { var n = _entries.RemoveAll(e => NormId(e.ItemId) == norm); if (n > 0) BumpVersion(); return n > 0; }
     }
 
     /// <summary>Read-only snapshot of every entry (under the lock): safe for sweeps
@@ -264,6 +274,7 @@ public class StubRegistry
             var e = _entries.FirstOrDefault(x => NormId(x.ItemId) == norm);
             if (e == null) return null;
             change(e);
+            BumpVersion();
             return e.ShallowCopy();
         }
     }
