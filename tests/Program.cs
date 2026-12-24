@@ -2858,6 +2858,25 @@ Test("PR25 config page: all-library default + exclusion picker + honest delete/b
     Check("PR25 checkbox phrase kept", html.Contains("Request restoration when playing archived videos"));
 });
 
+Test("PR26 config page: every checkbox label carries the inline height fix (jellyfin-web strips <style> tags)", () =>
+{
+    // Native .emby-checkbox-label pins rows to 2.35em (one line); the plugin's long labels
+    // wrap at narrow widths and the overflow collides with the next row (user report
+    // ibb.co/sJ6G712z, fixed in b38bcb7). jellyfin-web strips <style> blocks on page
+    // injection, so the fix must live in inline style attributes - this test pins both
+    // halves: every checkbox label has the fix, and the page adds no <style> dependency.
+    string html = FindConfigPage();
+    Check("PR26 configPage located", html != null);
+    html ??= "";
+    var labels = System.Text.RegularExpressions.Regex.Matches(html, "<label[^>]*>\\s*<input is=\"emby-checkbox\"");
+    Check("PR26 checkbox labels found (static + generated)", labels.Count >= 10, labels.Count.ToString());
+    int missing = 0;
+    foreach (System.Text.RegularExpressions.Match m in labels)
+        if (!(m.Value.Contains("height:auto") && m.Value.Contains("min-height:2.35em"))) missing++;
+    Check("PR26 all checkbox labels carry inline height:auto + min-height:2.35em", missing == 0, missing + " label(s) missing the fix");
+    Check("PR26 no style-tag dependency (stripped by jellyfin-web on injection)", !html.Contains("<style>") && !html.Contains("</style>"));
+});
+
 // ================= container batches (season/series), exclusion precedence, picker guards =================
 
 Test("S1 season delete batches eligible episodes; ambiguous/no-file children skipped with reasons; container untouched", () =>
