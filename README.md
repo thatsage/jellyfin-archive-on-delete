@@ -91,9 +91,10 @@ defaults. The dashboard also lists archived titles with **Unarchive**, **Purge**
   second delete — delete once and wait for the response.
 - Deleting an archived title a second time ("purge") leaves its empty or sidecar-only
   directories on disk. The plugin keeps those remnants out of the library, so purged
-  titles do not reappear as empty shells on later scans — and they become visible again
-  by themselves if real media returns. The directories are never deleted by the plugin;
-  note that removing the plugin can expose the residual directories to the next scan.
+  titles do not reappear as empty shells on later scans — including while a re-requested
+  title waits for its media — and they become visible again by themselves if real media
+  returns. The directories are never deleted by the plugin; note that removing the
+  plugin can expose the residual directories to the next scan.
 
 <details>
 <summary>Troubleshooting</summary>

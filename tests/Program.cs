@@ -6320,8 +6320,14 @@ void ClearBadgeThrottle(StubService svc, string itemId)
 }
 object InvokePriv(object target, string name, params object[] args)
 {
-    var mi = target.GetType().GetMethod(name, BindingFlags.NonPublic | BindingFlags.Instance);
-    return mi.Invoke(target, args);
+    // Walk the hierarchy: GetMethod on a derived type does not surface private methods
+    // declared by a base (DL3 calls ApplyMarkers on a derived test service).
+    for (var t = target.GetType(); t != null; t = t.BaseType)
+    {
+        var mi = t.GetMethod(name, BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly);
+        if (mi != null) return mi.Invoke(target, args);
+    }
+    throw new MissingMethodException(target.GetType().FullName ?? "?", name);
 }
 List<MediaBrowser.Model.Entities.VirtualFolderInfo> VFs(string data) => new()
 { new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = Guid.Empty.ToString(), Name = "default", Locations = new[] { tmpRoot, data } } };
@@ -6376,7 +6382,7 @@ Test("AC2 stale events never re-badge a restored item; the badge gate revalidate
     captured?.Invoke(null, new ItemChangeEventArgs { Item = item });
     Check("AC2 stale event does not re-badge", item.ImageInfos[0].Path == art, item.ImageInfos[0].Path);
     // the gate itself revalidates: invoked directly on a restored entry, no badge
-    InvokePriv(env.Svc, "ApplyBadgeGated", item);
+    InvokePriv(env.Svc, "ApplyBadgeGated", item, false);
     Check("AC2 ApplyBadgeGated refuses a restored entry", item.ImageInfos[0].Path == art, item.ImageInfos[0].Path);
     // re-archive race: the same item archived AGAIN is a fresh cycle - the badge returns
     var (ok2, m2) = env.Svc.StubItemCore(item);
@@ -6395,13 +6401,13 @@ Test("AC3 stale strip never touches an active archive; a restored entry still st
     Check("AC3 archived + badged", env.Svc.StubItemCore(item).ok && StubBadge.IsBadgePath(data, item.ImageInfos[0].Path));
     var markedName = item.Name;
     env.Reg.Mutate(item.Id.ToString(), x => x.MarkersPending = true); // a stale pending flag from an old cycle
-    var stripped = (bool)InvokePriv(env.Svc, "StripMarkers", item);
+    var stripped = (bool)InvokePriv(env.Svc, "StripMarkers", item, false);
     Check("AC3 strip refused while the entry is stubbed", !stripped && item.Name == markedName, item.Name);
     Check("AC3 badge untouched while stubbed", StubBadge.IsBadgePath(data, item.ImageInfos[0].Path), item.ImageInfos[0].Path);
     Check("AC3 markers intact while stubbed", item.Overview.StartsWith(StubService.OverviewNotice), item.Overview);
     // control: a genuinely restored entry still strips
     env.Reg.Mutate(item.Id.ToString(), x => x.State = "awaiting-restoration");
-    var stripped2 = (bool)InvokePriv(env.Svc, "StripMarkers", item);
+    var stripped2 = (bool)InvokePriv(env.Svc, "StripMarkers", item, false);
     Check("AC3 strip runs for awaiting-restoration", stripped2 && !item.Name.EndsWith(" [Archived]"), item.Name);
 });
 
@@ -6423,7 +6429,7 @@ Test("AC4 manifest write failure: artwork NOT repointed, no temp litter (atomic-
     // control: once the manifest path is free, the same entry stamps normally
     Directory.Delete(StubBadge.ManifestPath(data, item.Id.ToString()));
     ClearBadgeThrottle(env.Svc, item.Id.ToString());
-    InvokePriv(env.Svc, "ApplyBadgeGated", item);
+    InvokePriv(env.Svc, "ApplyBadgeGated", item, false);
     Check("AC4 control: manifest + repoint once writable", StubBadge.IsBadgePath(data, item.ImageInfos[0].Path) && File.Exists(StubBadge.ManifestPath(data, item.Id.ToString())), item.ImageInfos[0].Path);
 });
 
@@ -9684,6 +9690,157 @@ Test("RR7 nested empty/sidecar-only subtree is a remnant; anything else is not",
     Check("RR7 one real file anywhere in the tree keeps it visible", !rule.ShouldIgnore(DirMeta(show), null));
 });
 
+Test("RR8 re-requested tombstones keep shell-only dirs hidden until media returns (no reacquisition interference)", () =>
+{
+    var data = Path.Combine(tmpRoot, "rr8-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
+    var reg = new StubRegistry(data);
+    // purged title whose re-request was accepted: same remnant shape, state re-requested
+    var ep = Path.Combine(data, "tv", "ReReq", "Season 01", "E01.mkv");
+    Directory.CreateDirectory(Path.GetDirectoryName(ep));
+    PutEntry(reg, Guid.NewGuid().ToString(), ep, "re-requested", "opR");
+    var rule = NewRule(reg, data);
+    var s1 = Path.Combine(data, "tv", "ReReq", "Season 01");
+    File.WriteAllText(Path.Combine(s1, "E01.nfo"), "<x/>");
+    Check("RR8 re-requested sidecar-only dir is hidden", rule.ShouldIgnore(DirMeta(s1), null));
+    Check("RR8 ancestors are candidates", rule.CandidatesForTest.Contains(Path.Combine(data, "tv", "ReReq")));
+    BigFile(Path.Combine(s1, "Show S01E01.mkv"), 100000); // provider media lands
+    Check("RR8 returned media makes it visible (reacquisition intact)", !rule.ShouldIgnore(DirMeta(s1), null));
+    // states that are NOT purge remnants must not create candidates
+    var ep2 = Path.Combine(data, "tv", "Back", "Season 01", "E01.mkv");
+    Directory.CreateDirectory(Path.GetDirectoryName(ep2));
+    PutEntry(reg, Guid.NewGuid().ToString(), ep2, "restored", "opS");
+    var ep3 = Path.Combine(data, "tv", "Miss", "Season 01", "E01.mkv");
+    Directory.CreateDirectory(Path.GetDirectoryName(ep3));
+    PutEntry(reg, Guid.NewGuid().ToString(), ep3, "missing", "opM");
+    rule.ShouldIgnore(DirMeta(data), null); // rebuild index
+    Check("RR8 restored/missing states create no candidates",
+        !rule.CandidatesForTest.Contains(Path.Combine(data, "tv", "Back")) && !rule.CandidatesForTest.Contains(Path.Combine(data, "tv", "Miss")));
+});
+
+// ============ DL: cross-thread ItemUpdated continuations must never deadlock the marker gate ============
+// The PrMeta hang (evidence 2026-12-24): Jellyfin's UpdateItemsAsync is async - the
+// ItemUpdated raise can run on a THREAD-POOL continuation. A command thread holding a
+// per-item marker gate while it blocks in UpdateToRepositoryAsync(...).GetResult() then
+// waits for that very continuation, and the handler blocks on the gate the wating thread
+// holds: circular wait, permanent hang (the purge blocks forever behind the path lock).
+// Event-driven marker paths must never block on the gate - they defer via the pending
+// flags, and the deferred work converges through the existing retry mechanisms.
+
+Test("DL1 cross-thread continuation: the archive post-swap never deadlocks; the deferred apply converges", () =>
+{
+    var data = Path.Combine(tmpRoot, "dl1-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T.mkv"), 400000);
+    var item = MovieFile(pth, "DL1");
+    var reg = new StubRegistry(data);
+    EventHandler<ItemChangeEventArgs> captured = null;
+    var env = MakeEnv(item: item, data: data, reg: reg, libOverride: (m, a) =>
+    {
+        if (m.Name == "add_ItemUpdated") { captured = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return new List<BaseItem> { item };
+        if (m.Name == "GetItemById") return a[0] is Guid g && g == item.Id ? item : null;
+        return null;
+    }, svcFactory: (l, u2, us, rg, se, lg) => new CrossThreadFiringStubService(l, u2, us, rg, se, lg));
+    var svc = (CrossThreadFiringStubService)env.Svc;
+    svc.Captured = captured; // EVERY persist raises ItemUpdated on a pool thread (the continuation hop)
+    Check("DL1 archive ok despite the cross-thread continuation", svc.StubItemCore(item).ok);
+    Check("DL1 no circular wait (the handler completed while the gate was held)", !svc.DeadlockDetected);
+    Check("DL1 marker applied exactly once", item.Name == "DL1 [Archived]" && item.Tags.Count(t => t == StubService.ArchiveTag) == 1, item.Name);
+    // the busy-gate deferral recorded ApplyPending: the NEXT event must consume it
+    Check("DL1 deferral recorded ApplyPending", reg.FindByItem(item.Id.ToString()).ApplyPending);
+    captured?.Invoke(null, new ItemChangeEventArgs { Item = item });
+    Check("DL1 deferred pass converged (flag consumed, marker intact)",
+        !reg.FindByItem(item.Id.ToString()).ApplyPending && item.Name == "DL1 [Archived]");
+    Check("DL1 still no deadlock after convergence", !svc.DeadlockDetected);
+});
+
+Test("DL2 cross-thread continuation: a strip persist the repository DEFERS converges via MarkersPending (the nested event hits the in-flight guard first)", () =>
+{
+    var data = Path.Combine(tmpRoot, "dl2-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T.mkv"), 400000);
+    var item = MovieFile(pth, "DL2");
+    var reg = new StubRegistry(data);
+    EventHandler<ItemChangeEventArgs> captured = null;
+    var env = MakeEnv(item: item, data: data, reg: reg, libOverride: (m, a) =>
+    {
+        if (m.Name == "add_ItemUpdated") { captured = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return new List<BaseItem> { item };
+        if (m.Name == "GetItemById") return a[0] is Guid g && g == item.Id ? item : null;
+        return null;
+    }, svcFactory: (l, u2, us, rg, se, lg) => new CrossThreadFiringStubService(l, u2, us, rg, se, lg));
+    var svc = (CrossThreadFiringStubService)env.Svc;
+    svc.Captured = captured;
+    Check("DL2 archived", svc.StubItemCore(item).ok);
+    svc.CrossThreadFires = 0; svc.DeadlockDetected = false;
+    // restore: placeholder out, real file back - the strip's persist FAILS (the deferred
+    // path). The cross-thread handler's nested strip returns at the _stripInFlight guard
+    // (the command strip owns the item), so convergence is proven through the flag, not
+    // the gate - DL3 covers the true gate-busy strip defer.
+    env.Svc.UnstubItem(item.Id.ToString(), false);
+    File.WriteAllBytes(pth, new byte[400000]);
+    env.Reg.Mutate(item.Id.ToString(), x => x.MarkersPending = true);
+    svc.Result = false;
+    var (okR, msgR) = env.Svc.UnstubItem(item.Id.ToString(), false);
+    Check("DL2 restore ran (strip persist deferred)", okR && !svc.DeadlockDetected, msgR);
+    Check("DL2 in-memory strip happened, flag kept (persist failed)", !item.Name.EndsWith(" [Archived]") && reg.FindByItem(item.Id.ToString()).MarkersPending, item.Name);
+    // convergence: the next event re-runs the strip through the now-free gate
+    svc.Result = true;
+    captured?.Invoke(null, new ItemChangeEventArgs { Item = item });
+    Check("DL2 deferred strip converged (MarkersPending cleared)", !reg.FindByItem(item.Id.ToString()).MarkersPending);
+    Check("DL2 still no deadlock", !svc.DeadlockDetected && svc.CrossThreadFires > 0, "fires=" + svc.CrossThreadFires);
+});
+
+Test("DL3 a gate-busy event-driven strip (restore detection under a command apply) defers via MarkersPending and converges", () =>
+{
+    var data = Path.Combine(tmpRoot, "dl3-" + Guid.NewGuid().ToString("N"));
+    var pth = BigFile(Path.Combine(data, "T.mkv"), 400000);
+    var item = MovieFile(pth, "DL3");
+    var reg = new StubRegistry(data);
+    EventHandler<ItemChangeEventArgs> captured = null;
+    var env = MakeEnv(item: item, data: data, reg: reg, libOverride: (m, a) =>
+    {
+        if (m.Name == "add_ItemUpdated") { captured = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        if (m.Name == "GetItemList") return new List<BaseItem> { item };
+        if (m.Name == "GetItemById") return a[0] is Guid g && g == item.Id ? item : null;
+        return null;
+    }, svcFactory: (l, u2, us, rg, se, lg) => new BlockingPersistStubService(l, u2, us, rg, se, lg));
+    var svc = (BlockingPersistStubService)env.Svc;
+    Check("DL3 archived", svc.StubItemCore(item).ok);
+    // A refresh overwrote the markers in memory: the command apply below has work to do
+    // (changed=true -> persist -> blocked under the gate).
+    item.Name = "DL3"; item.Overview = "provider text"; item.Tags = new[] { "Provider Tag" };
+    // A command-side apply holds the gate with its persist blocked; meanwhile a restore
+    // event (real file back) runs TryDetectRestore -> StripMarkers(eventDriven): the gate
+    // is busy and _stripInFlight is free, so the TRUE gate-busy defer branch must fire
+    // (MarkersPending false -> true) and the handler must return without blocking.
+    File.WriteAllBytes(pth, new byte[400000]); // real file at the recorded path
+    svc.Block = true;
+    var release = new System.Threading.ManualResetEventSlim(false);
+    svc.Release = release;
+    var inPersist = new System.Threading.ManualResetEventSlim(false);
+    svc.InPersist = inPersist;
+    var x = System.Threading.Tasks.Task.Run(() => InvokePriv(env.Svc, "ApplyMarkers", item, false));
+    Check("DL3 command apply reached the blocked persist", inPersist.Wait(5000));
+    var done = new System.Threading.ManualResetEventSlim(false);
+    System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+    {
+        try { captured?.Invoke(null, new ItemChangeEventArgs { Item = item }); }
+        finally { done.Set(); }
+    });
+    Check("DL3 handler completed while the command held the gate (no block)", done.Wait(5000));
+    var ent = reg.FindByItem(item.Id.ToString());
+    Check("DL3 restore detected + strip deferred via MarkersPending", ent != null && ent.State == "restored" && ent.MarkersPending, (ent?.State ?? "null") + " pending=" + ent?.MarkersPending);
+    release.Set();
+    svc.Block = false;
+    try { x.Wait(5000); } catch (Exception ex) { Console.WriteLine("DL3 X exception: " + ex.ToString()); }
+    // convergence: the next event runs the deferred strip through the now-free gate
+    captured?.Invoke(null, new ItemChangeEventArgs { Item = item });
+    var ent2 = reg.FindByItem(item.Id.ToString());
+    Check("DL3 deferred strip converged (MarkersPending cleared)", ent2 != null && !ent2.MarkersPending);
+});
+
 Console.WriteLine($"=== {pass} passed, {fail} failed ===");
 if (failures.Count > 0) Console.WriteLine("failed: " + string.Join(" | ", failures));
 return fail == 0 ? 0 : 1;
@@ -9721,6 +9878,54 @@ class TestStubService : StubService
     public TestStubService(ILibraryManager lib, IUserDataManager ud, IUserManager users, StubRegistry reg, ISessionManager sessions, ILogger<StubService> log, bool persist)
         : base(lib, ud, users, reg, sessions, log) { }
     protected override bool PersistItem(BaseItem item) => PersistPinned ?? base.PersistItem(item);
+}
+
+/// <summary>Reproduces Jellyfin's CROSS-THREAD ItemUpdated delivery: UpdateItemsAsync is
+/// async, so the raise can run on a thread-pool continuation instead of the caller's
+/// thread (the PrMeta hang mechanism). Every persist fires the captured handler on a pool
+/// thread and waits for it to return; a handler that blocks on a gate held by the calling
+/// thread can never finish, and the wait times out -> DeadlockDetected.</summary>
+class CrossThreadFiringStubService : StubService
+{
+    public EventHandler<ItemChangeEventArgs> Captured;
+    public bool DeadlockDetected;
+    public int CrossThreadFires;
+    public bool Result = true;
+    public CrossThreadFiringStubService(ILibraryManager lib, IUserDataManager ud, IUserManager users, StubRegistry reg, ISessionManager sessions, ILogger<StubService> log)
+        : base(lib, ud, users, reg, sessions, log) { }
+    protected override bool PersistItem(BaseItem item)
+    {
+        var cap = Captured;
+        if (cap == null) return Result;
+        CrossThreadFires++;
+        var done = new System.Threading.ManualResetEventSlim(false);
+        System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+        {
+            try { cap(null, new ItemChangeEventArgs { Item = item }); }
+            finally { done.Set(); }
+        });
+        if (!done.Wait(5000)) DeadlockDetected = true; // the handler never completed: circular wait
+        return Result;
+    }
+}
+
+/// <summary>A persist that blocks on a test-controlled signal WHILE THE CALLER HOLDS ITS
+/// GATE (the command-side half of the DL3 interleave: a gate held across a blocking wait).
+/// Block=false -> plain Result passthrough (the constructor's Reconcile and the archive
+/// flow run unblocked).</summary>
+class BlockingPersistStubService : StubService
+{
+    public bool Block;
+    public System.Threading.ManualResetEventSlim Release;
+    public System.Threading.ManualResetEventSlim InPersist;
+    public bool Result = true;
+    public BlockingPersistStubService(ILibraryManager lib, IUserDataManager ud, IUserManager users, StubRegistry reg, ISessionManager sessions, ILogger<StubService> log)
+        : base(lib, ud, users, reg, sessions, log) { }
+    protected override bool PersistItem(BaseItem item)
+    {
+        if (Block && Release != null) { InPersist?.Set(); Release.Wait(); }
+        return Result;
+    }
 }
 sealed class TestActionDescriptor : Microsoft.AspNetCore.Mvc.Abstractions.ActionDescriptor { }
 

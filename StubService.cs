@@ -98,8 +98,50 @@ public class StubService
     /// reconciliation thread, ItemUpdated event threads and restores can all touch one
     /// item at once; the check-then-set of each marker (and the removal of it) must not
     /// interleave - a lost race would double the suffix/tag, or re-mark a restored item.
-    /// lock is re-entrant, so the inline ItemUpdated raised by our own persist is safe.</summary>
+    /// Same-thread re-entrancy is safe (a lock is re-entrant). CROSS-THREAD it is not:
+    /// Jellyfin may deliver ItemUpdated from a thread-pool continuation while the gate
+    /// holder is itself blocked in UpdateToRepositoryAsync(...).GetResult() waiting for
+    /// that very continuation - a blocking lock there is a circular wait (the PrMeta
+    /// purge hang, evidence 2026-12-24). EVENT-DRIVEN callers therefore never block on
+    /// the gate: they pass eventDriven and defer via the pending flags when it is busy
+    /// (the next event/repair/reconcile converges - nothing is dropped silently).</summary>
     private readonly ConcurrentDictionary<string, object> _markerGates = new(StringComparer.Ordinal);
+
+    /// <summary>Records a gate-busy deferral of an event-driven marker APPLY: the
+    /// pending flag forces the next pass (next item update / repair / startup
+    /// reconcile) to re-run the full apply even when nothing changed in memory -
+    /// without the flag the deferred event would be silently dropped.</summary>
+    private void DeferMarkerApply(string id)
+    {
+        try
+        {
+            var ent = _registry.FindByItem(id);
+            if (ent != null && IsFulfillable(ent.State) && !ent.ApplyPending)
+            {
+                _registry.Mutate(id, x => x.ApplyPending = true);
+                _registry.Save();
+            }
+        }
+        catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: recording a deferred marker apply for {Id} failed - the next event/pass retries anyway", id); }
+    }
+
+    /// <summary>Records a gate-busy deferral of an event-driven marker STRIP:
+    /// MarkersPending keeps the strip pending until a pass completes it (the same
+    /// flag the persist-deferred retries use). Containers carry no registry entry:
+    /// their next ItemUpdated re-runs RecomputeContainer anyway.</summary>
+    private void DeferMarkerStrip(BaseItem item)
+    {
+        try
+        {
+            var ent = _registry.FindByItem(item.Id.ToString());
+            if (ent != null && !ent.MarkersPending)
+            {
+                _registry.Mutate(ent.ItemId, x => x.MarkersPending = true);
+                _registry.Save();
+            }
+        }
+        catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: recording a deferred marker strip for {Id} failed - the next event/pass retries anyway", item.Id); }
+    }
 
     /// <summary>Push a verified library-state change to Jellyfin's native change-
     /// notification pipeline. Jellyfin's LibraryChangedNotifier watches
@@ -131,12 +173,26 @@ public class StubService
         }
     }
 
-    private bool ApplyMarkers(BaseItem item)
+    private bool ApplyMarkers(BaseItem item, bool eventDriven = false)
     {
         if (item == null) return false;
         var id = item.Id.ToString();
         var gate = _markerGates.GetOrAdd(id, _ => new object());
-        lock (gate)
+        if (eventDriven)
+        {
+            // Event-driven: NEVER block on the gate (see the _markerGates comment -
+            // a blocking wait here is a circular wait against Jellyfin's cross-thread
+            // ItemUpdated continuation). Busy -> defer via ApplyPending: the next
+            // event / repair pass / startup reconcile converges on it.
+            if (!Monitor.TryEnter(gate)) { DeferMarkerApply(id); return false; }
+            try { return ApplyMarkersCore(item, id); }
+            finally { Monitor.Exit(gate); }
+        }
+        lock (gate) { return ApplyMarkersCore(item, id); }
+    }
+
+    private bool ApplyMarkersCore(BaseItem item, string id)
+    {
         {
             // Containers (Series/Season) are never archive targets themselves: their
             // markers are DERIVED from the episodes - only a FULLY archived container
@@ -395,7 +451,7 @@ public class StubService
     // instance (ours, never persisted) - a since-replaced array is someone else's tag.
     private readonly ConcurrentDictionary<string, string[]> _tagOwnershipPending = new(StringComparer.Ordinal);
 
-    private bool StripMarkers(BaseItem item)
+    private bool StripMarkers(BaseItem item, bool eventDriven = false)
     {
         if (item == null) return false;
         var gk = item.Id.ToString();
@@ -404,10 +460,27 @@ public class StubService
         // on one item (a strip running under an in-flight apply would be re-marked).
         var gate = _markerGates.GetOrAdd(gk, _ => new object());
         bool changed;
-        lock (gate)
+        if (eventDriven)
         {
+            // Event-driven: NEVER block on the gate (see the _markerGates comment).
+            // Busy -> defer via MarkersPending: the next item update / repair /
+            // reconcile retries the strip until it sticks.
+            if (!Monitor.TryEnter(gate))
+            {
+                _stripInFlight.TryRemove(gk, out _);
+                DeferMarkerStrip(item);
+                return false;
+            }
             try { changed = StripMarkersCore(item); }
-            finally { _stripInFlight.TryRemove(gk, out _); }
+            finally { _stripInFlight.TryRemove(gk, out _); Monitor.Exit(gate); }
+        }
+        else
+        {
+            lock (gate)
+            {
+                try { changed = StripMarkersCore(item); }
+                finally { _stripInFlight.TryRemove(gk, out _); }
+            }
         }
         // A stripped leaf episode no longer keeps its container FULLY archived: recompute
         // the Series/Season ancestors right here - restore detection, manual unstub,
@@ -415,7 +488,7 @@ public class StubService
         // themselves are handled by their own recompute (RecomputeContainer), never here.
         if (item is Episode or Video)
         {
-            try { RecomputeAncestors(item, false); } // a strip can never COMPLETE a container - strip-only walk
+            try { RecomputeAncestors(item, false, eventDriven: eventDriven); } // a strip can never COMPLETE a container - strip-only walk
             catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: container ancestor recompute after stripping {Id} skipped (cosmetic)", item.Id); }
         }
         return changed;
@@ -594,7 +667,7 @@ public class StubService
                 // a real unarchived episode still strips them.
                 if (item is Episode or Season)
                 {
-                    try { RecomputeAncestors(item, false, addWalk: true); }
+                    try { RecomputeAncestors(item, false, addWalk: true, eventDriven: true); }
                     catch (Exception ex) { _log.LogDebug(ex, "Archive on Delete: container ancestor recompute after item-added skipped"); }
                 }
                 return;
@@ -637,7 +710,7 @@ public class StubService
                 // a DEFINITELY real (non-stub) file is back at the path: restoration verified
                 _registry.Mutate(live.ItemId, x => x.State = "restored");
                 if (!_registry.Save()) _log.LogWarning("Archive on Delete: registry save failed after restore detection of {ItemId} - a restart reconciles from the file evidence", live.ItemId);
-                StripMarkers(item);
+                StripMarkers(item, eventDriven: true); // event thread: never block on the gate (defer via MarkersPending)
                 _log.LogInformation("Archive on Delete: restored \"{Title}\" - real file detected at the recorded path (item event)", live.Title);
                 return true;
             }
@@ -649,7 +722,7 @@ public class StubService
                 {
                     _registry.Mutate(live.ItemId, x => x.State = "restored");
                     if (!_registry.Save()) _log.LogWarning("Archive on Delete: registry save failed after restore detection of {ItemId} - a restart reconciles from the file evidence", live.ItemId);
-                    StripMarkers(item);
+                    StripMarkers(item, eventDriven: true); // event thread: never block on the gate (defer via MarkersPending)
                     _log.LogInformation("Archive on Delete: restored \"{Title}\" - real file detected at the recorded path (item event)", live.Title);
                     return true;
                 }
@@ -1008,7 +1081,7 @@ public class StubService
             // Containers (Series/Season) never carry registry entries: their indicators
             // are DERIVED from the episodes - recompute on every update (idempotent;
             // persist-only-on-change makes our own persist's inline bounce a no-op).
-            if (IsArchiveContainer(item)) { RecomputeContainer(item); return; }
+            if (IsArchiveContainer(item)) { RecomputeContainer(item, eventDriven: true); return; }
             var entry = _registry.FindByItem(id);
             if (entry != null && TryDetectRestore(item, entry)) return; // restored from file evidence - never re-apply markers
             if (entry == null || entry.State != "stubbed")
@@ -1025,14 +1098,15 @@ public class StubService
                 // persistence was deferred left markers/badge stash pending; the next
                 // item update retries the strip until it sticks. The manifest is NOT
                 // required: a badge-less archive defers its metadata cleanup the same way.
-                if (entry != null && entry.MarkersPending) StripMarkers(item);
+                if (entry != null && entry.MarkersPending) StripMarkers(item, eventDriven: true);
                 return;
             }
             // Refresh survival: a metadata re-scrape can overwrite the archive indicators
             // (title / description / tags) - put them back. ApplyMarkers is idempotent and
             // persists only on change, so the inline ItemUpdated raised by that persist is
-            // a no-op re-entry (no bounce).
-            ApplyMarkers(item);
+            // a no-op re-entry (no bounce); a CROSS-THREAD delivery never blocks here
+            // (eventDriven defer - see the _markerGates comment).
+            ApplyMarkers(item, eventDriven: true);
             if (!Cfg.BadgeEnabled) return;
             if (_badgeLastApply.TryGetValue(id, out var last) && (DateTime.UtcNow - last).TotalSeconds < 5) return;
             var df = BadgeDataFolder();
@@ -1044,7 +1118,7 @@ public class StubService
             // Under the per-item gate with a FRESH registry revalidation: the entry read
             // above can be stale by now (a restore may have completed while this event
             // waited) - a restored/re-archived item is never re-badged by a late event.
-            ApplyBadgeGated(item);
+            ApplyBadgeGated(item, eventDriven: true);
         }
         catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: marker/badge re-apply after item update skipped"); }
     }
@@ -1053,16 +1127,28 @@ public class StubService
     /// registry revalidation: a restore that completed while this call waited (or a stale
     /// event aimed at a restored/re-archived item) must never be badged. Only a live
     /// "stubbed" entry gets artwork stamped.</summary>
-    private void ApplyBadgeGated(BaseItem item)
+    private void ApplyBadgeGated(BaseItem item, bool eventDriven = false)
     {
         var id = item.Id.ToString();
         var gate = _markerGates.GetOrAdd(id, _ => new object());
-        lock (gate)
+        if (eventDriven)
         {
-            var ent = _registry.FindByItem(id);
-            if (ent == null || !IsFulfillable(ent.State)) return;
-            ApplyBadgeIfPossible(item);
+            // Event-driven: never block (see the _markerGates comment). Badges carry no
+            // pending flag and a defer schedules no verify round: the next item event,
+            // the repair pass or the startup reconcile re-stamps.
+            if (!Monitor.TryEnter(gate)) return;
+            try { ApplyBadgeGatedCore(item, id); }
+            finally { Monitor.Exit(gate); }
+            return;
         }
+        lock (gate) { ApplyBadgeGatedCore(item, id); }
+    }
+
+    private void ApplyBadgeGatedCore(BaseItem item, string id)
+    {
+        var ent = _registry.FindByItem(id);
+        if (ent == null || !IsFulfillable(ent.State)) return;
+        ApplyBadgeIfPossible(item);
     }
 
     /// <summary>Stamp the badge onto Primary/Thumb pictures: stash originals under the data
@@ -1444,14 +1530,14 @@ public class StubService
     /// its indicators - only a genuine loss of qualification strips (an empty season
     /// added under a fully archived show changes nothing; a real unarchived episode
     /// still strips). Returns true when the container ends up marked/kept.</summary>
-    private bool RecomputeContainer(BaseItem container, bool allowApply = true, bool addWalk = false)
+    private bool RecomputeContainer(BaseItem container, bool allowApply = true, bool addWalk = false, bool eventDriven = false)
     {
         if (!allowApply && !ContainerLooksMarked(container)) return false; // nothing marked -> nothing to strip
         var status = ContainerArchiveStatus(container);
         if (status == null) return ContainerLooksMarked(container); // unknown evidence: never strip/apply destructively
         if (allowApply && status == true)
         {
-            ApplyMarkers(container);
+            ApplyMarkers(container, eventDriven);
             if (!Cfg.BadgeEnabled) return true;
             var id = container.Id.ToString();
             if (_badgeLastApply.TryGetValue(id, out var last) && (DateTime.UtcNow - last).TotalSeconds < 5) return true;
@@ -1462,12 +1548,12 @@ public class StubService
                 DiagnosticsLog.Record("badge-skipped-no-image", "Badge application skipped - no badgeable image available");
                 return true;
             }
-            ApplyBadgeContainerGated(container);
+            ApplyBadgeContainerGated(container, eventDriven);
             return true;
         }
         if (status == false)
         {
-            StripMarkers(container);
+            StripMarkers(container, eventDriven);
             return false;
         }
         return ContainerLooksMarked(container);
@@ -1491,7 +1577,7 @@ public class StubService
     /// episode -&gt; season -&gt; series; a broken/unresolvable chain fails open - the
     /// container indicators are cosmetic and the next event/pass corrects them).
     /// addWalk is passed through to the container recompute (see RecomputeContainer).</summary>
-    private void RecomputeAncestors(BaseItem item, bool allowApply = true, bool addWalk = false)
+    private void RecomputeAncestors(BaseItem item, bool allowApply = true, bool addWalk = false, bool eventDriven = false)
     {
         var cur = item;
         for (var i = 0; cur != null && i < 6; i++)
@@ -1501,22 +1587,33 @@ public class StubService
             try { parent = _library.GetItemById(cur.ParentId); }
             catch { return; }
             if (parent == null) break;
-            if (IsArchiveContainer(parent)) RecomputeContainer(parent, allowApply, addWalk);
+            if (IsArchiveContainer(parent)) RecomputeContainer(parent, allowApply, addWalk, eventDriven);
             cur = parent;
         }
     }
 
     /// <summary>Badge gate for containers: the SAME per-item gate as every other badge
     /// application, with the DERIVED fully-archived status as the revalidation.</summary>
-    private void ApplyBadgeContainerGated(BaseItem item)
+    private void ApplyBadgeContainerGated(BaseItem item, bool eventDriven = false)
     {
         var id = item.Id.ToString();
         var gate = _markerGates.GetOrAdd(id, _ => new object());
-        lock (gate)
+        if (eventDriven)
         {
-            if (!ContainerFullyArchived(item)) return;
-            ApplyBadgeIfPossible(item);
+            // Event-driven: never block (see the _markerGates comment); a deferred badge
+            // re-stamps on the next item event / repair pass / startup reconcile.
+            if (!Monitor.TryEnter(gate)) return;
+            try { ApplyBadgeContainerGatedCore(item); }
+            finally { Monitor.Exit(gate); }
+            return;
         }
+        lock (gate) { ApplyBadgeContainerGatedCore(item); }
+    }
+
+    private void ApplyBadgeContainerGatedCore(BaseItem item)
+    {
+        if (!ContainerFullyArchived(item)) return;
+        ApplyBadgeIfPossible(item);
     }
 
     // Container marker sidecar: leaves record ownership in the registry entry

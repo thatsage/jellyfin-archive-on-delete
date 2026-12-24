@@ -16,9 +16,12 @@ namespace Jellyfin.Plugin.ArchiveOnDelete;
 /// plugin's purges used to cause.
 ///
 /// Design constraints (v1.3.2):
-/// - Candidates come ONLY from existing deletion records (registry state
-///   "deleted"): the recorded path's containing directory plus its ancestors up
-///   to (never including) a library root. No registry expansion, no new state.
+/// - Candidates come ONLY from existing deletion records (registry states
+///   "deleted" and "re-requested" - a purged title whose re-request was accepted
+///   keeps its directory remnant until the media lands, and an empty/sidecar-only
+///   directory would re-import as a shell in the wait): the recorded path's
+///   containing directory plus its ancestors up to (never including) a library
+///   root. No registry expansion, no new state.
 /// - A candidate is hidden only while it is positively a remnant: every entry
 ///   beneath it is empty, a known sidecar (nfo/image/subtitle), or an empty or
 ///   sidecar-only subdirectory. Anything else - media, unknown files, reparse
@@ -97,9 +100,11 @@ public class ResidueIgnoreRule : IResolverIgnoreRule
         }
     }
 
-    /// <summary>Candidate set: for every deletion record, the recorded path's
-    /// containing directory plus its ancestors, stopping below the first library
-    /// root. Pure string work - no filesystem access here.</summary>
+    /// <summary>Candidate set: for every deletion record ("deleted" and
+    /// "re-requested" - both are purged-title states whose directory remnant must
+    /// stay hidden until real media returns), the recorded path's containing
+    /// directory plus its ancestors, stopping below the first library root.
+    /// Pure string work - no filesystem access here.</summary>
     private bool TryBuildCandidateSet(out HashSet<string> set)
     {
         set = new HashSet<string>(PathComparer);
@@ -108,7 +113,7 @@ public class ResidueIgnoreRule : IResolverIgnoreRule
             var roots = LibraryRoots();
             foreach (var entry in _registry.All())
             {
-                if (entry == null || entry.State != "deleted" || string.IsNullOrEmpty(entry.Path)) continue;
+                if (entry == null || !IsCandidateState(entry.State) || string.IsNullOrEmpty(entry.Path)) continue;
                 var dir = Path.GetDirectoryName(entry.Path);
                 for (int i = 0; i < MaxAncestors; i++)
                 {
@@ -154,6 +159,16 @@ public class ResidueIgnoreRule : IResolverIgnoreRule
         }
         return roots;
     }
+
+    /// <summary>Registry states whose records make their directory a residue
+    /// candidate: "deleted" (purged tombstone) and "re-requested" (purged, re-request
+    /// accepted - the remnant persists until the provider's media lands; hiding the
+    /// shell-only directory costs nothing because returned media makes it visible
+    /// again). "stubbed"/"stubbing" keep a stub file (visible by definition),
+    /// "restored" means the title is back, "missing"/"awaiting-restoration" are not
+    /// purge remnants - unchanged behavior.</summary>
+    private static bool IsCandidateState(string state) =>
+        state == "deleted" || state == "re-requested";
 
     /// <summary>True when the directory can only ever resolve to an empty shell:
     /// empty, or every entry (recursively) empty/sidecar. Fail open on

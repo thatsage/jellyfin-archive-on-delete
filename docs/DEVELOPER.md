@@ -66,11 +66,13 @@ the caller's existing native delete permission.
   per-call registry scan). The rule never mutates the filesystem - its only IO is one
   read-only stat per entry under candidate directories (and on candidates only);
   real-time monitoring is unaffected (it consults only the file-based `.ignore` rule),
-  and visibility returns by itself when media returns. Residue protection keys off
-  `State="deleted"` only: a re-requested title whose media has not arrived yet is not
-  covered and its empty directory can re-import until the media lands (the re-request
-  flow expects media to arrive). Removing the plugin can re-expose the residual
-  directories to the next scan.
+  and visibility returns by itself when media returns. Candidates cover both
+  purged-title states, `deleted` and `re-requested`: a re-requested title whose media
+  has not arrived yet keeps its shell-only directory hidden instead of re-importing an
+  empty shell in the wait (verified live 2026-12-24 - without the extension the shell
+  re-imported immediately; returned media still makes the directory visible at the
+  next resolution, so reacquisition is unaffected). Removing the plugin can re-expose
+  the residual directories to the next scan.
 - **Indicators:** ` [Archived]` suffix, `Archived` tag and a fixed description notice —
   applied idempotently, re-applied after refreshes, removed on verified restore
   (only a plugin-added tag goes; user tags/description untouched). The notice
