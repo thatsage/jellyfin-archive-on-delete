@@ -247,7 +247,7 @@ public class StubRegistry
     /// <summary>Drop every entry for a path (used before re-stubbing: no duplicate tombstones).</summary>
     public void RemoveForPath(string path)
     {
-        lock (_lock) { _entries.RemoveAll(e => string.Equals(e.Path, path, PathCmp)); BumpVersion(); }
+        lock (_lock) { var n = _entries.RemoveAll(e => string.Equals(e.Path, path, PathCmp)); if (n > 0) BumpVersion(); }
     }
 
     /// <summary>Retire exactly one record by item id (archive fulfilment). True when a

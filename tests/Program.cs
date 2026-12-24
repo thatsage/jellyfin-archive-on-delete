@@ -9497,11 +9497,6 @@ ResidueIgnoreRule NewRule(StubRegistry reg, string data) =>
         (m, a) => m.Name == "GetVirtualFolders" ? VFs(data) : null));
 MediaBrowser.Model.IO.FileSystemMetadata DirMeta(string path) =>
     new() { FullName = path, IsDirectory = true, Exists = true };
-string MkTree(string data, params string[] relDirs)
-{
-    foreach (var d in relDirs) Directory.CreateDirectory(Path.Combine(data, d));
-    return data;
-}
 
 Test("RR1 candidates come only from deletion records (episode tombstone), never from unrelated dirs", () =>
 {
@@ -9514,14 +9509,18 @@ Test("RR1 candidates come only from deletion records (episode tombstone), never 
     BigFile(ep1, 100000); BigFile(ep2, 100000); BigFile(other, 100000);
     PutEntry(reg, Guid.NewGuid().ToString(), ep1, "deleted", "op1");   // purged episode tombstone
     PutEntry(reg, Guid.NewGuid().ToString(), ep2, "stubbed", "op2");   // archived (NOT purged): must not create candidates
+    // a stubbed record in its OWN directory must not make that directory a candidate
+    var onlyStubbed = Path.Combine(data, "tv", "OnlyStubbed", "X.mkv");
+    Directory.CreateDirectory(Path.GetDirectoryName(onlyStubbed)); BigFile(onlyStubbed, 100000);
+    PutEntry(reg, Guid.NewGuid().ToString(), onlyStubbed, "stubbed", "op3");
     var rule = NewRule(reg, data);
     rule.ShouldIgnore(DirMeta(Path.Combine(data, "tv")), null); // force index build
     var c = rule.CandidatesForTest;
     Check("RR1 tombstone dir + ancestors are candidates",
         c.Contains(Path.Combine(data, "tv", "Show", "Season 01")) && c.Contains(Path.Combine(data, "tv", "Show")));
     Check("RR1 unrelated dir is not a candidate", !c.Contains(Path.Combine(data, "tv", "Other")));
-    Check("RR1 stubbed-only path creates no candidate of its own",
-        !c.Contains(Path.Combine(data, "tv", "Show", "Season 01", "Show S01E02.mkv")));
+    Check("RR1 stubbed-only directory creates no candidate of its own",
+        !c.Contains(Path.Combine(data, "tv", "OnlyStubbed")));
 });
 
 Test("RR2 an old episode tombstone never hides an active dir: media present => visible", () =>
@@ -9564,10 +9563,11 @@ Test("RR3 fail-open: unknown files, deep trees, reparse points and missing dirs 
     Check("RR3 unknown file keeps dir visible", !rule.ShouldIgnore(DirMeta(s1), null));
     File.Delete(Path.Combine(s1, "keep.me"));
     // deep chain (> MaxDepth) => visible (conservative, not judged a remnant)
+    var chain = new List<string>();
     var deep = s1;
-    for (int i = 0; i < 20; i++) deep = Path.Combine(deep, "d" + i);
-    Directory.CreateDirectory(deep);
+    for (int i = 0; i < 20; i++) { deep = Path.Combine(deep, "d" + i); chain.Add(deep); Directory.CreateDirectory(deep); }
     Check("RR3 depth overflow stays visible", !rule.ShouldIgnore(DirMeta(s1), null));
+    for (int i = chain.Count - 1; i >= 0; i--) Directory.Delete(chain[i]); // isolate the junction check below
     // reparse point => visible, target never judged
     if (OperatingSystem.IsWindows())
     {
@@ -9578,6 +9578,20 @@ Test("RR3 fail-open: unknown files, deep trees, reparse points and missing dirs 
         using var p = System.Diagnostics.Process.Start(psi); p.WaitForExit();
         Check("RR3 junction present for fail-open test", Directory.Exists(link));
         Check("RR3 reparse point keeps dir visible", !rule.ShouldIgnore(DirMeta(s1), null));
+        // a CANDIDATE that is itself a junction: judged through the link = wrong;
+        // the candidate's own reparse state must fail open even when the target
+        // looks like a remnant.
+        var linkTarget = Path.Combine(data, "linktarget");
+        Directory.CreateDirectory(Path.Combine(linkTarget, "sub"));
+        File.WriteAllText(Path.Combine(linkTarget, "sub", "x.nfo"), "x");
+        var linkShow = Path.Combine(data, "tv", "LinkShow");
+        var psi2 = new System.Diagnostics.ProcessStartInfo("cmd", "/c mklink /J " + "\"" + linkShow + "\" " + "\"" + linkTarget + "\"")
+            { RedirectStandardOutput = true, UseShellExecute = false };
+        using var p2 = System.Diagnostics.Process.Start(psi2); p2.WaitForExit();
+        var linkShowEntry = Path.Combine(data, "tv", "LinkShow", "Gone.mkv"); // tombstoned file "inside" the link
+        PutEntry(reg, Guid.NewGuid().ToString(), linkShowEntry, "deleted", "opL");
+        rule.ShouldIgnore(DirMeta(data), null); // rebuild index with the new tombstone
+        Check("RR3 candidate that is itself a junction stays visible", !rule.ShouldIgnore(DirMeta(linkShow), null));
     }
     // missing dir => visible (Exists=false)
     Check("RR3 vanished dir is not hidden", !rule.ShouldIgnore(new MediaBrowser.Model.IO.FileSystemMetadata { FullName = Path.Combine(s1, "gone"), IsDirectory = true, Exists = false }, null));
@@ -9616,10 +9630,24 @@ Test("RR5 index rebuilds only on registry change (no per-call registry scan)", (
     Check("RR5 save without change does not rebuild", ReferenceEquals(c1, rule.CandidatesForTest));
     var ep2 = Path.Combine(data, "tv", "Show2", "E01.mkv");
     Directory.CreateDirectory(Path.GetDirectoryName(ep2)); BigFile(ep2, 100000);
-    PutEntry(reg, Guid.NewGuid().ToString(), ep2, "deleted", "op2"); // bump
+    var id2 = Guid.NewGuid().ToString();
+    PutEntry(reg, id2, ep2, "deleted", "op2"); // bump
     rule.ShouldIgnore(DirMeta(Path.Combine(data, "tv", "Show2")), null);
     Check("RR5 registry change rebuilds and picks up the new record",
         !ReferenceEquals(c1, rule.CandidatesForTest) && rule.CandidatesForTest.Contains(Path.Combine(data, "tv", "Show2")));
+    // Remove invalidates (record retires -> candidate disappears)
+    var c2 = rule.CandidatesForTest;
+    reg.Remove(id2);
+    rule.ShouldIgnore(DirMeta(Path.Combine(data, "tv", "Show2")), null);
+    Check("RR5 Remove invalidates and drops the candidate",
+        !ReferenceEquals(c2, rule.CandidatesForTest) && !rule.CandidatesForTest.Contains(Path.Combine(data, "tv", "Show2")));
+    // Mutate invalidates
+    var id3 = Guid.NewGuid().ToString();
+    PutEntry(reg, id3, ep2, "deleted", "op3");
+    var c3 = rule.CandidatesForTest;
+    reg.Mutate(id3, x => x.Title = "Mutated");
+    rule.ShouldIgnore(DirMeta(Path.Combine(data, "tv", "Show2")), null);
+    Check("RR5 Mutate invalidates", !ReferenceEquals(c3, rule.CandidatesForTest));
 });
 
 Test("RR6 library root is never a candidate; root-level tombstone contributes nothing", () =>

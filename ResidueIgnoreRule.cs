@@ -71,6 +71,10 @@ public class ResidueIgnoreRule : IResolverIgnoreRule
             var candidates = _candidates;
             if (candidates.Count == 0) return false;
             if (!candidates.Contains(Normalize(fileInfo.FullName))) return false;
+            // The candidate directory ITSELF must not be a link: GetFileSystemEntries
+            // would follow a junction sitting at the candidate and judge the target
+            // through it. One stat, on a candidate hit only.
+            if ((File.GetAttributes(fileInfo.FullName) & FileAttributes.ReparsePoint) != 0) return false;
             return IsRemnant(fileInfo.FullName, 0);
         }
         catch
