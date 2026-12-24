@@ -114,6 +114,21 @@ public class StubRegistry
     /// The corrupted file is preserved (renamed aside) and destructive operations
     /// are blocked until an administrator restores it - history is never silently lost.</summary>
     public bool CorruptionDetected { get; private set; }
+
+    /// <summary>Count of entries carrying archive-fulfilment identity evidence (a
+    /// non-empty IdentityLibraryRoot) - maintained by every mutator under _lock,
+    /// read WITHOUT the lock on the event hot path. Lets TryFulfillFromItem skip
+    /// the full-list copy + scan in O(1) when no record can ever match
+    /// (perf audit 2026-12-24; behaviour-identical: the candidate set is empty).</summary>
+    private volatile int _identityEvidence;
+
+    /// <summary>True when at least one registry record carries identity evidence.</summary>
+    public bool AnyIdentityEvidence => _identityEvidence > 0;
+
+    /// <summary>Recompute the evidence counter from the entries (caller holds _lock;
+    /// the ctor calls it unlocked - no other thread exists mid-construction).</summary>
+    private void RecountEvidence()
+        => _identityEvidence = _entries.Count(e => !string.IsNullOrEmpty(e.IdentityLibraryRoot));
     /// <summary>Set when legacy migration was aborted (backup could not be created).</summary>
     public string MigrationWarning { get; private set; }
 
@@ -154,6 +169,7 @@ public class StubRegistry
             catch { /* marker best-effort; in-memory flag still blocks this run */ }
         }
         if (!CorruptionDetected) MigrateLegacyEntries();
+        RecountEvidence(); // unlocked: construction is single-threaded
     }
 
     /// <summary>Schema v2 migration: back up once, then fill in defaults. Non-destructive, idempotent.</summary>
@@ -196,6 +212,7 @@ public class StubRegistry
             try { if (File.Exists(CorruptionMarker)) File.Delete(CorruptionMarker); }
             catch { return false; }
             CorruptionDetected = false;
+            RecountEvidence(); // entries reloaded
             BumpVersion(); // entries reloaded: any cached derived index is stale
             return true;
         }
@@ -216,6 +233,20 @@ public class StubRegistry
     public StubEntry FindByPath(string path)
     {
         lock (_lock) return _entries.FirstOrDefault(e => e.State == "stubbed" && string.Equals(e.Path, path, PathCmp))?.ShallowCopy();
+    }
+
+    /// <summary>First entry claiming this path under a DIFFERENT item id (a displaced
+    /// archive claim), or null. Single locked pass, one copy - callers that only need
+    /// the displaced record never pay for an All() copy of the whole registry
+    /// (perf audit 2026-12-24; semantics identical to the former caller-side scan).</summary>
+    public StubEntry FindDisplaced(string itemId, string path)
+    {
+        lock (_lock)
+        {
+            return _entries.FirstOrDefault(e =>
+                !string.Equals(e.ItemId ?? "", itemId ?? "", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(e.Path ?? "", path ?? "", PathCmp))?.ShallowCopy();
+        }
     }
 
     public StubEntry FindByItem(string itemId)
@@ -240,6 +271,7 @@ public class StubRegistry
                 (entry.ItemId != null && NormId(e.ItemId) == NormId(entry.ItemId)) ||
                 (entry.Path != null && string.Equals(e.Path, entry.Path, PathCmp)));
             _entries.Add(entry);
+            RecountEvidence();
             BumpVersion();
         }
     }
@@ -247,7 +279,7 @@ public class StubRegistry
     /// <summary>Drop every entry for a path (used before re-stubbing: no duplicate tombstones).</summary>
     public void RemoveForPath(string path)
     {
-        lock (_lock) { var n = _entries.RemoveAll(e => string.Equals(e.Path, path, PathCmp)); if (n > 0) BumpVersion(); }
+        lock (_lock) { var n = _entries.RemoveAll(e => string.Equals(e.Path, path, PathCmp)); if (n > 0) { RecountEvidence(); BumpVersion(); } }
     }
 
     /// <summary>Retire exactly one record by item id (archive fulfilment). True when a
@@ -256,7 +288,20 @@ public class StubRegistry
     {
         var norm = NormId(itemId);
         if (norm.Length == 0) return false;
-        lock (_lock) { var n = _entries.RemoveAll(e => NormId(e.ItemId) == norm); if (n > 0) BumpVersion(); return n > 0; }
+        lock (_lock) { var n = _entries.RemoveAll(e => NormId(e.ItemId) == norm); if (n > 0) { RecountEvidence(); BumpVersion(); } return n > 0; }
+    }
+
+    /// <summary>Total number of records.</summary>
+    public int Count { get { lock (_lock) return _entries.Count; } }
+
+    /// <summary>Filtered scan under the lock: the predicate sees each LIVE entry
+    /// (no detached copy), matches are copied out. Callers that only need rare
+    /// matches never pay for an All() copy of the whole registry - the event
+    /// hot path's candidate filter (perf audit 2026-12-24). The predicate must
+    /// be a pure field/property read: it runs while _lock is held.</summary>
+    public List<StubEntry> FindAll(Func<StubEntry, bool> match)
+    {
+        lock (_lock) return _entries.Where(match).Select(e => e.ShallowCopy()).ToList();
     }
 
     /// <summary>Read-only snapshot of every entry (under the lock): safe for sweeps
@@ -274,6 +319,7 @@ public class StubRegistry
             var e = _entries.FirstOrDefault(x => NormId(x.ItemId) == norm);
             if (e == null) return null;
             change(e);
+            RecountEvidence(); // the callback could touch identity fields; keep the counter exact
             BumpVersion();
             return e.ShallowCopy();
         }

@@ -891,10 +891,16 @@ public class StubService
         if (_fulfilDeletingItem) { _log.LogDebug("Archive on Delete: fulfilment re-entry suppressed - this thread is inside its own DeleteItem"); return false; }
         if (_registry.CorruptionDetected) return false;
         if (!(item is Video)) return false; // movies, episodes, home videos - never containers or other media
-        var all = _registry.All();
-        var candidates = all.Where(e => IsFulfillable(e.State) && !string.IsNullOrEmpty(e.IdentityLibraryRoot) && IdentityEvidence(e, item)).ToList();
-        if (all.Any(e => !string.IsNullOrEmpty(e.IdentityLibraryRoot)))
-            _log.LogDebug("Archive on Delete: fulfil-check '{Title}' ({Id}) - {Total} records, {Count} candidate(s)", item.Name, item.Id, all.Count, candidates.Count);
+        // O(1) fast path (perf audit 2026-12-24): EVERY fulfilment candidate must carry
+        // identity evidence (a non-empty IdentityLibraryRoot). A registry with none can
+        // never produce a candidate - skip the full-list copy + scan that every item
+        // event used to pay for. Behaviour-identical: the slow path's set is empty too.
+        if (!_registry.AnyIdentityEvidence) return false;
+        // Locked filtered scan (perf audit 2026-12-24): no All() copy per event. Safe
+        // because TryFulfill re-reads the live record under the path lock before any
+        // destructive step ("never act through a stale snapshot").
+        var candidates = _registry.FindAll(e => IsFulfillable(e.State) && !string.IsNullOrEmpty(e.IdentityLibraryRoot) && IdentityEvidence(e, item));
+        _log.LogDebug("Archive on Delete: fulfil-check '{Title}' ({Id}) - {Total} records, {Count} candidate(s)", item.Name, item.Id, _registry.Count, candidates.Count);
         if (candidates.Count == 0) return false;
         var root = LibraryRootOf(item); // config resolution only when a candidate exists
         if (root.Length == 0) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - library root unresolved", item.Name); return false; }
@@ -2900,13 +2906,7 @@ public class StubService
                 return (false, "Journal could not be persisted - archive aborted, original file untouched");
             // capture displaced in-memory state so a failed pre-swap save can roll back fully
             var prevItem = _registry.FindByItem(entry.ItemId);
-            StubEntry prevPathOther = null;
-            foreach (var e in _registry.All())
-            {
-                if (!string.Equals(e.ItemId ?? "", entry.ItemId ?? "", StringComparison.OrdinalIgnoreCase)
-                    && string.Equals(e.Path ?? "", path ?? "", StubRegistry.PathCmp))
-                { prevPathOther = e; break; }
-            }
+            StubEntry prevPathOther = _registry.FindDisplaced(entry.ItemId, path);
             _registry.Put(entry);
             if (!_registry.Save())
             {
