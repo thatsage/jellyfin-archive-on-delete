@@ -16,7 +16,7 @@ $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
 $proj = Join-Path $PSScriptRoot 'ArchiveOnDelete.csproj'
 & $dotnet build $proj -c Release --nologo
 if ($LASTEXITCODE -ne 0) { throw 'build failed' }
-# B3: forward slashes - Join-Path literals with backslashes are NOT path separators on
+# Forward slashes - Join-Path literals with backslashes are NOT path separators on
 # Ubuntu runners (the package job runs there), so the built dll would not be found.
 $dll = Join-Path $PSScriptRoot 'bin/Release/net10.0/Jellyfin.Plugin.ArchiveOnDelete.dll'
 if ($Package)
