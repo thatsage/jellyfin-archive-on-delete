@@ -61,7 +61,7 @@ namespace Jellyfin.Plugin.ArchiveOnDelete;
 /// </summary>
 public class StubOnDeleteFilter : IAsyncActionFilter
 {
-    /// <summary>A5: minimum age of a stub before a second delete may purge it. Test
+    /// <summary>Minimum age of a stub before a second delete may purge it. Test
     /// seam: set to TimeSpan.Zero to disable the gate.</summary>
     public static TimeSpan MinStubAge = TimeSpan.FromSeconds(60);
 
@@ -82,9 +82,9 @@ public class StubOnDeleteFilter : IAsyncActionFilter
         return DateTime.UtcNow - dt < min;
     }
     // The native route (LibraryController.DeleteItem,
-    // [HttpDelete("Items/{itemId}")]) ALSO answers trailing-slash URLs - verified live on
-    // the installed  (DELETE /Items/{id}/ reaches the action; binder 400 vs route
-    // 404 probe). The old $-anchor let /Items/{id}/ slip past interception into a native
+    // [HttpDelete("Items/{itemId}")]) ALSO answers trailing-slash URLs (DELETE
+    // /Items/{id}/ reaches the action; binder 400 vs route
+    // 404). The old $-anchor let /Items/{id}/ slip past interception into a native
     // delete. Case-insensitive already covered /items/{ID}.
     private static readonly Regex DeleteItemRoute =
         new(@"^/Items/([0-9a-fA-F-]{32,36})/?$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
@@ -332,7 +332,7 @@ public class StubOnDeleteFilter : IAsyncActionFilter
         }
     }
 
-    /// <summary>User id claim candidates in priority order. Jellyfin (v12.4 source-verified:
+    /// <summary>User id claim candidates in priority order. Jellyfin (v12.4:
     /// InternalClaimTypes.UserId + CustomAuthenticationHandler) puts the user GUID in the
     /// internal "Jellyfin-UserId" claim while ClaimTypes.Name carries the USERNAME, so a bare
     /// name must never be mistaken for an id.</summary>
@@ -638,8 +638,8 @@ public class StubOnDeleteFilter : IAsyncActionFilter
                 message: "Archive on Delete could not verify delete permissions for this item - delete aborted to protect the file. Check the server log.", status: 500);
         if (auth.Outcome == AuthOutcome.Denied)
         {
-            // B2 defense: the claim set above is a SUPERSET of Jellyfin core's (v12.4
-            // source-verified: InternalClaimTypes.UserId = "Jellyfin-UserId"). If core
+            // The claim set above is a SUPERSET of Jellyfin core's (v12.4:
+            // InternalClaimTypes.UserId = "Jellyfin-UserId"). If core
             // ever renames it, the plugin stops resolving the user and falls through to
             // native - fail-safe, because core enforces its own auth. A WARNING makes
             // the drift visible in the server log instead of silent.
@@ -716,7 +716,7 @@ public class StubOnDeleteFilter : IAsyncActionFilter
             if (!verified)
                 return new Verdict(VerdictKind.Refused, item.Name, path, itemId,
                     "the file at this item's path is a placeholder, but Archive on Delete cannot verify it as this item's archive (no matching registry record or op-id mismatch) - delete refused, file kept.", 409);
-            // A5: a stub younger than the gate is never purged - a delayed HTTP retry of
+            // A stub younger than the gate is never purged - a delayed HTTP retry of
             // the FIRST delete must not destroy the placeholder it just caused.
             if (IsTooYoung(entry.StubbedAt))
                 return new Verdict(VerdictKind.Refused, item.Name, path, itemId,

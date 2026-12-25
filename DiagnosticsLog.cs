@@ -56,7 +56,7 @@ public static class DiagnosticsLog
             Prune(now);
             // Flood control: identical code AND message inside the window merges into the
             // previous entry; a DIFFERENT failure under the same code stays a separate
-            // entry (secondary finding S3 - collapsing them loses the later detail).
+            // entry (collapsing them loses the later detail).
             var key = code + "\u001f" + (message ?? "");
             if (_recent.TryGetValue(key, out var last))
             {

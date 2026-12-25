@@ -74,7 +74,7 @@ public static class StubJournal
             }
             catch (Exception)
             {
-                // A4: a TRANSIENT IO failure (locked file, offline volume, AV blip) is NOT
+                // A TRANSIENT IO failure (locked file, offline volume, AV blip) is NOT
                 // corruption: refuse for this run, quarantine nothing - the file may be
                 // perfectly fine and a restart retries the read. Only JsonException takes
                 // the quarantine path.
@@ -107,7 +107,7 @@ public static class StubJournal
             {
                 var list = JsonConvert.DeserializeObject<List<JournalEntry>>(File.ReadAllText(f));
                 if (list == null) return false;
-                if (list.Any(e => e == null)) return false; // A3: a null element is not a restorable journal
+                if (list.Any(e => e == null)) return false; // a null element is not a restorable journal
             }
             catch { return false; }
             var lf = LockFileFor(dataFolder);
@@ -142,7 +142,7 @@ public static class StubJournal
                         if (existing.Any(e => e == null)) throw new JsonException("null journal entry");
                     }
                     catch (JsonException) { QuarantineCorrupt(dataFolder, f); return false; } // corrupt existing: quarantine + lock, refuse
-                    catch { return false; } // A4: transient IO failure: refuse this write, quarantine NOTHING
+                    catch { return false; } // transient IO failure: refuse this write, quarantine NOTHING
                 }
                 Directory.CreateDirectory(dataFolder);
                 tmp = f + "." + Guid.NewGuid().ToString("N") + ".tmp";
@@ -178,7 +178,7 @@ public static class StubJournal
         }
     }
 
-    /// <summary>A3: duplicate OpIds collapse to the LAST record (a re-issued operation
+    /// <summary>Duplicate OpIds collapse to the LAST record (a re-issued operation
     /// replaces its own stale intent); records without an OpId are never deduped.</summary>
     private static List<JournalEntry> DedupeByOpId(List<JournalEntry> list)
     {

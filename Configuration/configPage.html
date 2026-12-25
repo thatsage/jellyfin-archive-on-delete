@@ -202,7 +202,7 @@
                 return h;
             }
             function aodEsc(s) {
-                // A11: single quotes escaped too - values flow into double-quoted HTML
+                // Single quotes escaped too - values flow into double-quoted HTML
                 // attributes (data-item-id on dashboard row actions); the quote escaping
                 // is defense-in-depth for the attribute quoting. Row actions no longer
                 // interpolate values into inline JS at all (see the delegated listener).
@@ -393,7 +393,7 @@
                         var id = aodEsc(e.ItemId);
                         var btn = 'margin-top:8px;padding:6px 14px;border-radius:6px;border:1px solid rgba(128,128,128,.5);background:rgba(128,128,128,.15);cursor:pointer';
                         var hint = '';
-                        // A11: row actions carry the endpoint + item id as DATA ATTRIBUTES,
+                        // Row actions carry the endpoint + item id as DATA ATTRIBUTES,
                         // handled by one delegated listener (see aodAct wiring below) - never
                         // inline JS. Entity escaping alone cannot protect an onclick string
                         // literal: the HTML parser decodes &#39; back to a quote before the
@@ -418,7 +418,7 @@
                 });
                 return html + '</ul>';
             }
-            // A11: one delegated listener for all row actions - the value reaches the
+            // One delegated listener for all row actions - the value reaches the
             // handler through the DOM (getAttribute), never through JS source parsing.
             document.addEventListener('click', function (ev) {
                 var el = ev.target && ev.target.closest ? ev.target.closest('[data-aod-act]') : null;

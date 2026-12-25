@@ -68,7 +68,7 @@ public class StubEntry
 
     public StubEntry ShallowCopy() => (StubEntry)base.MemberwiseClone();
 
-    /// <summary>A2: full value copy - memberwise plus a COPY of the IdentityProviderIds
+    /// <summary>Full value copy - memberwise plus a COPY of the IdentityProviderIds
     /// dictionary. MemberwiseClone alone lets the original and the copy share one
     /// dictionary: a caller mutating its copy's ids would silently rewrite the live
     /// registry record (and vice versa). Every entry crossing the registry boundary
@@ -127,7 +127,7 @@ public class StubRegistry
     /// are blocked until an administrator restores it - history is never silently lost.</summary>
     public bool CorruptionDetected { get; private set; }
 
-    /// <summary>A4: True when registry.json could not be READ this run (transient IO
+    /// <summary>True when registry.json could not be READ this run (transient IO
     /// failure: locked file, offline volume, ...). Unlike CorruptionDetected this is
     /// in-memory only and never quarantines anything - the file may be perfectly fine.
     /// Entries are unknown: destructive operations and Save are refused until a restart
@@ -142,7 +142,7 @@ public class StubRegistry
     /// non-empty IdentityLibraryRoot) - maintained by every mutator under _lock,
     /// read WITHOUT the lock on the event hot path. Lets TryFulfillFromItem skip
     /// the full-list copy + scan in O(1) when no record can ever match
-    /// (perf audit 2026-12-24; behaviour-identical: the candidate set is empty).</summary>
+    /// (behaviour-identical: the candidate set is empty).</summary>
     private volatile int _identityEvidence;
 
     /// <summary>True when at least one registry record carries identity evidence.</summary>
@@ -200,7 +200,7 @@ public class StubRegistry
         }
         catch (Exception)
         {
-            // A4: a TRANSIENT IO failure (locked file, offline volume, AV blip) is NOT
+            // A TRANSIENT IO failure (locked file, offline volume, AV blip) is NOT
             // corruption: run empty and refuse for this run, but quarantine NOTHING and
             // write NO persistent marker - the file may be perfectly fine and a restart
             // must be able to read it again.
@@ -251,10 +251,10 @@ public class StubRegistry
             {
                 list = JsonConvert.DeserializeObject<List<StubEntry>>(File.ReadAllText(RegistryPath));
                 if (list == null) return false;
-                if (list.Any(e => e == null)) return false; // A3: a null element is not a restorable registry
+                if (list.Any(e => e == null)) return false; // a null element is not a restorable registry
             }
             catch { return false; }
-            _entries = DedupeEntries(list); // A3: sanitize before recount
+            _entries = DedupeEntries(list); // sanitize before recount
             // Recount + invalidate BEFORE the lockout lifts: a failed marker delete must
             // never leave a half-resolved registry with a stale evidence counter.
             RecountEvidence(); // entries reloaded
@@ -269,7 +269,7 @@ public class StubRegistry
 
     public IReadOnlyList<StubEntry> Snapshot()
     {
-        lock (_lock) return _entries.Select(e => e.DeepCopy()).ToList(); // A2: deep - copies never alias the live list
+        lock (_lock) return _entries.Select(e => e.DeepCopy()).ToList(); // deep - copies never alias the live list
     }
 
     public int CountByState(string state)
@@ -279,7 +279,7 @@ public class StubRegistry
 
     private static string NormId(string id) => Guid.TryParse(id, out var g) ? g.ToString() : (id ?? "");
 
-    /// <summary>A3: collapse duplicate claims - same item id (Guid-normalized) or same
+    /// <summary>Collapse duplicate claims - same item id (Guid-normalized) or same
     /// path (platform comparer): the LAST record in the list wins. Runs on every load so
     /// the live list never holds two entries claiming one item/file.</summary>
     private static List<StubEntry> DedupeEntries(List<StubEntry> list)
@@ -311,14 +311,14 @@ public class StubRegistry
     /// <summary>First entry claiming this path under a DIFFERENT item id (a displaced
     /// archive claim), or null. Single locked pass, one copy - callers that only need
     /// the displaced record never pay for an All() copy of the whole registry
-    /// (perf audit 2026-12-24; semantics identical to the former caller-side scan).</summary>
+    /// (semantics identical to the former caller-side scan).</summary>
     public StubEntry FindDisplaced(string itemId, string path)
     {
         lock (_lock)
         {
             return _entries.FirstOrDefault(e =>
                 !string.Equals(e.ItemId ?? "", itemId ?? "", StringComparison.OrdinalIgnoreCase)
-                && string.Equals(e.Path ?? "", path ?? "", PathCmp))?.DeepCopy(); // A2: deep copy
+                && string.Equals(e.Path ?? "", path ?? "", PathCmp))?.DeepCopy(); // deep copy
         }
     }
 
@@ -326,17 +326,17 @@ public class StubRegistry
     {
         var norm = NormId(itemId);
         if (norm.Length == 0) return null;
-        lock (_lock) return _entries.FirstOrDefault(e => NormId(e.ItemId) == norm)?.DeepCopy(); // A2: deep copy
+        lock (_lock) return _entries.FirstOrDefault(e => NormId(e.ItemId) == norm)?.DeepCopy(); // deep copy
     }
 
     public StubEntry FindByOpId(string opId)
     {
         if (string.IsNullOrEmpty(opId)) return null;
-        lock (_lock) return _entries.FirstOrDefault(e => e.OpId == opId)?.DeepCopy(); // A2: deep copy
+        lock (_lock) return _entries.FirstOrDefault(e => e.OpId == opId)?.DeepCopy(); // deep copy
     }
 
     /// <summary>Add or replace the entry for this item/path (caller holds the path lock).
-    /// A2: the registry stores a DEEP COPY - a later mutation of the caller's object
+    /// The registry stores a DEEP COPY - a later mutation of the caller's object
     /// (State, IdentityProviderIds, ...) can never reach into the live list.</summary>
     public void Put(StubEntry entry)
     {
@@ -372,18 +372,18 @@ public class StubRegistry
     /// <summary>Filtered scan under the lock: the predicate sees each LIVE entry
     /// (no detached copy), matches are copied out. Callers that only need rare
     /// matches never pay for an All() copy of the whole registry - the event
-    /// hot path's candidate filter (perf audit 2026-12-24). The predicate must
+    /// hot path's candidate filter. The predicate must
     /// be a pure field/property read: it runs while _lock is held.</summary>
     public List<StubEntry> FindAll(Func<StubEntry, bool> match)
     {
-        lock (_lock) return _entries.Where(match).Select(e => e.DeepCopy()).ToList(); // A2: deep copies
+        lock (_lock) return _entries.Where(match).Select(e => e.DeepCopy()).ToList(); // deep copies
     }
 
     /// <summary>Read-only snapshot of every entry (under the lock): safe for sweeps
     /// that must not hold the registry lock while working.</summary>
     public List<StubEntry> All()
     {
-        lock (_lock) return _entries.Select(e => e.DeepCopy()).ToList(); // A2: deep copies
+        lock (_lock) return _entries.Select(e => e.DeepCopy()).ToList(); // deep copies
     }
 
     public StubEntry Mutate(string itemId, Action<StubEntry> change)
@@ -396,7 +396,7 @@ public class StubRegistry
             change(e);
             RecountEvidence(); // the callback could touch identity fields; keep the counter exact
             BumpVersion();
-            return e.DeepCopy(); // A2: the returned copy never aliases the live entry
+            return e.DeepCopy(); // the returned copy never aliases the live entry
         }
     }
 
@@ -407,7 +407,7 @@ public class StubRegistry
     {
         lock (_lock)
         {
-            // A4: entries are unknown after a failed read - persisting the empty list
+            // entries are unknown after a failed read - persisting the empty list
             // would destroy a registry.json that is probably perfectly fine.
             if (LoadFailed) { DiagnosticsLog.Record("registry-save-failed", "Registry could not be read this run - Save refused (entries unknown; restart to retry)"); return false; }
             string tmp = null;

@@ -21,7 +21,7 @@ Works with standard Jellyfin clients. No additional software required.
 | Action | Result |
 | --- | --- |
 | Delete | Archive the title and free disk space |
-| Delete again | Remove the archived entry |
+| Delete again | Remove the archived entry (a placeholder younger than ~1 minute is never purged) |
 | Press Play | Request restoration through an optional integration (off by default) |
 | Restore the original file | Automatically remove archive indicators |
 
@@ -85,19 +85,25 @@ Automatic background archiving (auto-stub age) is **off** by default. Advanced o
 defaults. The dashboard also lists archived titles with **Unarchive**, **Purge** and
 **Request again** (admin only).
 
+Library ids in the coverage settings must be valid GUIDs: an invalid entry blocks
+archiving (deletes are refused, never guessed) until it is fixed.
+
 ## Compatibility and limits
 
 - Jellyfin 12.4+ (.NET 10); tested on 12.4 and 13. Works standalone — integrations are optional.
 - Only verified plugin stubs are ever removed; deletes on storage the server cannot reach
   are refused; deletes inside excluded libraries pass through to Jellyfin.
-- Archived titles are unplayable until restored. A delayed delete retry can look like a
-  second delete — delete once and wait for the response.
+- Archived titles are unplayable until restored. A second delete only purges after a
+  short age gate (~60 s), so a delayed retry of the first delete cannot destroy a
+  placeholder that just appeared.
 - Deleting an archived title a second time ("purge") leaves its empty or sidecar-only
   directories on disk. The plugin keeps those remnants out of the library, so purged
   titles do not reappear as empty shells on later scans — including while a re-requested
   title waits for its media — and they become visible again by themselves if real media
   returns. The directories are never deleted by the plugin; note that removing the
-  plugin can expose the residual directories to the next scan.
+  plugin can expose the residual directories to the next scan. Uninstalling also leaves
+  the placeholder files themselves on disk — they are no longer archive entries once the
+  plugin is gone; delete them like any unwanted media.
 
 <details>
 <summary>Troubleshooting</summary>
@@ -115,4 +121,3 @@ defaults. The dashboard also lists archived titles with **Unarchive**, **Purge**
 Build, server API and regression harness: [docs/DEVELOPER.md](docs/DEVELOPER.md).
 Source is MIT ([LICENSE](LICENSE)); compiled binaries are GPL-3.0 because they link
 Jellyfin's GPLv3 assemblies ([template guidance](https://github.com/jellyfin/jellyfin-plugin-template#licensing)).
-Built with AI assistance under human direction; every release is CI-gated and checksummed.

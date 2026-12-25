@@ -14,7 +14,7 @@ assemblies (e.g. a Jellyfin 13 install). Restart Jellyfin after installing.
 
 `tests/` is a synthetic regression harness: faked Jellyfin interfaces + disposable temp files,
 no server needed (expected output and platform differences: [tests/README.md](../tests/README.md)).
-CI runs it on ubuntu-latest and windows-latest for pushes to `main` and pull requests.
+CI runs it on ubuntu-latest and windows-latest for pushes to `main`/`test` and pull requests.
 
 ```
 dotnet run --project tests -v q                                # official 12.4 packages
@@ -45,9 +45,11 @@ the caller's existing native delete permission.
 - **Fail-closed probe:** only a confirmed absence (FileNotFound) authorizes a
   native delete; DirectoryNotFound, permission errors, offline volumes and probe
   failures read "uncertain" and refuse. The same probe guards entry removal
-  (uncertain storage keeps the entry).
+  (uncertain storage keeps the entry). A non-GUID entry in the library coverage /
+  exclusion settings makes scope unresolvable the same way - deletes refuse, never guess.
 - **Two-delete lifecycle:** the first delete archives; the second purges verified
-  stubs and removes the library entry entry-only (`DeleteItem(item,
+  stubs (never a placeholder younger than the purge-age gate - a delayed retry of the
+  first delete must not destroy fresh stubs) and removes the library entry entry-only (`DeleteItem(item,
   DeleteFileLocation=false)` — Jellyfin cascades descendant entry removal and
   internal-metadata cleanup but skips all media-file deletion). Tombstoned/
   missing-file retries remove the leftover entry entry-only; entry-removal
@@ -69,10 +71,10 @@ the caller's existing native delete permission.
   and visibility returns by itself when media returns. Candidates cover both
   purged-title states, `deleted` and `re-requested`: a re-requested title whose media
   has not arrived yet keeps its shell-only directory hidden instead of re-importing an
-  empty shell in the wait (verified live 2026-12-24 - without the extension the shell
-  re-imported immediately; returned media still makes the directory visible at the
-  next resolution, so reacquisition is unaffected). Removing the plugin can re-expose
-  the residual directories to the next scan.
+  empty shell in the wait (without the extension the shell re-imports immediately;
+  returned media still makes the directory visible at the next resolution, so
+  reacquisition is unaffected). Removing the plugin can re-expose the residual
+  directories to the next scan.
 - **Indicators:** ` [Archived]` suffix, `Archived` tag and a fixed description notice —
   applied idempotently, re-applied after refreshes, removed on verified restore
   (only a plugin-added tag goes; user tags/description untouched). The notice

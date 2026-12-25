@@ -70,7 +70,7 @@ public class ResidueIgnoreRule : IResolverIgnoreRule
     private volatile HashSet<string> _candidates = new(PathComparer);
     private long _indexedVersion = long.MinValue;
     private long _nextRootRecheckMs; // deadline (ClockMs) for the next root re-enumeration; 0 = due immediately
-    private long _failedVersion = long.MinValue; // A8: version whose last build attempt FAILED (throttles doomed retries; Volatile-accessed)
+    private long _failedVersion = long.MinValue; // version whose last build attempt FAILED (throttles doomed retries; Volatile-accessed)
     private readonly object _rebuildLock = new();
 
     /// <summary>Test/inspection seam: monotonic milliseconds (default: system tick clock).</summary>
@@ -112,7 +112,7 @@ public class ResidueIgnoreRule : IResolverIgnoreRule
         // Hot path: one version probe + one clock read. Root enumeration (disk work)
         // and any rebuild happen only when the registry changed OR the recheck window
         // elapsed - never per scanned directory. A FAILED build counts as "handled" for
-        // its version too (A8): the retry is throttled to the next window instead of
+        // its version too: the retry is throttled to the next window instead of
         // re-running for every scanned directory.
         if ((Volatile.Read(ref _indexedVersion) == version || Volatile.Read(ref _failedVersion) == version) && !RootRecheckDue()) return;
         lock (_rebuildLock)
@@ -131,7 +131,7 @@ public class ResidueIgnoreRule : IResolverIgnoreRule
             }
             if (!TryBuildCandidateSet(roots, out var set))
             {
-                // A8: build failed - stamp the failed version AND back the retry off to the
+                // build failed - stamp the failed version AND back the retry off to the
                 // next window. Without the stamp, every subsequent scanned directory would
                 // re-run the doomed build (registry copy + ancestor walk) until it sticks.
                 Volatile.Write(ref _failedVersion, version);
@@ -191,7 +191,7 @@ public class ResidueIgnoreRule : IResolverIgnoreRule
     /// THROUGH this resolver, so a lookup started inside IgnoreFile can have the
    /// whole chain called back on the SAME thread (the rebuild lock is reentrant
    /// and cannot stop it). On a cold query cache the nested GetVirtualFolders
-   /// recursed until the stack died (observed 2026-12-24, fresh disposable DB).
+   /// recursed until the stack died (observed with a fresh disposable DB).
     /// A nested lookup therefore declines: the boundary reads UNCONFIRMED, the
    /// last good set stands, and the outer (completing) lookup feeds the build.
     /// Thread-static: the nesting is synchronous on one thread.</summary>

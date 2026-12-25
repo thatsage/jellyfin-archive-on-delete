@@ -102,7 +102,7 @@ public class StubService
     /// Jellyfin may deliver ItemUpdated from a thread-pool continuation while the gate
     /// holder is itself blocked in UpdateToRepositoryAsync(...).GetResult() waiting for
     /// that very continuation - a blocking lock there is a circular wait (the PrMeta
-    /// purge hang, evidence 2026-12-24). EVENT-DRIVEN callers therefore never block on
+    /// purge hang). EVENT-DRIVEN callers therefore never block on
     /// the gate: they pass eventDriven and defer via the pending flags when it is busy
     /// (the next event/repair/reconcile converges - nothing is dropped silently).</summary>
     private readonly ConcurrentDictionary<string, object> _markerGates = new(StringComparer.Ordinal);
@@ -295,7 +295,7 @@ public class StubService
                         var needTag = (tagOurs || (_tagOwnershipPending.TryGetValue(id, out var pendRetry) && ReferenceEquals(pendRetry, item.Tags))) && ent != null && !ent.TagAdded;
                         if (needTag || applyPending)
                         {
-                            // Known limitation (audit #5, deferred to 1.3.2): ownership is
+                            // Known limitation: ownership is
                             // durable only when THIS save lands. If it fails and no later
                             // save precedes a restart, TagAdded is lost while the repo
                             // carries the tag - the strip then (correctly) cannot prove
@@ -310,7 +310,7 @@ public class StubService
                     else if (ent != null && !applyPending) { _registry.Mutate(id, x => x.ApplyPending = true); _registry.Save(); }
                 }
                 finally { _applyInFlight.TryRemove(id, out _); }
-                // Honest reporting (secondary finding S2): a marker pass the repository did
+                // Honest reporting: a marker pass the repository did
                 // NOT confirm is not a completed repair - the deferred retry (ApplyPending)
                 // re-persists on the next event/pass. Never count an attempt as success.
                 if (!persisted) changed = false;
@@ -516,7 +516,7 @@ public class StubService
         // memory, so old claims can never resurrect.
         if (container && _containerClaimRetry.TryGetValue(item.Id.ToString(), out var pendingClaims))
             foreach (var c in ParseContainerClaims(pendingClaims)) claims.Add(c);
-        // Known asymmetry (audit #7, documented not changed): a LEAF assumes it owns its
+        // Known asymmetry (by design): a LEAF assumes it owns its
         // name suffix / notice (its registry history proves the plugin archived it), so a
         // USER-authored marker wearing the exact plugin string on a leaf is removed on
         // restore. Containers carry per-marker sidecar claims and are exact. Closing the
@@ -612,7 +612,7 @@ public class StubService
             // post-restart retries can still prove ownership.
             if (ent == null && container && (changed || containerStripRetry) && persisted) DeleteContainerTagMarker(item.Id.ToString());
         }
-        // Honest reporting (mirrors ApplyMarkers / S2): a strip whose metadata persist the
+        // Honest reporting (mirrors ApplyMarkers): a strip whose metadata persist the
         // repository did NOT confirm is a pending retry (MarkersPending), not a completed
         // repair - the in-memory cleanup happened, the counts must not claim success.
         if (changed && !persisted) changed = false;
@@ -793,7 +793,7 @@ public class StubService
             if (itemPath.Length == 0) return "";
             var norm = NormalizePath(itemPath);
             var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-            // A1: a typo'd id list makes the scope key unresolvable - fail closed ("" matches nothing).
+            // A typo'd id list makes the scope key unresolvable - fail closed ("" matches nothing).
             if (!TrySplitIdList(Cfg.EnabledLibraryIds, out var ids) || !TrySplitIdList(Cfg.ExcludedLibraryIds, out var excludedIds)) return "";
             var (roots, allResolved, _) = ResolveLibraryRoots(ids, excludedIds);
             if (!allResolved) return "";
@@ -805,7 +805,7 @@ public class StubService
     }
 
     /// <summary>Collection-membership keys (e.g. "TmdbCollection") are never identity:
-    /// two DIFFERENT movies in the same franchise share them (blocker B1). They can
+    /// two DIFFERENT movies in the same franchise share them. They can
     /// neither confirm a match nor veto one.</summary>
     private static bool IsCollectionKey(string key)
         => key != null && key.EndsWith("collection", StringComparison.OrdinalIgnoreCase);
@@ -830,7 +830,7 @@ public class StubService
         if (snap == null || cur == null) return false;
         foreach (var kv in snap)
         {
-            if (IsCollectionKey(kv.Key)) continue; // collection membership is neither identity nor conflict (B1)
+            if (IsCollectionKey(kv.Key)) continue; // collection membership is neither identity nor conflict
             if (cur.TryGetValue(kv.Key, out var v) && !string.Equals(v, kv.Value, StringComparison.Ordinal)) return true;
         }
         return false;
@@ -844,7 +844,7 @@ public class StubService
     /// caller, which alone pays for the config resolution).</summary>
     private static bool IdentityEvidence(StubEntry e, BaseItem item)
     {
-        // Media types never fulfil each other's records (blocker B2): a numeric provider
+        // Media types never fulfil each other's records: a numeric provider
         // id can collide ACROSS types (an episode's id equal to a movie's) - only the
         // same kind may ever pair. Legacy records without a Kind keep prior behaviour.
         var itemKind = item is Episode ? "episode" : item is Movie ? "movie" : item is Video ? "video" : null;
@@ -893,12 +893,12 @@ public class StubService
         if (_fulfilDeletingItem) { _log.LogDebug("Archive on Delete: fulfilment re-entry suppressed - this thread is inside its own DeleteItem"); return false; }
         if (_registry.DestructiveOpsBlocked) return false;
         if (!(item is Video)) return false; // movies, episodes, home videos - never containers or other media
-        // O(1) fast path (perf audit 2026-12-24): EVERY fulfilment candidate must carry
+        // O(1) fast path: EVERY fulfilment candidate must carry
         // identity evidence (a non-empty IdentityLibraryRoot). A registry with none can
         // never produce a candidate - skip the full-list copy + scan that every item
         // event used to pay for. Behaviour-identical: the slow path's set is empty too.
         if (!_registry.AnyIdentityEvidence) return false;
-        // Locked filtered scan (perf audit 2026-12-24): no All() copy per event. Safe
+        // Locked filtered scan: no All() copy per event. Safe
         // because TryFulfill re-reads the live record under the path lock before any
         // destructive step ("never act through a stale snapshot").
         var candidates = _registry.FindAll(e => IsFulfillable(e.State) && !string.IsNullOrEmpty(e.IdentityLibraryRoot) && IdentityEvidence(e, item));
@@ -933,7 +933,7 @@ public class StubService
             if (live == null || !IsFulfillable(live.State)) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - record gone or state {State}", entry.Title, live?.State); return false; }
             // Excluded paths are out of the plugin's scope: while the recorded stub's (or
             // the replacement's) path is excluded, auto-fulfilment must not act - defer
-            // and keep everything (secondary finding S1).
+            // and keep everything.
             if (IsExcluded(live.Path) || IsExcluded(item.Path ?? "")) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - path excluded, deferred (nothing removed)", entry.Title); return false; }
             if (string.IsNullOrEmpty(live.IdentityLibraryRoot)) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - no library identity", entry.Title); return false; }
             var root = LibraryRootOf(item);
@@ -955,7 +955,7 @@ public class StubService
             // a failed lookup must never be read as "no stale entry").
             // The lookup runs BEFORE the recorded path is probed: it is the slow, re-entrant
             // step, and verifying first would leave a check-to-delete window in which a
-            // restoration could plant a REAL file at the recorded path (FF21).
+            // restoration could plant a REAL file at the recorded path.
             var (oldItem, oldItemLookupFailed) = LookupItem(live.ItemId);
             if (oldItemLookupFailed) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - old-item lookup failed, deferred (nothing removed)", entry.Title); DiagnosticsLog.Record("fulfilment-lookup-failed", "Fulfilment deferred - old-item lookup failed, nothing removed"); return false; }
             var pfs = ArchiveFileProbe.Probe(live.Path);
@@ -970,7 +970,7 @@ public class StubService
             // ("Demoting old primary ... to alternate of new primary ..."), so the Case-B
             // pairing would otherwise never be able to fulfil. A REAL file at the recorded
             // path never reaches the guard (the branch below returns first), and a vanished
-            // file keeps the conservative guard (FF7).
+            // file keeps the conservative guard.
             bool verifiedStub = insp != null
                 && (insp.Kind == StubFormat.Kind.Confirmed || insp.Kind == StubFormat.Kind.Legacy)
                 && !string.IsNullOrEmpty(live.OpId) && !string.IsNullOrEmpty(insp.OpId)
@@ -979,7 +979,7 @@ public class StubService
                 && string.Equals(oldItem.PresentationUniqueKey, item.PresentationUniqueKey, StringComparison.OrdinalIgnoreCase))
             { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - presentation-key sibling (grouped multi-version), skipped", entry.Title); DiagnosticsLog.Record("fulfilment-ambiguous-sibling", "Fulfilment skipped - grouped multi-version sibling, ambiguous"); return false; }
 
-            // The replacement's OWN evidence must be FRESH at cleanup time (blockers B3/B4):
+            // The replacement's OWN evidence must be FRESH at cleanup time:
             // it was verified before the (slow) lookup, and the lookup is exactly the window
             // in which a restoration can undo it (file vanishes) or replace it with another
             // stub. Re-check existence + definitely-real right before anything destructive;
@@ -991,7 +991,7 @@ public class StubService
             {
                 if (insp.Kind != StubFormat.Kind.Confirmed && insp.Kind != StubFormat.Kind.Legacy) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - recorded path holds {Kind}, not a plugin stub", entry.Title, insp.Kind); return false; } // real file / ambiguous / unknown: not this flow's case
                 // Stub present alongside an independent replacement: remove ONLY the verified plugin stub.
-                // Re-verify ownership IMMEDIATELY before the delete (FF21): a fresh probe +
+                // Re-verify ownership IMMEDIATELY before the delete: a fresh probe +
                 // header inspection + OpId match shrinks the check-to-delete window to the
                 // two file reads - a file planted between verification and deletion is never removed.
                 if (!StubStillVerified(live)) { _log.LogDebug("Archive on Delete: fulfilment for '{Title}' - stub ownership not proven at delete time (matching non-empty OpId required)", entry.Title); DiagnosticsLog.Record("fulfilment-ownership-unproven", "Fulfilment skipped - stub ownership not proven"); return false; } // not provably our stub - fail closed
@@ -1050,7 +1050,7 @@ public class StubService
         finally { System.Threading.Monitor.Exit(lk); }
     }
 
-    /// <summary>Final ownership gate immediately before stub deletion (FF21): the recorded
+    /// <summary>Final ownership gate immediately before stub deletion: the recorded
     /// path must STILL hold this record's verified plugin stub - fresh probe + header
     /// inspection + matching non-empty OpId. Shrinks the check-to-delete window to the
     /// unavoidable minimum; a file planted mid-flow is never removed.</summary>
@@ -1720,7 +1720,7 @@ public class StubService
         var cfg = (Cfg.SeerrUrl ?? "").Trim();
         if (cfg.Length > 0)
         {
-            // A6: an unusable configured URL (not absolute http(s), embedded credentials,
+            // An unusable configured URL (not absolute http(s), embedded credentials,
             // other scheme) is ignored - it is never sent anywhere.
             if (SeerrClient.IsUsableSeerrUrl(cfg)) return (cfg, "config");
             _log.LogWarning("Archive on Delete: the configured Seerr URL is not a usable http(s) URL without embedded credentials - ignoring it");
@@ -1741,7 +1741,7 @@ public class StubService
 
     /// <summary>Client for live operations: config URL, then Moonfin hint, then a cached
     /// (5 min) probe of the Seerr default port. null = not enabled/unresolvable, no API
-    /// key configured, or the URL was AUTO-DISCOVERED (A6: the configured key is only
+    /// key configured, or the URL was AUTO-DISCOVERED (the configured key is only
     /// ever sent to the admin-typed URL - an auto-discovered endpoint is a different
     /// trust domain and would receive the key in the clear of its own logs).
     /// Probing is anonymous and never touches credentials.</summary>
@@ -1766,7 +1766,7 @@ public class StubService
             url = SeerrDefaultUrl;
             source = "default-port";
         }
-        // A6: the key is only ever attached to the admin-TYPED URL. An auto-discovered
+        // The key is only ever attached to the admin-TYPED URL. An auto-discovered
         // endpoint (Moonfin hint, default-port probe) never receives it.
         var key = source == "config" ? (Cfg.SeerrApiKey ?? "").Trim() : "";
         if (key.Length == 0) return null;
@@ -2166,7 +2166,7 @@ public class StubService
             }
             catch (Exception ex)
             {
-                // A10: one bad container must not kill the whole pass (mirrors the
+                // One bad container must not kill the whole pass (mirrors the
                 // RepairIndicators per-item guard).
                 skipped++;
                 _log.LogWarning(ex, "Archive on Delete: self-heal skipped container #{N} - continuing with the rest", n);
@@ -2206,7 +2206,7 @@ public class StubService
                     else if (parent is Season sea)
                     {
                         if (sea.SeriesId != Guid.Empty) ids.Add(sea.SeriesId.ToString());
-                        // FF18c/RP4b: episode AND season rows both lack a SeriesId -
+                        // Episode AND season rows both lack a SeriesId -
                         // the grandparent IS the show whenever it resolves to one.
                         else if (sea.ParentId != Guid.Empty && GetItemById(sea.ParentId.ToString()) is Series s2) ids.Add(s2.Id.ToString());
                     }
@@ -2399,7 +2399,7 @@ public class StubService
 
     private static string NormLibId(string id) => Guid.TryParse(id, out var g) ? g.ToString("D") : id.Trim();
 
-    /// <summary>A1: split a comma-separated library-id list into distinct, GUID-normalized
+    /// <summary>Split a comma-separated library-id list into distinct, GUID-normalized
     /// ids. Returns FALSE when ANY token is not a GUID (a typo): silently dropping invalid
     /// entries turned a typo'd allow-list into "cover everything" (empty list = the default)
     /// and a typo'd exclusion into "no exclusion". Callers fail closed (scope unresolved)
@@ -2433,7 +2433,7 @@ public class StubService
     public ScopeVerdict ResolveScope(BaseItem item)
     {
         if (!Cfg.UseLibrarySelection) return ScopeVerdict.InScope; // legacy mode: kind toggles gate
-        // A1: empty = every library (fresh default). A typo'd (non-GUID) entry in EITHER
+        // Empty = every library (fresh default). A typo'd (non-GUID) entry in EITHER
         // list fails closed - it used to mean "cover everything" (allow-list) or vanish
         // silently (exclusion), the exact opposite of the admin's intent.
         if (!TrySplitIdList(Cfg.EnabledLibraryIds, out var ids) || !TrySplitIdList(Cfg.ExcludedLibraryIds, out var excludedIds))
@@ -2505,7 +2505,7 @@ public class StubService
                     }
                     if (!gotExcl)
                     {
-                        // A9: mirror the covered-library fallback - an excluded library
+                        // Mirror the covered-library fallback - an excluded library
                         // without Locations resolves through the folder itself; if that
                         // fails too, the exclusion boundary is UNCONFIRMED (fail closed):
                         // items under it could otherwise be treated as in-scope.
@@ -2628,7 +2628,7 @@ public class StubService
         return false;
     }
 
-    // RG1 contract on EVERY stub-failure path: Put() already evicted records sharing
+    // Contract on EVERY stub-failure path: Put() already evicted records sharing
     // the ItemId or the Path (another item's tombstone at this path, this item's own
     // prior record) - restore them so a failed archive never destroys registry history.
     private void RollbackDisplaced(StubEntry entry, StubEntry prevItem, StubEntry prevPathOther)
@@ -2667,7 +2667,7 @@ public class StubService
         {
             // isApiKey=true: the trusted enumeration - sees EVERY session. The
             // false+empty-user form filters to sessions of the (empty) requested user
-            // and is blind to all real sessions (audit: dead playing-guard).
+            // and is blind to all real sessions.
             foreach (var s in _sessions.GetSessions(Guid.Empty, null, null, null, true))
                 if (s.NowPlayingItem?.Id == item.Id) return true;
         }
@@ -2881,7 +2881,7 @@ public class StubService
     public static bool IsPersistPending(string message)
         => message != null && message.StartsWith(PersistPendingMarker, StringComparison.Ordinal);
 
-    /// <summary>A4: honest refusal message - a registry that could not be READ (transient
+    /// <summary>Honest refusal message - a registry that could not be READ (transient
     /// IO failure, nothing quarantined) must not be reported as corrupted: the operator's
     /// fix is a restart/retry, not restoring registry.json.</summary>
     private string RegistryBlockedMessage()
@@ -3750,7 +3750,7 @@ public class StubService
                 if (fj == null) continue; // resolved concurrently - leave it alone
                 var regEntry = _registry.FindByItem(fj.ItemId);
                 // A newer op owns this item - leave the record alone. Known limitation
-                // (audit A1-D1, deferred by decision): while the newer entry persists the
+                // (known limitation, by design): while the newer entry persists the
                 // record can never match file evidence again and is deferred on every
                 // startup (journal growth + one log line; no media/state impact). Journal
                 // garbage collection is out of scope for this release.
@@ -3977,7 +3977,7 @@ public class StubService
             }
             catch (Exception ex)
             {
-                // A10: one bad entry must not kill the whole reconciliation pass
+                // One bad entry must not kill the whole reconciliation pass
                 // (mirrors the RepairIndicators per-item guard).
                 _log.LogWarning(ex, "Archive on Delete: reconciliation skipped an entry ({ItemId}) - continuing with the rest", e.ItemId);
             }
@@ -4104,7 +4104,7 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
     }
 
     /// <summary>EXACT purge logic (signature + op-id re-verified under the per-file lock).
-    /// ADMIN-ONLY entry point - deliberately BYPASSES the A5 purge-age gate: an explicit,
+    /// ADMIN-ONLY entry point - deliberately BYPASSES the purge-age gate: an explicit,
     /// confirmed operator action (dashboard "Purge (really delete)" with its confirm dialog,
     /// admin API) is not an ambiguous client retry. User-initiated paths go through
     /// PurgeItemForUser, which enforces the gate.</summary>
@@ -4204,7 +4204,7 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
         // protected, skipped, failed or unvouched child makes the selection mixed: the
         // regular videos archive and the stubs are PRESERVED.
         var purgeMode = allowPurge && AllChildrenPurgeEligible(plan);
-        // A5 (container side): a delayed retry of a container DELETE carries the same
+        // Container side: a delayed retry of a container DELETE carries the same
         // ambiguity as the single-item case - it must not purge the very stubs the first
         // (just-finished) delete created. A FRESH vouched stub vetoes purge mode: the
         // batch is held (children kept, one honest skipped line explains why). The
@@ -4256,7 +4256,7 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
         return (archived, already, purged, skipped, failed, pending);
     }
 
-    /// <summary>A5 shared age gate: true when the child's registry stamp says its stub is
+    /// <summary>Shared age gate: true when the child's registry stamp says its stub is
     /// younger than StubOnDeleteFilter.MinStubAge (single source of truth - the filter
     /// verdicts use the same predicate). A missing entry is never young.</summary>
     private bool StubTooYoung(BaseItem child)
@@ -4281,7 +4281,7 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
         {
             IncludeItemTypes = new[] { BaseItemKind.Episode, BaseItemKind.Movie, BaseItemKind.Video, BaseItemKind.MusicVideo }
         };
-        // B1: AncestorIds is ALREADY recursive (v12.4 source-verified: the query matches
+        // AncestorIds is ALREADY recursive (v12.4: the query matches
         // e.Parents against the ancestor closure table at every depth; Recursive only
         // reshapes ParentId queries). Setting it here too keeps both branches consistent
         // and immune to a future semantics change - a no-op for this query shape.
@@ -4329,7 +4329,7 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
     /// metadata-path cleanup (data dir only, never the media tree) - and skips ALL
     /// media-file/directory deletion. For a container the cascade covers every
     /// descendant, so no explicit child loop is needed (and none is done).
-    /// The descendant safety check is centralized HERE, at ACTION time (audit A2-1):
+    /// The descendant safety check is centralized HERE, at ACTION time:
     /// a caller pre-check alone is a window, and the own-path probe is vacuous for a
     /// directory. Returns false (entry kept, honest) when the item's file is present
     /// (reappeared - never discard an entry whose media is back), when a descendant's
@@ -4339,7 +4339,7 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
         if (item == null) return false;
         try
         {
-            // A7: the own-path probe applies to VIDEO items only. For containers the
+            // The own-path probe applies to VIDEO items only. For containers the
             // path is a directory by definition - "the path is a folder" proves nothing
             // either way (and a directory now answers Uncertain), while the descendant
             // check below is the real media guard for containers.

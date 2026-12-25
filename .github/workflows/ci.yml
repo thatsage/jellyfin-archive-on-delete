@@ -3,7 +3,7 @@ name: regression suite
 # Runs the synthetic regression harness (tests/) against the OFFICIAL Jellyfin 12.4
 # NuGet assemblies - no Jellyfin installation or container needed on the runner.
 # ubuntu-latest additionally exercises the real POSIX filesystem: case-sensitive
-# paths (CP6) and non-root permission failures (CP7); windows-latest the ignore-case
+# paths and non-root permission failures; windows-latest the ignore-case
 # semantics. This is regression coverage, NOT full Docker integration testing (see
 # docs/DEVELOPER.md "Optional Docker smoke test" for the manual smoke procedure).
 on:

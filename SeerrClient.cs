@@ -23,7 +23,7 @@ public class SeerrClient
     public const int MediaUnknown = 1, MediaPending = 2, MediaProcessing = 3,
         MediaPartiallyAvailable = 4, MediaAvailable = 5, MediaBlocklisted = 6, MediaDeleted = 7;
 
-    // A6: never follow redirects - a 3xx would otherwise carry the request (and any
+    // never follow redirects - a 3xx would otherwise carry the request (and any
     // header) to an address the admin never typed, and the destination's body would be
     // treated as Seerr's.
     private static readonly HttpClient Http = new(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(10) };
@@ -117,7 +117,7 @@ public class SeerrClient
             return nums.Any(x => x.Number == season);
         });
 
-    /// <summary>A6: True for a usable Seerr URL: absolute http/https with NO embedded
+    /// <summary>True for a usable Seerr URL: absolute http/https with NO embedded
     /// credentials (userinfo). A config value or Moonfin hint that is not absolute,
     /// speaks another scheme, or carries user:pass@host is never sent anywhere - it is
     /// treated as unset so the next source (or the disabled state) takes over.</summary>
@@ -133,7 +133,7 @@ public class SeerrClient
     /// <summary>Resolve which Seerr URL to use: explicit config wins; otherwise a
     /// Moonfin/Moonbase hint (read in-memory only, never persisted, never credentials);
     /// otherwise null (caller may probe the Seerr default port). Both sources are
-    /// validated (A6: IsUsableSeerrUrl) - an unusable value is treated as unset.
+    /// validated (IsUsableSeerrUrl) - an unusable value is treated as unset.
     /// Pure - testable.</summary>
     public static string ResolveSeerrUrl(string cfgUrl, string moonfinHintUrl, bool moonfinSeerrEnabled)
     {
