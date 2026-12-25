@@ -2861,11 +2861,19 @@ public class StubService
     public static bool IsPersistPending(string message)
         => message != null && message.StartsWith(PersistPendingMarker, StringComparison.Ordinal);
 
+    /// <summary>A4: honest refusal message - a registry that could not be READ (transient
+    /// IO failure, nothing quarantined) must not be reported as corrupted: the operator's
+    /// fix is a restart/retry, not restoring registry.json.</summary>
+    private string RegistryBlockedMessage()
+        => _registry.LoadFailed && !_registry.CorruptionDetected
+            ? "Registry could not be read this run (file locked or volume offline) - entries unknown, operation refused; restart to retry"
+            : "Registry is corrupted and quarantined - restore registry.json";
+
     /// <summary>The transactional core shared by every entry point (API, delete
     /// filter, auto-stub): validate, journal, stage, swap, commit - in that order.</summary>
     public (bool ok, string message) StubItemCore(BaseItem item)
     {
-        if (_registry.DestructiveOpsBlocked) return (false, "Registry is corrupted and quarantined - restore registry.json before any archive operation");
+        if (_registry.DestructiveOpsBlocked) return (false, RegistryBlockedMessage() + " before any archive operation");
         // check the PERSISTENT lock live as well: an operator may have resolved it
         // (restored journal.json + Resolve) after this instance started
         if (_journalCorrupted || StubJournal.IsLockedOut(JournalPath())) return (false, "Journal is corrupted and quarantined - restore journal.json before any archive operation");
@@ -3045,7 +3053,7 @@ public class StubService
     }
     public (bool ok, string message) UnstubItem(string itemId, bool remonitor = true)
     {
-        if (_registry.DestructiveOpsBlocked) return (false, "Registry is corrupted and quarantined - restore registry.json first");
+        if (_registry.DestructiveOpsBlocked) return (false, RegistryBlockedMessage() + " first");
         var entry = _registry.FindByItem(itemId);
         if (entry == null) return (false, "Not archived");
         var removedNow = false;
@@ -3351,7 +3359,7 @@ public class StubService
         if (!Cfg.RestoreOnPlayback) return (false, "play-to-restore is disabled");
         var user = FindUser(userId);
         if (user == null) return (false, "session user not resolvable - nothing touched");
-        if (_registry.DestructiveOpsBlocked) return (false, "registry is corrupted and quarantined - nothing touched");
+        if (_registry.DestructiveOpsBlocked) return (false, RegistryBlockedMessage() + "; nothing touched");
         var entry = _registry.FindByItem(item.Id.ToString());
         if (entry == null) return (false, "not an archived title - untouched");
         // Native Jellyfin authorization: the same user-scoped item lookup the API layer
@@ -3688,7 +3696,7 @@ public class StubService
         // and the journal lockout is checked live at every mutation.
         if (_registry.DestructiveOpsBlocked)
         {
-            _log.LogWarning("Archive on Delete: registry corrupted and quarantined - reconciliation skipped until it is restored");
+            _log.LogWarning("Archive on Delete: {0} - reconciliation skipped", RegistryBlockedMessage());
             return;
         }
         var jf = JournalPath();
@@ -4069,7 +4077,7 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
 
     public (bool ok, string message) PurgeItem(string itemId)
     {
-        if (_registry.DestructiveOpsBlocked) return (false, "Registry is corrupted and quarantined - restore registry.json first");
+        if (_registry.DestructiveOpsBlocked) return (false, RegistryBlockedMessage() + " first");
         var entry = _registry.FindByItem(itemId);
         if (entry == null) return (false, "No registry entry for that item");
         if (entry.State != "stubbed") return (false, "Only archived (stubbed) titles can be purged (state: " + entry.State + ")");
