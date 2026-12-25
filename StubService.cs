@@ -686,7 +686,7 @@ public class StubService
     /// (restored/missing) so callers skip marker re-apply.</summary>
     private bool TryDetectRestore(BaseItem item, StubEntry entry)
     {
-        if (_registry.CorruptionDetected) return false;
+        if (_registry.DestructiveOpsBlocked) return false;
         var lk = StubRegistry.PathLock(entry.Path);
         if (!System.Threading.Monitor.TryEnter(lk)) return false; // an active op owns this path - defer
         try
@@ -889,7 +889,7 @@ public class StubService
     private bool TryFulfillFromItem(BaseItem item)
     {
         if (_fulfilDeletingItem) { _log.LogDebug("Archive on Delete: fulfilment re-entry suppressed - this thread is inside its own DeleteItem"); return false; }
-        if (_registry.CorruptionDetected) return false;
+        if (_registry.DestructiveOpsBlocked) return false;
         if (!(item is Video)) return false; // movies, episodes, home videos - never containers or other media
         // O(1) fast path (perf audit 2026-12-24): EVERY fulfilment candidate must carry
         // identity evidence (a non-empty IdentityLibraryRoot). A registry with none can
@@ -1716,7 +1716,13 @@ public class StubService
     private (string Url, string Source) ResolveSeerrUrl()
     {
         var cfg = (Cfg.SeerrUrl ?? "").Trim();
-        if (cfg.Length > 0) return (cfg, "config");
+        if (cfg.Length > 0)
+        {
+            // A6: an unusable configured URL (not absolute http(s), embedded credentials,
+            // other scheme) is ignored - it is never sent anywhere.
+            if (SeerrClient.IsUsableSeerrUrl(cfg)) return (cfg, "config");
+            _log.LogWarning("Archive on Delete: the configured Seerr URL is not a usable http(s) URL without embedded credentials - ignoring it");
+        }
         lock (_seerrLock)
         {
             if (_moonfinHint == null)
@@ -1732,8 +1738,10 @@ public class StubService
     }
 
     /// <summary>Client for live operations: config URL, then Moonfin hint, then a cached
-    /// (5 min) probe of the Seerr default port. null = not enabled/unresolvable, or no API
-    /// key configured (every operational path needs one - requests run AS that user).
+    /// (5 min) probe of the Seerr default port. null = not enabled/unresolvable, no API
+    /// key configured, or the URL was AUTO-DISCOVERED (A6: the configured key is only
+    /// ever sent to the admin-typed URL - an auto-discovered endpoint is a different
+    /// trust domain and would receive the key in the clear of its own logs).
     /// Probing is anonymous and never touches credentials.</summary>
     private SeerrClient SeerrClientForOps()
     {
@@ -1756,7 +1764,9 @@ public class StubService
             url = SeerrDefaultUrl;
             source = "default-port";
         }
-        var key = (Cfg.SeerrApiKey ?? "").Trim();
+        // A6: the key is only ever attached to the admin-TYPED URL. An auto-discovered
+        // endpoint (Moonfin hint, default-port probe) never receives it.
+        var key = source == "config" ? (Cfg.SeerrApiKey ?? "").Trim() : "";
         if (key.Length == 0) return null;
         return SeerrClientFactory != null ? SeerrClientFactory(url, key) : new SeerrClient(url, key);
     }
@@ -2141,14 +2151,25 @@ public class StubService
         foreach (var id in ids)
         {
             n++;
-            var c = GetItemById(id);
-            if (c == null)
+            try
             {
-                skipped++;
-                DiagnosticsLog.Record("selfheal-parent-missing", "Self-heal: container #" + n + " parent lookup failed - skipped");
-                continue;
+                var c = GetItemById(id);
+                if (c == null)
+                {
+                    skipped++;
+                    DiagnosticsLog.Record("selfheal-parent-missing", "Self-heal: container #" + n + " parent lookup failed - skipped");
+                    continue;
+                }
+                if (RecomputeContainer(c)) marked++;
             }
-            if (RecomputeContainer(c)) marked++;
+            catch (Exception ex)
+            {
+                // A10: one bad container must not kill the whole pass (mirrors the
+                // RepairIndicators per-item guard).
+                skipped++;
+                _log.LogWarning(ex, "Archive on Delete: self-heal skipped container #{N} - continuing with the rest", n);
+                DiagnosticsLog.Record("selfheal-item-error", "Self-heal: container #" + n + " error - skipped");
+            }
         }
         DiagnosticsLog.Record("selfheal-summary", "Startup self-heal - " + checkedCount + " containers checked, " + marked + " marked, " + skipped + " skipped");
     }
@@ -2456,10 +2477,22 @@ public class StubService
                 var nid = NormLibId(vf.ItemId);
                 if (excluded.Contains(nid))
                 {
+                    var gotExcl = false;
                     foreach (var loc in vf.Locations ?? Array.Empty<string>()) // remember excluded roots: they win over any covered parent
                     {
                         var x = NormalizePath(loc);
-                        if (x.Length > 0 && !exclRoots.Contains(x)) exclRoots.Add(x);
+                        if (x.Length > 0 && !exclRoots.Contains(x)) { exclRoots.Add(x); gotExcl = true; }
+                    }
+                    if (!gotExcl)
+                    {
+                        // A9: mirror the covered-library fallback - an excluded library
+                        // without Locations resolves through the folder itself; if that
+                        // fails too, the exclusion boundary is UNCONFIRMED (fail closed):
+                        // items under it could otherwise be treated as in-scope.
+                        var folder = _library.GetItemById<Folder>(vfg);
+                        var p = folder == null ? "" : NormalizePath(folder.Path ?? "");
+                        if (p.Length > 0) { if (!exclRoots.Contains(p)) exclRoots.Add(p); }
+                        else { allResolved = false; _log.LogWarning("Archive on Delete: excluded library {0} could not be resolved - scope unresolved", vf.Name ?? nid); }
                     }
                     continue;
                 }
@@ -2832,7 +2865,7 @@ public class StubService
     /// filter, auto-stub): validate, journal, stage, swap, commit - in that order.</summary>
     public (bool ok, string message) StubItemCore(BaseItem item)
     {
-        if (_registry.CorruptionDetected) return (false, "Registry is corrupted and quarantined - restore registry.json before any archive operation");
+        if (_registry.DestructiveOpsBlocked) return (false, "Registry is corrupted and quarantined - restore registry.json before any archive operation");
         // check the PERSISTENT lock live as well: an operator may have resolved it
         // (restored journal.json + Resolve) after this instance started
         if (_journalCorrupted || StubJournal.IsLockedOut(JournalPath())) return (false, "Journal is corrupted and quarantined - restore journal.json before any archive operation");
@@ -3012,7 +3045,7 @@ public class StubService
     }
     public (bool ok, string message) UnstubItem(string itemId, bool remonitor = true)
     {
-        if (_registry.CorruptionDetected) return (false, "Registry is corrupted and quarantined - restore registry.json first");
+        if (_registry.DestructiveOpsBlocked) return (false, "Registry is corrupted and quarantined - restore registry.json first");
         var entry = _registry.FindByItem(itemId);
         if (entry == null) return (false, "Not archived");
         var removedNow = false;
@@ -3318,7 +3351,7 @@ public class StubService
         if (!Cfg.RestoreOnPlayback) return (false, "play-to-restore is disabled");
         var user = FindUser(userId);
         if (user == null) return (false, "session user not resolvable - nothing touched");
-        if (_registry.CorruptionDetected) return (false, "registry is corrupted and quarantined - nothing touched");
+        if (_registry.DestructiveOpsBlocked) return (false, "registry is corrupted and quarantined - nothing touched");
         var entry = _registry.FindByItem(item.Id.ToString());
         if (entry == null) return (false, "not an archived title - untouched");
         // Native Jellyfin authorization: the same user-scoped item lookup the API layer
@@ -3653,7 +3686,7 @@ public class StubService
         // evidence). Reconciliation is meaningless without registry state - wait for
         // the operator. Archive/purge/unstub refuse on CorruptionDetected themselves,
         // and the journal lockout is checked live at every mutation.
-        if (_registry.CorruptionDetected)
+        if (_registry.DestructiveOpsBlocked)
         {
             _log.LogWarning("Archive on Delete: registry corrupted and quarantined - reconciliation skipped until it is restored");
             return;
@@ -3914,6 +3947,12 @@ public class StubService
                 // a restoration.
             }
             }
+            catch (Exception ex)
+            {
+                // A10: one bad entry must not kill the whole reconciliation pass
+                // (mirrors the RepairIndicators per-item guard).
+                _log.LogWarning(ex, "Archive on Delete: reconciliation skipped an entry ({ItemId}) - continuing with the rest", e.ItemId);
+            }
             finally { System.Threading.Monitor.Exit(lk); }
         }
 
@@ -4030,7 +4069,7 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
 
     public (bool ok, string message) PurgeItem(string itemId)
     {
-        if (_registry.CorruptionDetected) return (false, "Registry is corrupted and quarantined - restore registry.json first");
+        if (_registry.DestructiveOpsBlocked) return (false, "Registry is corrupted and quarantined - restore registry.json first");
         var entry = _registry.FindByItem(itemId);
         if (entry == null) return (false, "No registry entry for that item");
         if (entry.State != "stubbed") return (false, "Only archived (stubbed) titles can be purged (state: " + entry.State + ")");
@@ -4180,7 +4219,11 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
         {
             IncludeItemTypes = new[] { BaseItemKind.Episode, BaseItemKind.Movie, BaseItemKind.Video, BaseItemKind.MusicVideo }
         };
-        if (container is Series) query.AncestorIds = new[] { container.Id };
+        // B1: AncestorIds is ALREADY recursive (v12.4 source-verified: the query matches
+        // e.Parents against the ancestor closure table at every depth; Recursive only
+        // reshapes ParentId queries). Setting it here too keeps both branches consistent
+        // and immune to a future semantics change - a no-op for this query shape.
+        if (container is Series) { query.AncestorIds = new[] { container.Id }; query.Recursive = true; }
         else { query.ParentId = container.Id; query.Recursive = true; } // nested media must not be missed
         return _library.GetItemList(query) ?? new List<BaseItem>();
     }
@@ -4234,7 +4277,11 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
         if (item == null) return false;
         try
         {
-            if (!string.IsNullOrEmpty(item.Path))
+            // A7: the own-path probe applies to VIDEO items only. For containers the
+            // path is a directory by definition - "the path is a folder" proves nothing
+            // either way (and a directory now answers Uncertain), while the descendant
+            // check below is the real media guard for containers.
+            if (!string.IsNullOrEmpty(item.Path) && !IsContainerLike(item))
             {
                 var fs = ArchiveFileProbe.Probe(item.Path);
                 // Only a CONFIRMED absence allows entry removal; uncertain storage fails

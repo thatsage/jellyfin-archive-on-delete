@@ -70,6 +70,7 @@ public class ResidueIgnoreRule : IResolverIgnoreRule
     private volatile HashSet<string> _candidates = new(PathComparer);
     private long _indexedVersion = long.MinValue;
     private long _nextRootRecheckMs; // deadline (ClockMs) for the next root re-enumeration; 0 = due immediately
+    private long _failedVersion = long.MinValue; // A8: version whose last build attempt FAILED (throttles doomed retries; Volatile-accessed)
     private readonly object _rebuildLock = new();
 
     /// <summary>Test/inspection seam: monotonic milliseconds (default: system tick clock).</summary>
@@ -110,11 +111,16 @@ public class ResidueIgnoreRule : IResolverIgnoreRule
         var version = _registry.Version;
         // Hot path: one version probe + one clock read. Root enumeration (disk work)
         // and any rebuild happen only when the registry changed OR the recheck window
-        // elapsed - never per scanned directory.
-        if (Volatile.Read(ref _indexedVersion) == version && !RootRecheckDue()) return;
+        // elapsed - never per scanned directory. A FAILED build counts as "handled" for
+        // its version too (A8): the retry is throttled to the next window instead of
+        // re-running for every scanned directory.
+        if ((Volatile.Read(ref _indexedVersion) == version || Volatile.Read(ref _failedVersion) == version) && !RootRecheckDue()) return;
         lock (_rebuildLock)
         {
             version = _registry.Version;
+            // Re-check under the lock BEFORE any disk work: another thread may have
+            // completed (or failed) the very build this thread came to do.
+            if ((Volatile.Read(ref _indexedVersion) == version || Volatile.Read(ref _failedVersion) == version) && !RootRecheckDue()) return;
             var roots = LibraryRoots();
             if (roots == null)
             {
@@ -123,8 +129,16 @@ public class ResidueIgnoreRule : IResolverIgnoreRule
                 Volatile.Write(ref _nextRootRecheckMs, ClockMs() + RootRecheckIntervalMs);
                 return;
             }
-            if (Volatile.Read(ref _indexedVersion) == version && !RootRecheckDue()) return;
-            if (!TryBuildCandidateSet(roots, out var set)) return; // build failed: retry next call, keep previous set
+            if (!TryBuildCandidateSet(roots, out var set))
+            {
+                // A8: build failed - stamp the failed version AND back the retry off to the
+                // next window. Without the stamp, every subsequent scanned directory would
+                // re-run the doomed build (registry copy + ancestor walk) until it sticks.
+                Volatile.Write(ref _failedVersion, version);
+                Volatile.Write(ref _nextRootRecheckMs, ClockMs() + RootRecheckIntervalMs);
+                return;
+            }
+            Volatile.Write(ref _failedVersion, long.MinValue);
             _candidates = set;
             Volatile.Write(ref _indexedVersion, version);
             Volatile.Write(ref _nextRootRecheckMs, ClockMs() + RootRecheckIntervalMs);
