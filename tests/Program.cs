@@ -10239,6 +10239,13 @@ Test("A11/A13/B3/B14 pins: config escaping, CI triggers+timeouts, POSIX paths, m
 {
     string html = FindConfigPage();
     Check("A11 aodEsc escapes single quotes", html != null && html.Contains(".replace(/'/g, '&#39;')"));
+    // A11 (review hardening): entity escaping alone cannot protect an onclick string
+    // literal - the HTML parser decodes &#39; back to a quote before the handler is
+    // compiled - so row actions must carry data attributes + one delegated listener.
+    Check("A11 row actions use data attributes + delegation (no inline JS interpolation)",
+        html != null && !html.Contains("onclick=\"aodAct(")
+        && html.Contains("data-aod-act=\"ArchiveOnDelete/") && html.Contains("data-item-id=\"' + id + '\"")
+        && html.Contains("closest('[data-aod-act]')") && html.Contains("getAttribute('data-item-id')"));
     string repoFile(string rel)
     {
         var d = AppContext.BaseDirectory;
@@ -10276,6 +10283,73 @@ Test("B1 the Series child query carries Recursive (consistency with the Ancestor
     env.Svc.HasRestoredDescendant(s);
     Check("B1 Series query uses AncestorIds + Recursive", captured != null && captured.Recursive && captured.AncestorIds != null && captured.AncestorIds.Length == 1 && captured.AncestorIds[0] == s.Id,
         "recursive=" + captured?.Recursive + " anc=" + (captured?.AncestorIds == null ? "null" : captured.AncestorIds.Length.ToString()));
+});
+
+Test("A10 one bad entry never kills a pass: Reconcile (probe throws) + SelfHeal (container lookup throws)", () =>
+{
+    // Reconcile branch 2: a throwing probe on ONE entry must skip just that entry.
+    var data = Path.Combine(tmpRoot, "a10-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var reg = new StubRegistry(data);
+    var badPath = Path.Combine(data, "bad.mkv");
+    var goodPath = BigFile(Path.Combine(data, "good.mkv"), 200000); // a definitely-real file
+    PutEntry(reg, Guid.NewGuid().ToString(), badPath, "missing", "op-bad");
+    var goodId = Guid.NewGuid().ToString();
+    PutEntry(reg, goodId, goodPath, "missing", "op-good");
+    var env = MakeEnv(data: data, reg: reg);
+    var prevSeam = ArchiveFileProbe.TestSeam;
+    try
+    {
+        ArchiveFileProbe.TestSeam = p => p == badPath ? throw new IOException("probe boom") : ArchiveFileProbe.ProbeReal(p);
+        env.Svc.Reconcile(); // must not throw
+        Check("A10 good entry still reconciled to restored", EntryState(reg, goodPath) == "restored", EntryState(reg, goodPath) ?? "null");
+        Check("A10 bad entry untouched (still missing)", EntryState(reg, badPath) == "missing", EntryState(reg, badPath) ?? "null");
+    }
+    finally { ArchiveFileProbe.TestSeam = prevSeam; }
+
+    // SelfHealContainers: a throwing GetItemById on ONE container must not stop the pass.
+    var data2 = Path.Combine(tmpRoot, "a10b-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data2);
+    var reg2 = new StubRegistry(data2);
+    var s1 = Guid.NewGuid(); var s2 = Guid.NewGuid();
+    var ep1 = new FakeEpisode { Id = Guid.NewGuid(), SeriesId = s1 };
+    var ep2 = new FakeEpisode { Id = Guid.NewGuid(), SeriesId = s2 };
+    PutEntry(reg2, ep1.Id.ToString(), Path.Combine(data2, "e1.mkv"), "stubbed", "op1");
+    PutEntry(reg2, ep2.Id.ToString(), Path.Combine(data2, "e2.mkv"), "stubbed", "op2");
+    var queried = new List<string>();
+    var env2 = MakeEnv(data: data2, reg: reg2, libOverride: (m, a) =>
+    {
+        if (m.Name != "GetItemById" || a.Length == 0 || a[0] is not Guid g) return null;
+        queried.Add(g.ToString());
+        if (g == s1) throw new IOException("container boom");
+        return g == ep1.Id ? ep1 : g == ep2.Id ? ep2 : g == s2 ? new FakeSeries { Id = s2, Name = "Show2" } : null;
+    });
+    _ = env2.Svc; // ctor ran Reconcile + SelfHeal
+    Check("A10 self-heal queried BOTH containers despite the first throwing",
+        queried.Contains(s1.ToString()) && queried.Contains(s2.ToString()),
+        "queried=" + string.Join(",", queried.Select(x => x.Substring(0, 8))));
+});
+
+Test("A8 failed candidate-build version is throttled (text pin: RR9 pins the shared window backoff)", () =>
+{
+    // The failed-build catch in TryBuildCandidateSet is defensive: on .NET 10 no data
+    // reachable through the registry makes Path.GetDirectoryName/Normalize throw (probe
+    // verified: embedded nulls do not throw), so there is no honest way to drive it
+    // without a new production seam. RR9 already pins the mechanism A8 reuses (failed
+    // attempt backs the retry off to the next window, no registry mutation). This pin
+    // keeps the _failedVersion hot-path + under-lock checks from being silently removed.
+    string src = null;
+    var d = AppContext.BaseDirectory;
+    for (int i = 0; i < 8 && d != null; i++)
+    {
+        var c = Path.Combine(d, "ResidueIgnoreRule.cs");
+        if (File.Exists(c)) { src = File.ReadAllText(c); break; }
+        d = Path.GetDirectoryName(d);
+    }
+    Check("A8 source found", src != null);
+    Check("A8 failed-version stamp honored on the hot path AND under the lock",
+        src != null && System.Text.RegularExpressions.Regex.Matches(src, @"Volatile\.Read\(ref _failedVersion\) == version").Count == 2
+        && src.Contains("Volatile.Write(ref _failedVersion, version)"));
 });
 
 Console.WriteLine($"=== {pass} passed, {fail} failed ===");
