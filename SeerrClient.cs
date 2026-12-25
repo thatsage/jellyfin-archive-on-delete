@@ -23,7 +23,10 @@ public class SeerrClient
     public const int MediaUnknown = 1, MediaPending = 2, MediaProcessing = 3,
         MediaPartiallyAvailable = 4, MediaAvailable = 5, MediaBlocklisted = 6, MediaDeleted = 7;
 
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(10) };
+    // A6: never follow redirects - a 3xx would otherwise carry the request (and any
+    // header) to an address the admin never typed, and the destination's body would be
+    // treated as Seerr's.
+    private static readonly HttpClient Http = new(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(10) };
 
     /// <summary>Test seam: swap the HTTP transport (null = the real client).</summary>
     public Func<HttpRequestMessage, HttpResponseMessage> Sender;
@@ -114,17 +117,32 @@ public class SeerrClient
             return nums.Any(x => x.Number == season);
         });
 
+    /// <summary>A6: True for a usable Seerr URL: absolute http/https with NO embedded
+    /// credentials (userinfo). A config value or Moonfin hint that is not absolute,
+    /// speaks another scheme, or carries user:pass@host is never sent anywhere - it is
+    /// treated as unset so the next source (or the disabled state) takes over.</summary>
+    public static bool IsUsableSeerrUrl(string url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return false;
+        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var u)) return false;
+        if (!string.Equals(u.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(u.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) return false;
+        return string.IsNullOrEmpty(u.UserInfo);
+    }
+
     /// <summary>Resolve which Seerr URL to use: explicit config wins; otherwise a
     /// Moonfin/Moonbase hint (read in-memory only, never persisted, never credentials);
-    /// otherwise null (caller may probe the Seerr default port). Pure - testable.</summary>
+    /// otherwise null (caller may probe the Seerr default port). Both sources are
+    /// validated (A6: IsUsableSeerrUrl) - an unusable value is treated as unset.
+    /// Pure - testable.</summary>
     public static string ResolveSeerrUrl(string cfgUrl, string moonfinHintUrl, bool moonfinSeerrEnabled)
     {
         var cfg = (cfgUrl ?? "").Trim();
-        if (cfg.Length > 0) return cfg;
+        if (IsUsableSeerrUrl(cfg)) return cfg;
         if (moonfinSeerrEnabled)
         {
             var hint = (moonfinHintUrl ?? "").Trim();
-            if (hint.Length > 0) return hint;
+            if (IsUsableSeerrUrl(hint)) return hint;
         }
         return null;
     }
