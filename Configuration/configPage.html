@@ -200,7 +200,9 @@
                 return h;
             }
             function aodEsc(s) {
-                return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+                // A11: single quotes escaped too - values flow into single-quoted JS
+                // string literals inside onclick attributes (dashboard row actions).
+                return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
             }
             // This plugin's own fixed GUID (Plugin.Id - unchanged since before the rename).
             // The page is only ever served BY this plugin, so the id is known up front:

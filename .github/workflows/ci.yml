@@ -8,14 +8,15 @@ name: regression suite
 # docs/DEVELOPER.md "Optional Docker smoke test" for the manual smoke procedure).
 on:
   push:
-    branches: [main]
+    branches: [main, test]
   pull_request:
-    branches: [main]
+    branches: [main, test]
   workflow_dispatch:
 
 jobs:
   package:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -26,7 +27,7 @@ jobs:
         run: |
           ./build.ps1 -Package
           Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $zip = Get-ChildItem dist\*.zip | Select-Object -First 1
+          $zip = Get-ChildItem dist/*.zip | Select-Object -First 1
           $names = ([System.IO.Compression.ZipFile]::OpenRead($zip.FullName)).Entries | ForEach-Object { $_.FullName }
           foreach ($n in @('Jellyfin.Plugin.ArchiveOnDelete.dll', 'meta.json', 'LICENSE', 'licenses/GPL-3.0.txt'))
           {
@@ -39,6 +40,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
