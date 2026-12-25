@@ -10255,8 +10255,13 @@ Test("journal Resolve reports failure when the lockout marker cannot be removed 
     }
     void RunChmod(string path, string mode)
     {
-        using var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("chmod", mode + " '" + path + "'") { RedirectStandardError = true });
+        var psi = new System.Diagnostics.ProcessStartInfo("chmod") { RedirectStandardError = true };
+        psi.ArgumentList.Add(mode);
+        psi.ArgumentList.Add(path);
+        using var p = System.Diagnostics.Process.Start(psi);
+        var err = p.StandardError.ReadToEnd();
         p.WaitForExit();
+        if (p.ExitCode != 0) throw new InvalidOperationException("chmod " + mode + " " + path + " failed: " + err);
     }
 });
 
