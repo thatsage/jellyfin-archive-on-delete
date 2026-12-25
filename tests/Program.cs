@@ -1350,7 +1350,7 @@ Test("M17 archive indicators SURVIVE a library refresh (ItemUpdated re-applies; 
         if (m.Name == "GetItemById") return a[0] is Guid g && g == item.Id ? item : null;
         return null;
     };
-    var env = MakeEnv(item: item, data: data, reg: reg, libOverride: libCap);
+    var env = MakeEnv(item: item, data: data, reg: reg, cfg: c => c.RestoreOnPlayback = true, libOverride: libCap);
     Check("M17 archived", env.Svc.StubItemCore(item).ok);
     Check("M17 tag applied once", item.Tags.Count(t => t == StubService.ArchiveTag) == 1, string.Join(",", item.Tags));
     // a metadata re-scrape overwrites everything the plugin stamped
@@ -1387,7 +1387,7 @@ Test("M18 description notice is the fixed wording; the OLD wording is never dupl
     var pthG = BigFile(Path.Combine(dataG, "T.mkv"), 400000);
     var itemG = MovieFile(pthG);
     itemG.Overview = StubService.OverviewNotice + StubService.LegacyPlayRestoreNotice + "user text";
-    var envG = MakeEnv(item: itemG, data: dataG);
+    var envG = MakeEnv(item: itemG, data: dataG, cfg: c => c.RestoreOnPlayback = true);
     Check("M18g marker pass upgrades the legacy sentence, user text intact", envG.Svc.StubItemCore(itemG).ok && itemG.Overview == StubService.OverviewNotice + StubService.PlayRestoreNotice + "\n\nuser text", itemG.Overview);
     envG.Svc.UnstubItem(itemG.Id.ToString(), false);
     File.WriteAllBytes(pthG, new byte[400000]); // real file back
@@ -1399,7 +1399,7 @@ Test("M18 description notice is the fixed wording; the OLD wording is never dupl
     var pthH = BigFile(Path.Combine(dataH, "T.mkv"), 400000);
     var itemH = MovieFile(pthH);
     itemH.Overview = "\n\ndouble-start text";
-    var envH = MakeEnv(item: itemH, data: dataH);
+    var envH = MakeEnv(item: itemH, data: dataH, cfg: c => c.RestoreOnPlayback = true);
     Check("M18h archived", envH.Svc.StubItemCore(itemH).ok);
     Check("M18h user's leading blank line kept under our break", itemH.Overview == StubService.OverviewNotice + StubService.PlayRestoreNotice + "\n\n\n\ndouble-start text", itemH.Overview);
     envH.Svc.UnstubItem(itemH.Id.ToString(), false);
@@ -1411,7 +1411,7 @@ Test("M18 description notice is the fixed wording; the OLD wording is never dupl
     var pthI = BigFile(Path.Combine(dataI, "T.mkv"), 400000);
     var itemI = MovieFile(pthI);
     itemI.Overview = StubService.OverviewNotice + StubService.LegacyPlayRestoreNotice + "\n\ndouble-start text";
-    var envI = MakeEnv(item: itemI, data: dataI);
+    var envI = MakeEnv(item: itemI, data: dataI, cfg: c => c.RestoreOnPlayback = true);
     Check("M18i archived", envI.Svc.StubItemCore(itemI).ok);
     envI.Svc.ResweepRestoreSentences();
     Check("M18i resweep keeps the user's leading blank line (legacy had no break)", itemI.Overview == StubService.OverviewNotice + StubService.PlayRestoreNotice + "\n\n\n\ndouble-start text", itemI.Overview);
@@ -1426,11 +1426,11 @@ Test("M19 a restart re-applies indicators a refresh wiped while the server was n
     var pth = BigFile(Path.Combine(data, "T.mkv"), 400000);
     var item = MovieFile(pth);
     var reg = new StubRegistry(data);
-    var env = MakeEnv(item: item, data: data, reg: reg);
+    var env = MakeEnv(item: item, data: data, reg: reg, cfg: c => c.RestoreOnPlayback = true);
     Check("M19 archived", env.Svc.StubItemCore(item).ok);
     // a refresh overwrote the indicators; the stub file itself is untouched
     item.Name = "Rescraped"; item.Overview = "Fresh provider text"; item.Tags = Array.Empty<string>();
-    var env2 = MakeEnv(item: item, data: data, reg: reg); // constructor Reconcile = the restart pass
+    var env2 = MakeEnv(item: item, data: data, reg: reg, cfg: c => c.RestoreOnPlayback = true); // constructor Reconcile = the restart pass
     Check("M19 indicators back after restart", item.Name == "Rescraped [Archived]" && item.Overview.StartsWith(StubService.OverviewNotice) && item.Tags.Contains(StubService.ArchiveTag), item.Name + " / " + string.Join(",", item.Tags));
     Check("M19 provider text kept under the notice, paragraph break included", item.Overview == StubService.OverviewNotice + StubService.PlayRestoreNotice + "\n\nFresh provider text", item.Overview);
 });
@@ -1590,13 +1590,13 @@ Test("M24 the restore sentence is FIXED self-qualifying text - provider config n
     // (a) no provider at all -> the SAME fixed sentence (self-qualifying; M17/M19/PR18 pin it end to end)
     var dataA = Path.Combine(tmpRoot, "m24a-" + Guid.NewGuid().ToString("N"));
     var itemA = MovieFile(BigFile(Path.Combine(dataA, "T.mkv"), 400000));
-    var envA = MakeEnv(item: itemA, data: dataA); // default cfg: RestoreOnPlayback = true
+    var envA = MakeEnv(item: itemA, data: dataA, cfg: c => c.RestoreOnPlayback = true); // explicit: the notice only renders when the feature is on
     Check("M24a archived", envA.Svc.StubItemCore(itemA).ok);
     Check("M24a no provider -> same fixed sentence", itemA.Overview == want, itemA.Overview.Substring(0, Math.Min(90, itemA.Overview.Length)));
     // (b) Radarr link resolved at archive time -> the promise
     var dataB = Path.Combine(tmpRoot, "m24b-" + Guid.NewGuid().ToString("N"));
     var itemB = MovieFile(BigFile(Path.Combine(dataB, "T", "T.mkv"), 400000));
-    var envB = MakeEnv(item: itemB, data: dataB, cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; });
+    var envB = MakeEnv(item: itemB, data: dataB, cfg: c => { c.RadarrUrl = "http://radarr.test"; c.RadarrApiKey = "k"; c.RestoreOnPlayback = true; });
     envB.Svc.Sender = req =>
     {
         var m = req.Method.ToString(); var q = req.RequestUri.PathAndQuery;
@@ -1615,7 +1615,7 @@ Test("M24 the restore sentence is FIXED self-qualifying text - provider config n
     var regC = new StubRegistry(dataC);
     PutEntry(regC, itemC.Id.ToString(), pthC, "stubbed", "op-m24c");
     regC.Mutate(itemC.Id.ToString(), x => x.SeerrTmdbId = "321");
-    var envC = MakeEnv(item: itemC, data: dataC, reg: regC, cfg: c => { c.SeerrEnabled = true; c.SeerrUrl = "http://seerr.test"; c.SeerrApiKey = "sk"; });
+    var envC = MakeEnv(item: itemC, data: dataC, reg: regC, cfg: c => { c.SeerrEnabled = true; c.SeerrUrl = "http://seerr.test"; c.SeerrApiKey = "sk"; c.RestoreOnPlayback = true; });
     Check("M24c Seerr fallback -> identical sentence", itemC.Overview == want, itemC.Overview);
     // (d) setting off -> no sentence either way
     var dataD = Path.Combine(tmpRoot, "m24d-" + Guid.NewGuid().ToString("N"));
@@ -1627,7 +1627,7 @@ Test("M24 the restore sentence is FIXED self-qualifying text - provider config n
     var dataE = Path.Combine(tmpRoot, "m24e-" + Guid.NewGuid().ToString("N"));
     var itemE = MovieFile(BigFile(Path.Combine(dataE, "T.mkv"), 400000));
     itemE.ProviderIds[MediaBrowser.Model.Entities.MetadataProvider.Tmdb.ToString()] = "321";
-    var envE = MakeEnv(item: itemE, data: dataE, cfg: c => { c.SeerrEnabled = true; c.SeerrUrl = "http://seerr.test"; c.SeerrApiKey = "sk"; });
+    var envE = MakeEnv(item: itemE, data: dataE, cfg: c => { c.SeerrEnabled = true; c.SeerrUrl = "http://seerr.test"; c.SeerrApiKey = "sk"; c.RestoreOnPlayback = true; });
     Check("M24e archived", envE.Svc.StubItemCore(itemE).ok);
     Check("M24e Seerr-only (live identity) -> identical sentence", itemE.Overview == want, itemE.Overview.Substring(0, Math.Min(90, itemE.Overview.Length)));
     // (f) the original description is kept verbatim under the notice (paragraph break)
@@ -1636,7 +1636,7 @@ Test("M24 the restore sentence is FIXED self-qualifying text - provider config n
     var pthF = BigFile(Path.Combine(dataF, "T.mkv"), 400000);
     var itemF = MovieFile(pthF);
     itemF.Overview = "Original description";
-    var envF = MakeEnv(item: itemF, data: dataF);
+    var envF = MakeEnv(item: itemF, data: dataF, cfg: c => c.RestoreOnPlayback = true);
     Check("M24f archived", envF.Svc.StubItemCore(itemF).ok);
     Check("M24f description kept verbatim under a paragraph break", itemF.Overview == want + "\n\nOriginal description", itemF.Overview.Substring(0, Math.Min(90, itemF.Overview.Length)));
     envF.Svc.UnstubItem(itemF.Id.ToString(), false);
@@ -2180,9 +2180,9 @@ void FireAll(List<EventHandler<PlaybackStartEventArgs>> handlers, PlaybackStartE
     foreach (var h in handlers) h(null, ev);
 }
 
-Test("PR1 play-to-restore ON by default; explicit off keeps playback inert", () =>
+Test("PR1 play-to-restore OFF by default (opt-in); explicit off keeps playback inert", () =>
 {
-    Check("PR1 setting defaults to on", new PluginConfiguration().RestoreOnPlayback);
+    Check("PR1 setting defaults to off (opt-in feature)", !new PluginConfiguration().RestoreOnPlayback);
     var data = Path.Combine(tmpRoot, "pr1-" + Guid.NewGuid().ToString("N"));
     var pth = BigFile(Path.Combine(data, "T", "T.mkv"), 400000);
     var item = MovieFile(pth);
@@ -2739,10 +2739,10 @@ Test("PR19 cold start: PlaybackStart subscribed at host startup - no dashboard/A
 
 // ================= plug-and-play defaults =================
 
-Test("PR20 fresh-install defaults: restoration automation on, scope and auto-archival deliberate", () =>
+Test("PR20 fresh-install defaults: targeted searches on, play-to-restore opt-in, scope and auto-archival deliberate", () =>
 {
     var d = new PluginConfiguration();
-    Check("PR20 play-to-restore on", d.RestoreOnPlayback);
+    Check("PR20 play-to-restore OFF by default (opt-in: destructive-adjacent, any user can trigger)", !d.RestoreOnPlayback);
     Check("PR20 targeted searches on", d.TriggerSearchOnUnstub && d.TriggerSearchOnReacquire);
     Check("PR20 unmonitor/remonitor on", d.UnmonitorOnStub && d.RemonitorOnUnstub);
     Check("PR20 archive-on-delete on", d.StubOnDelete);
@@ -2769,7 +2769,12 @@ Test("PR21 upgrade keeps saved administrator preferences; missing keys take the 
         "  <MarkerTemplate>T</MarkerTemplate>\n</PluginConfiguration>";
     var c1 = (PluginConfiguration)ser.Deserialize(new System.IO.StringReader(old));
     Check("PR21 saved false kept (no silent re-enable)", !c1.TriggerSearchOnReacquire);
-    Check("PR21 keys absent back then get new defaults", c1.RestoreOnPlayback && c1.TriggerSearchOnUnstub);
+    Check("PR21 keys absent back then get the new defaults (play-to-restore now off)", !c1.RestoreOnPlayback && c1.TriggerSearchOnUnstub);
+    // a config that SAVED true keeps true across the flip (existing configs keep their setting)
+    var on = old.Replace("<TriggerSearchOnReacquire>false</TriggerSearchOnReacquire>",
+        "<TriggerSearchOnReacquire>false</TriggerSearchOnReacquire>\n  <RestoreOnPlayback>true</RestoreOnPlayback>");
+    var c3 = (PluginConfiguration)ser.Deserialize(new System.IO.StringReader(on));
+    Check("PR21 explicit true kept (upgrade does not flip a saved setting)", c3.RestoreOnPlayback);
     Check("PR21 saved values kept", c1.RadarrUrl == "http://radarr.local:7878" && c1.AutoStubDaysOld == 7 && c1.UnmonitorOnStub && c1.RemonitorOnUnstub && c1.StubSizeBytes == 3000);
     Check("PR21 saved watched gate kept", c1.RequireWatched);
     // an admin who deliberately turned play-to-restore off keeps it off
@@ -2785,7 +2790,7 @@ Test("PR22 config page: provider connection is a first-class, plainly explained 
     html ??= "";
     Check("PR22 play-to-restore checkbox wording kept", html.Contains("Request restoration when playing archived videos"));
     Check("PR22 provider section promoted (not buried)", html.Contains("Connect your provider") && !html.Contains("Restoration integration (optional)"));
-    Check("PR22 states the defaults", html.Contains("on by default"));
+    Check("PR22 states the defaults (play-to-restore opt-in + multi-user caveat)", html.Contains("off by default - opt in") && html.Contains("ANY user who can play"));
     Check("PR22 API key guidance", html.Contains("Settings") && html.Contains("General") && html.Contains("API key"));
     Check("PR22 unmanaged explained", html.Contains("unmanaged"));
 });
@@ -6586,7 +6591,10 @@ Test("AC5 restore sentence is flag-only: fixed text regardless of provider confi
         reg.Save();
         if (seed != null) reg.Mutate(it.Id.ToString(), seed); // FindByItem hands out a SHALLOW COPY - seed through Mutate
         EventHandler<ItemChangeEventArgs> captured = null;
-        var env = MakeEnv(item: it, data: data, reg: reg, cfg: cfg, libOverride: (m, a) =>
+        var env = MakeEnv(item: it, data: data, reg: reg,
+            // the sentence tests the FLAG mechanism: default it on BEFORE the caller's
+            // cfg so an explicit false (the AC5 off-case) still wins
+            cfg: c => { c.RestoreOnPlayback = true; cfg?.Invoke(c); }, libOverride: (m, a) =>
         {
             if (m.Name == "add_ItemUpdated") { captured = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }
             if (m.Name == "GetVirtualFolders") return VFs(data);
@@ -6917,7 +6925,7 @@ Test("SW9c restore sentence follows the play-to-restore flag only (both directio
     EventHandler<ItemChangeEventArgs> captured = null;
     PluginConfiguration cfgObj = null;
     var env = MakeEnv(item: it, data: data, reg: reg,
-        cfg: c => { cfgObj = c; c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; c.SeerrEnabled = false; c.SeerrUrl = "http://seerr.test"; c.SeerrApiKey = "sk"; },
+        cfg: c => { cfgObj = c; c.RestoreOnPlayback = true; c.SonarrUrl = "http://sonarr.test"; c.SonarrApiKey = "k"; c.SeerrEnabled = false; c.SeerrUrl = "http://seerr.test"; c.SeerrApiKey = "sk"; },
         libOverride: (m, a) =>
         {
             if (m.Name == "add_ItemUpdated") { captured = (EventHandler<ItemChangeEventArgs>)a[0]; return null; }

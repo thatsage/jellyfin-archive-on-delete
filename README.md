@@ -22,7 +22,7 @@ Works with standard Jellyfin clients. No additional software required.
 | --- | --- |
 | Delete | Archive the title and free disk space |
 | Delete again | Remove the archived entry |
-| Press Play | Request restoration through an optional integration |
+| Press Play | Request restoration through an optional integration (off by default) |
 | Restore the original file | Automatically remove archive indicators |
 
 Entire seasons, series and multiple selections are supported.
@@ -55,7 +55,10 @@ then restart Jellyfin.
 - **Manually** — replace the placeholder with the real file at its original path and
   filename. Jellyfin's next library scan detects the restoration.
 - **Automatically** — configure Radarr, Sonarr or Seerr to request archived titles
-  through the Play button.
+  through the Play button ("Request restoration when playing archived videos",
+  **off by default** — opt in). Multi-user caveat: ANY user who can play an
+  archived title triggers the restore and spends provider quota, so enable it
+  deliberately.
 
 Renamed replacements can also be recognized when Jellyfin provides sufficient matching
 metadata. Provider matches are verified against your library; ambiguous matches are
@@ -72,7 +75,7 @@ Dashboard → Plugins → **Archive on Delete**. Settings persist across restart
 | Archive on delete | On |
 | Library coverage | Every video library |
 | Only archive watched titles | Off |
-| Request restoration when playing archived videos | On |
+| Request restoration when playing archived videos | Off (opt-in) |
 | Show an ARCHIVED badge on pictures | On |
 | Hide archived content from recommendations and suggestions | On (browsing and search untouched) |
 | Radarr / Sonarr / Seerr (URL + API key) | Off until configured |
