@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using Newtonsoft.Json;
 
 namespace Jellyfin.Plugin.ArchiveOnDelete;
@@ -57,11 +58,24 @@ public static class StubJournal
             if (!File.Exists(f)) return new List<JournalEntry>();
             try
             {
-                return JsonConvert.DeserializeObject<List<JournalEntry>>(File.ReadAllText(f)) ?? new List<JournalEntry>();
+                var list = JsonConvert.DeserializeObject<List<JournalEntry>>(File.ReadAllText(f)) ?? new List<JournalEntry>();
+                // A3: a null element is corruption, not an empty record - quarantine, never
+                // hand nulls to callers that dereference OpId/Path on every record.
+                if (list.Any(e => e == null)) throw new JsonException("null journal entry");
+                return DedupeByOpId(list); // A3: duplicate OpIds - the LAST record wins
             }
-            catch
+            catch (JsonException)
             {
                 QuarantineCorrupt(dataFolder, f);
+                corrupted = true;
+                return new List<JournalEntry>();
+            }
+            catch (Exception)
+            {
+                // A4: a TRANSIENT IO failure (locked file, offline volume, AV blip) is NOT
+                // corruption: refuse for this run, quarantine nothing - the file may be
+                // perfectly fine and a restart retries the read. Only JsonException takes
+                // the quarantine path.
                 corrupted = true;
                 return new List<JournalEntry>();
             }
@@ -87,7 +101,12 @@ public static class StubJournal
         {
             var f = FileFor(dataFolder);
             if (!File.Exists(f)) return false;
-            try { JsonConvert.DeserializeObject<List<JournalEntry>>(File.ReadAllText(f)); }
+            try
+            {
+                var list = JsonConvert.DeserializeObject<List<JournalEntry>>(File.ReadAllText(f));
+                if (list == null) return false;
+                if (list.Any(e => e == null)) return false; // A3: a null element is not a restorable journal
+            }
             catch { return false; }
             try { if (File.Exists(LockFileFor(dataFolder))) File.Delete(LockFileFor(dataFolder)); } catch { }
             return true;
@@ -110,8 +129,13 @@ public static class StubJournal
                 var f = FileFor(dataFolder);
                 if (File.Exists(f))
                 {
-                    try { JsonConvert.DeserializeObject<List<JournalEntry>>(File.ReadAllText(f)); }
-                    catch { QuarantineCorrupt(dataFolder, f); return false; } // corrupt existing: quarantine + lock, refuse
+                    try
+                    {
+                        var existing = JsonConvert.DeserializeObject<List<JournalEntry>>(File.ReadAllText(f));
+                        if (existing != null && existing.Any(e => e == null)) throw new JsonException("null journal entry"); // A3
+                    }
+                    catch (JsonException) { QuarantineCorrupt(dataFolder, f); return false; } // corrupt existing: quarantine + lock, refuse
+                    catch { return false; } // A4: transient IO failure: refuse this write, quarantine NOTHING
                 }
                 Directory.CreateDirectory(dataFolder);
                 tmp = f + "." + Guid.NewGuid().ToString("N") + ".tmp";
@@ -145,5 +169,16 @@ public static class StubJournal
             var all = Load(dataFolder);
             if (all.RemoveAll(e => e.OpId == opId) > 0) Write(dataFolder, all);
         }
+    }
+
+    /// <summary>A3: duplicate OpIds collapse to the LAST record (a re-issued operation
+    /// replaces its own stale intent); records without an OpId are never deduped.</summary>
+    private static List<JournalEntry> DedupeByOpId(List<JournalEntry> list)
+    {
+        var last = new Dictionary<string, JournalEntry>(StringComparer.Ordinal);
+        foreach (var e in list) if (!string.IsNullOrEmpty(e.OpId)) last[e.OpId] = e;
+        var result = new List<JournalEntry>(list.Count);
+        foreach (var e in list) if (string.IsNullOrEmpty(e.OpId) || ReferenceEquals(last[e.OpId], e)) result.Add(e);
+        return result;
     }
 }

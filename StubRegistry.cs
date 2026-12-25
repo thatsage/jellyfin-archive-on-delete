@@ -67,6 +67,18 @@ public class StubEntry
     public bool IdentityEpisodeRangeCaptured { get; set; }
 
     public StubEntry ShallowCopy() => (StubEntry)base.MemberwiseClone();
+
+    /// <summary>A2: full value copy - memberwise plus a COPY of the IdentityProviderIds
+    /// dictionary. MemberwiseClone alone lets the original and the copy share one
+    /// dictionary: a caller mutating its copy's ids would silently rewrite the live
+    /// registry record (and vice versa). Every entry crossing the registry boundary
+    /// (in via Put, out via a read) is a DeepCopy.</summary>
+    public StubEntry DeepCopy()
+    {
+        var c = (StubEntry)base.MemberwiseClone();
+        if (IdentityProviderIds != null) c.IdentityProviderIds = new Dictionary<string, string>(IdentityProviderIds);
+        return c;
+    }
 }
 
 /// <summary>
@@ -115,6 +127,17 @@ public class StubRegistry
     /// are blocked until an administrator restores it - history is never silently lost.</summary>
     public bool CorruptionDetected { get; private set; }
 
+    /// <summary>A4: True when registry.json could not be READ this run (transient IO
+    /// failure: locked file, offline volume, ...). Unlike CorruptionDetected this is
+    /// in-memory only and never quarantines anything - the file may be perfectly fine.
+    /// Entries are unknown: destructive operations and Save are refused until a restart
+    /// reads it again (a successful ResolveCorruption also clears it).</summary>
+    public bool LoadFailed { get; private set; }
+
+    /// <summary>True when destructive operations must refuse: the registry is quarantined
+    /// (corrupt) or could not be read this run (entries unknown).</summary>
+    public bool DestructiveOpsBlocked => CorruptionDetected || LoadFailed;
+
     /// <summary>Count of entries carrying archive-fulfilment identity evidence (a
     /// non-empty IdentityLibraryRoot) - maintained by every mutator under _lock,
     /// read WITHOUT the lock on the event hot path. Lets TryFulfillFromItem skip
@@ -155,9 +178,14 @@ public class StubRegistry
         try
         {
             var raw = File.ReadAllText(RegistryPath);
-            _entries = JsonConvert.DeserializeObject<List<StubEntry>>(raw) ?? new List<StubEntry>();
+            var list = JsonConvert.DeserializeObject<List<StubEntry>>(raw) ?? new List<StubEntry>();
+            // A3: sanitize BEFORE migrate/recount - a null element is corruption (the
+            // quarantine path below); duplicate item ids / paths collapse to the LAST
+            // record so the live list never holds two claims on one item/file.
+            if (list.Any(e => e == null)) throw new JsonException("null registry entry");
+            _entries = DedupeEntries(list);
         }
-        catch
+        catch (JsonException)
         {
             // Never overwrite a corrupted registry: preserve it for manual recovery,
             // run empty, and let the service block destructive operations.
@@ -168,7 +196,16 @@ public class StubRegistry
             try { File.WriteAllText(CorruptionMarker, DateTime.UtcNow.ToString("o")); }
             catch { /* marker best-effort; in-memory flag still blocks this run */ }
         }
-        if (!CorruptionDetected) MigrateLegacyEntries();
+        catch (Exception)
+        {
+            // A4: a TRANSIENT IO failure (locked file, offline volume, AV blip) is NOT
+            // corruption: run empty and refuse for this run, but quarantine NOTHING and
+            // write NO persistent marker - the file may be perfectly fine and a restart
+            // must be able to read it again.
+            LoadFailed = true;
+            _entries = new List<StubEntry>();
+        }
+        if (!CorruptionDetected && !LoadFailed) MigrateLegacyEntries();
         RecountEvidence(); // unlocked: construction is single-threaded
     }
 
@@ -207,20 +244,30 @@ public class StubRegistry
             if (!File.Exists(RegistryPath)) return false; // operator must restore it from the .corrupt- copy first
             // RELOAD the entries: without this, destructive ops would resume against the
             // empty list loaded at corruption time until a restart (history looks "gone").
-            try { var list = JsonConvert.DeserializeObject<List<StubEntry>>(File.ReadAllText(RegistryPath)); if (list == null) return false; _entries = list; }
+            List<StubEntry> list;
+            try
+            {
+                list = JsonConvert.DeserializeObject<List<StubEntry>>(File.ReadAllText(RegistryPath));
+                if (list == null) return false;
+                if (list.Any(e => e == null)) return false; // A3: a null element is not a restorable registry
+            }
             catch { return false; }
+            _entries = DedupeEntries(list); // A3: sanitize before recount
+            // Recount + invalidate BEFORE the lockout lifts: a failed marker delete must
+            // never leave a half-resolved registry with a stale evidence counter.
+            RecountEvidence(); // entries reloaded
+            BumpVersion(); // entries reloaded: any cached derived index is stale
             try { if (File.Exists(CorruptionMarker)) File.Delete(CorruptionMarker); }
             catch { return false; }
             CorruptionDetected = false;
-            RecountEvidence(); // entries reloaded
-            BumpVersion(); // entries reloaded: any cached derived index is stale
+            LoadFailed = false; // a successful read proves an earlier IO failure is over
             return true;
         }
     }
 
     public IReadOnlyList<StubEntry> Snapshot()
     {
-        lock (_lock) return _entries.Select(e => e.ShallowCopy()).ToList();
+        lock (_lock) return _entries.Select(e => e.DeepCopy()).ToList(); // A2: deep - copies never alias the live list
     }
 
     public int CountByState(string state)
@@ -230,9 +277,33 @@ public class StubRegistry
 
     private static string NormId(string id) => Guid.TryParse(id, out var g) ? g.ToString() : (id ?? "");
 
+    /// <summary>A3: collapse duplicate claims - same item id (Guid-normalized) or same
+    /// path (platform comparer): the LAST record in the list wins. Runs on every load so
+    /// the live list never holds two entries claiming one item/file.</summary>
+    private static List<StubEntry> DedupeEntries(List<StubEntry> list)
+    {
+        var lastById = new Dictionary<string, StubEntry>(StringComparer.OrdinalIgnoreCase);
+        var lastByPath = new Dictionary<string, StubEntry>(PathComparer);
+        foreach (var e in list)
+        {
+            var id = NormId(e.ItemId);
+            if (id.Length > 0) lastById[id] = e;
+            if (!string.IsNullOrEmpty(e.Path)) lastByPath[e.Path] = e;
+        }
+        var result = new List<StubEntry>(list.Count);
+        foreach (var e in list)
+        {
+            var id = NormId(e.ItemId);
+            var okId = id.Length == 0 || ReferenceEquals(lastById[id], e);
+            var okPath = string.IsNullOrEmpty(e.Path) || ReferenceEquals(lastByPath[e.Path], e);
+            if (okId && okPath) result.Add(e);
+        }
+        return result;
+    }
+
     public StubEntry FindByPath(string path)
     {
-        lock (_lock) return _entries.FirstOrDefault(e => e.State == "stubbed" && string.Equals(e.Path, path, PathCmp))?.ShallowCopy();
+        lock (_lock) return _entries.FirstOrDefault(e => e.State == "stubbed" && string.Equals(e.Path, path, PathCmp))?.DeepCopy();
     }
 
     /// <summary>First entry claiming this path under a DIFFERENT item id (a displaced
@@ -245,7 +316,7 @@ public class StubRegistry
         {
             return _entries.FirstOrDefault(e =>
                 !string.Equals(e.ItemId ?? "", itemId ?? "", StringComparison.OrdinalIgnoreCase)
-                && string.Equals(e.Path ?? "", path ?? "", PathCmp))?.ShallowCopy();
+                && string.Equals(e.Path ?? "", path ?? "", PathCmp))?.DeepCopy(); // A2: deep copy
         }
     }
 
@@ -253,16 +324,18 @@ public class StubRegistry
     {
         var norm = NormId(itemId);
         if (norm.Length == 0) return null;
-        lock (_lock) return _entries.FirstOrDefault(e => NormId(e.ItemId) == norm)?.ShallowCopy();
+        lock (_lock) return _entries.FirstOrDefault(e => NormId(e.ItemId) == norm)?.DeepCopy(); // A2: deep copy
     }
 
     public StubEntry FindByOpId(string opId)
     {
         if (string.IsNullOrEmpty(opId)) return null;
-        lock (_lock) return _entries.FirstOrDefault(e => e.OpId == opId)?.ShallowCopy();
+        lock (_lock) return _entries.FirstOrDefault(e => e.OpId == opId)?.DeepCopy(); // A2: deep copy
     }
 
-    /// <summary>Add or replace the entry for this item/path (caller holds the path lock).</summary>
+    /// <summary>Add or replace the entry for this item/path (caller holds the path lock).
+    /// A2: the registry stores a DEEP COPY - a later mutation of the caller's object
+    /// (State, IdentityProviderIds, ...) can never reach into the live list.</summary>
     public void Put(StubEntry entry)
     {
         lock (_lock)
@@ -270,7 +343,7 @@ public class StubRegistry
             _entries.RemoveAll(e =>
                 (entry.ItemId != null && NormId(e.ItemId) == NormId(entry.ItemId)) ||
                 (entry.Path != null && string.Equals(e.Path, entry.Path, PathCmp)));
-            _entries.Add(entry);
+            _entries.Add(entry.DeepCopy());
             RecountEvidence();
             BumpVersion();
         }
@@ -301,14 +374,14 @@ public class StubRegistry
     /// be a pure field/property read: it runs while _lock is held.</summary>
     public List<StubEntry> FindAll(Func<StubEntry, bool> match)
     {
-        lock (_lock) return _entries.Where(match).Select(e => e.ShallowCopy()).ToList();
+        lock (_lock) return _entries.Where(match).Select(e => e.DeepCopy()).ToList(); // A2: deep copies
     }
 
     /// <summary>Read-only snapshot of every entry (under the lock): safe for sweeps
     /// that must not hold the registry lock while working.</summary>
     public List<StubEntry> All()
     {
-        lock (_lock) return _entries.Select(e => e.ShallowCopy()).ToList();
+        lock (_lock) return _entries.Select(e => e.DeepCopy()).ToList(); // A2: deep copies
     }
 
     public StubEntry Mutate(string itemId, Action<StubEntry> change)
@@ -321,7 +394,7 @@ public class StubRegistry
             change(e);
             RecountEvidence(); // the callback could touch identity fields; keep the counter exact
             BumpVersion();
-            return e.ShallowCopy();
+            return e.DeepCopy(); // A2: the returned copy never aliases the live entry
         }
     }
 
@@ -332,6 +405,9 @@ public class StubRegistry
     {
         lock (_lock)
         {
+            // A4: entries are unknown after a failed read - persisting the empty list
+            // would destroy a registry.json that is probably perfectly fine.
+            if (LoadFailed) { DiagnosticsLog.Record("registry-save-failed", "Registry could not be read this run - Save refused (entries unknown; restart to retry)"); return false; }
             string tmp = null;
             try
             {
