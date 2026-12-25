@@ -94,7 +94,7 @@ fix it.
 - Only verified plugin stubs are ever removed; deletes on storage the server cannot reach
   are refused; deletes inside excluded libraries pass through to Jellyfin.
 - Archived titles are unplayable until restored. A second delete only purges about
-  a minute after archiving, so an accidental double-delete does not lose the entry.
+  ten seconds after archiving, so an accidental double-delete does not lose the entry.
 - Deleting an archived title a second time ("purge") leaves its empty or sidecar-only
   directories on disk. The plugin keeps those remnants out of the library, so purged
   titles do not reappear as empty shells on later scans. The directories are never

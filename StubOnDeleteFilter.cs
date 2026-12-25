@@ -53,7 +53,7 @@ namespace Jellyfin.Plugin.ArchiveOnDelete;
 /// unreachable/uncertain storage -> refused (fail closed). Route matching
 /// covers every native variation (trailing slash included).
 /// Permanent removal: a second delete of a verified archive purges it, or the admin API
-/// POST /ArchiveOnDelete/Purge. A placeholder YOUNGER than MinStubAge (60s) is never
+/// POST /ArchiveOnDelete/Purge. A placeholder YOUNGER than MinStubAge (10s) is never
 /// purged - a delayed HTTP retry of the first delete (client timeout -> retry) would
 /// otherwise destroy the very placeholder it caused. Beyond the gate a retry stays
 /// indistinguishable from an intended second delete - unavoidable without a
@@ -63,7 +63,7 @@ public class StubOnDeleteFilter : IAsyncActionFilter
 {
     /// <summary>Minimum age of a stub before a second delete may purge it. Test
     /// seam: set to TimeSpan.Zero to disable the gate.</summary>
-    public static TimeSpan MinStubAge = TimeSpan.FromSeconds(60);
+    public static TimeSpan MinStubAge = TimeSpan.FromSeconds(10);
 
     /// <summary>True when the registry stamp says the stub is younger than MinStubAge.
     /// A missing or unparseable stamp is NOT evidence of youth (allow): the record
