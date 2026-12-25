@@ -3326,7 +3326,7 @@ public class StubService
             : "Re-requested and accepted by Seerr: " + msg2);
     }
 
-    // ---------- play-to-restore (opt-in; Cfg.RestoreOnPlayback, OFF by default) ----------
+    // ---------- play-to-restore (Cfg.RestoreOnPlayback, ON by default) ----------
 
     /// <summary>ISessionManager.PlaybackStart hook. Fires for every playback start on the
     /// server; gated by Cfg.RestoreOnPlayback and NEVER on the playback path: the actual

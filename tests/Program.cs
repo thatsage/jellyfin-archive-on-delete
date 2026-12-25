@@ -2201,9 +2201,9 @@ void FireAll(List<EventHandler<PlaybackStartEventArgs>> handlers, PlaybackStartE
     foreach (var h in handlers) h(null, ev);
 }
 
-Test("play-to-restore OFF by default (opt-in); explicit off keeps playback inert", () =>
+Test("play-to-restore ON by default; explicit off keeps playback inert", () =>
 {
-    Check("setting defaults to off (opt-in feature)", !new PluginConfiguration().RestoreOnPlayback);
+    Check("setting defaults to on", new PluginConfiguration().RestoreOnPlayback);
     var data = Path.Combine(tmpRoot, "pr1-" + Guid.NewGuid().ToString("N"));
     var pth = BigFile(Path.Combine(data, "T", "T.mkv"), 400000);
     var item = MovieFile(pth);
@@ -2760,10 +2760,10 @@ Test("cold start: PlaybackStart subscribed at host startup - no dashboard/API to
 
 // ================= plug-and-play defaults =================
 
-Test("fresh-install defaults: targeted searches on, play-to-restore opt-in, scope and auto-archival deliberate", () =>
+Test("fresh-install defaults: restoration automation on, scope and auto-archival deliberate", () =>
 {
     var d = new PluginConfiguration();
-    Check("play-to-restore OFF by default (opt-in: destructive-adjacent, any user can trigger)", !d.RestoreOnPlayback);
+    Check("play-to-restore on", d.RestoreOnPlayback);
     Check("targeted searches on", d.TriggerSearchOnUnstub && d.TriggerSearchOnReacquire);
     Check("unmonitor/remonitor on", d.UnmonitorOnStub && d.RemonitorOnUnstub);
     Check("archive-on-delete on", d.StubOnDelete);
@@ -2790,12 +2790,7 @@ Test("upgrade keeps saved administrator preferences; missing keys take the new d
         "  <MarkerTemplate>T</MarkerTemplate>\n</PluginConfiguration>";
     var c1 = (PluginConfiguration)ser.Deserialize(new System.IO.StringReader(old));
     Check("saved false kept (no silent re-enable)", !c1.TriggerSearchOnReacquire);
-    Check("keys absent back then get the new defaults (play-to-restore now off)", !c1.RestoreOnPlayback && c1.TriggerSearchOnUnstub);
-    // a config that SAVED true keeps true across the flip (existing configs keep their setting)
-    var on = old.Replace("<TriggerSearchOnReacquire>false</TriggerSearchOnReacquire>",
-        "<TriggerSearchOnReacquire>false</TriggerSearchOnReacquire>\n  <RestoreOnPlayback>true</RestoreOnPlayback>");
-    var c3 = (PluginConfiguration)ser.Deserialize(new System.IO.StringReader(on));
-    Check("explicit true kept (upgrade does not flip a saved setting)", c3.RestoreOnPlayback);
+    Check("keys absent back then get the new defaults", c1.RestoreOnPlayback && c1.TriggerSearchOnUnstub);
     Check("saved values kept", c1.RadarrUrl == "http://radarr.local:7878" && c1.AutoStubDaysOld == 7 && c1.UnmonitorOnStub && c1.RemonitorOnUnstub && c1.StubSizeBytes == 3000);
     Check("saved watched gate kept", c1.RequireWatched);
     // an admin who deliberately turned play-to-restore off keeps it off
@@ -2811,7 +2806,7 @@ Test("config page: provider connection is a first-class, plainly explained secti
     html ??= "";
     Check("play-to-restore checkbox wording kept", html.Contains("Request restoration when playing archived videos"));
     Check("provider section promoted (not buried)", html.Contains("Connect your provider") && !html.Contains("Restoration integration (optional)"));
-    Check("states the defaults (play-to-restore opt-in + multi-user caveat)", html.Contains("off by default - opt in") && html.Contains("ANY user who can play"));
+    Check("states the defaults (play-to-restore on + multi-user caveat)", html.Contains("on by default") && html.Contains("ANY user who can play"));
     Check("API key guidance", html.Contains("Settings") && html.Contains("General") && html.Contains("API key"));
     Check("unmanaged explained", html.Contains("unmanaged"));
 });

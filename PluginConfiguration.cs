@@ -89,19 +89,15 @@ public class PluginConfiguration : BasePluginConfiguration
     /// restoration.</summary>
     public bool TriggerSearchOnUnstub { get; set; } = true;
 
-    /// <summary>Play-to-restore (OFF by default - an opt-in, destructive-adjacent feature):
-    /// when a user presses Play on an ARCHIVED title, queue its restoration in the background
-    /// via the server's PlaybackStart event - the verified stub is removed and the provider
-    /// re-marked (+ targeted search when configured), reusing the normal unarchive workflow.
-    /// The play itself still fails on the stub until the real file lands.
-    /// Only verified archives with a live-verified Radarr/Sonarr match are touched; duplicate
-    /// play attempts never double-request; unmanaged videos (no provider match) and normal
-    /// playback are untouched.
-    /// MULTI-USER CAVEAT: any user who can see and play an archived title triggers it - and
-    /// spends provider quota doing so - so it is deliberately opt-in rather than something
-    /// discovered by playback. Fresh installs and configs that never saved the key default to
-    /// OFF; a config with a saved value (true or false) keeps it across upgrades.</summary>
-    public bool RestoreOnPlayback { get; set; } = false;
+    /// <summary>Play-to-restore (on by default): when a user presses Play on an ARCHIVED title,
+    /// queue its restoration in the background via the server's PlaybackStart event - the verified
+    /// stub is removed and the provider re-marked (+ targeted search when configured), reusing the
+    /// normal unarchive workflow. The play itself still fails on the stub until the real file lands.
+    /// Only verified archives with a live-verified Radarr/Sonarr match are touched; duplicate play
+    /// attempts never double-request; unmanaged videos (no provider match) and normal playback are
+    /// untouched. MULTI-USER NOTE: any user who can see and play an archived title triggers it -
+    /// and spends provider quota doing so.</summary>
+    public bool RestoreOnPlayback { get; set; } = true;
 
     /// <summary>Stamp a visible "ARCHIVED" badge onto the item's Primary/Thumb pictures at archive time; originals are stashed in the plugin data folder and put back untouched on verified restore.</summary>
     public bool BadgeEnabled { get; set; } = true;
