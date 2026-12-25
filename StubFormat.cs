@@ -27,13 +27,16 @@ public static class StubFormat
         public bool IsConfirmedStub => Kind == Kind.Confirmed || Kind == Kind.Legacy;
     }
 
-    /// <summary>Inspect at most ProbeBytes of a file. Never throws; unreadable => Ambiguous.</summary>
+    /// <summary>Inspect at most ProbeBytes of a file. Never throws; unreadable OR ABSENT
+    /// => Ambiguous. A missing file is never "NotStub": NotStub means "definitely real"
+    /// (IsDefinitelyReal), and a file that is not there cannot prove that. Callers that
+    /// probe existence first never see the difference; every other caller fails closed.</summary>
     public static Inspection Inspect(string path)
     {
         try
         {
             var fi = new FileInfo(path);
-            if (!fi.Exists) return new Inspection(Kind.NotStub);
+            if (!fi.Exists) return new Inspection(Kind.Ambiguous);
             var len = (int)Math.Min(ProbeBytes, fi.Length);
             var head = new byte[len];
             using (var fs = fi.OpenRead()) fs.ReadExactly(head, 0, len);

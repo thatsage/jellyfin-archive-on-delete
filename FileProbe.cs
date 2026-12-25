@@ -23,8 +23,10 @@ public static class ArchiveFileProbe
         return ProbeReal(path);
     }
 
-    /// <summary>Real probe: GetAttributes succeeding on a FILE means Exists (a directory
-    /// answers VerifiedMissing - no media file sits at a path that is a folder).
+    /// <summary>Real probe: GetAttributes succeeding on a FILE means Exists. A DIRECTORY
+    /// at a media path is Uncertain, never VerifiedMissing: the native delete resolves
+    /// delete paths that can include containing directories, so treating "the path is a
+    /// folder" as confirmed absence could green-light a recursive sweep.
     /// FileNotFoundException is a confirmed absence. DirectoryNotFoundException is NOT
     /// proof of absence: an unmapped/offline drive (or an unreachable UNC root) answers
     /// it for EVERY path beneath - the miss is confirmed only when some ancestor of the
@@ -36,7 +38,7 @@ public static class ArchiveFileProbe
         try
         {
             var attr = File.GetAttributes(path);
-            return (attr & FileAttributes.Directory) != 0 ? ArchiveFileState.VerifiedMissing : ArchiveFileState.Exists;
+            return (attr & FileAttributes.Directory) != 0 ? ArchiveFileState.Uncertain : ArchiveFileState.Exists;
         }
         catch (FileNotFoundException) { return ArchiveFileState.VerifiedMissing; }
         catch (DirectoryNotFoundException)
