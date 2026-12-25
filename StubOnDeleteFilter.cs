@@ -53,12 +53,31 @@ namespace Jellyfin.Plugin.ArchiveOnDelete;
 /// unreachable/uncertain storage -> refused (fail closed). Route matching
 /// covers every native variation (trailing slash included).
 /// Permanent removal: a second delete of a verified archive purges it, or the admin API
-/// POST /ArchiveOnDelete/Purge. Known limitation: a DELAYED HTTP RETRY of the
-/// first delete (client timeout -> retry) is indistinguishable from an intended second delete
-/// and will purge the fresh stub - unavoidable without a client-side idempotency key.
+/// POST /ArchiveOnDelete/Purge. A placeholder YOUNGER than MinStubAge (60s) is never
+/// purged - a delayed HTTP retry of the first delete (client timeout -> retry) would
+/// otherwise destroy the very placeholder it caused. Beyond the gate a retry stays
+/// indistinguishable from an intended second delete - unavoidable without a
+/// client-side idempotency key.
 /// </summary>
 public class StubOnDeleteFilter : IAsyncActionFilter
 {
+    /// <summary>A5: minimum age of a stub before a second delete may purge it. Test
+    /// seam: set to TimeSpan.Zero to disable the gate.</summary>
+    public static TimeSpan MinStubAge = TimeSpan.FromSeconds(60);
+
+    /// <summary>True when the registry stamp says the stub is younger than MinStubAge.
+    /// A missing or unparseable stamp is NOT evidence of youth (allow): the record
+    /// predates the field or was hand-edited - fail open on the age gate (the purge
+    /// itself still re-verifies signature + op-id under the per-file lock).</summary>
+    private static bool IsTooYoung(string stubbedAt)
+    {
+        var min = MinStubAge;
+        if (min <= TimeSpan.Zero) return false;
+        if (string.IsNullOrWhiteSpace(stubbedAt)) return false;
+        if (!DateTime.TryParse(stubbedAt, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind, out var dt)) return false;
+        if (dt.Kind == DateTimeKind.Unspecified) dt = DateTime.SpecifyKind(dt, DateTimeKind.Utc); // the writer always stamps UTC
+        return DateTime.UtcNow - dt < min;
+    }
     // The native route (LibraryController.DeleteItem,
     // [HttpDelete("Items/{itemId}")]) ALSO answers trailing-slash URLs - verified live on
     // the installed  (DELETE /Items/{id}/ reaches the action; binder 400 vs route
@@ -608,7 +627,18 @@ public class StubOnDeleteFilter : IAsyncActionFilter
         if (auth.Outcome == AuthOutcome.ProbeFailed)
             return new Verdict(VerdictKind.Indeterminate, itemId: itemId,
                 message: "Archive on Delete could not verify delete permissions for this item - delete aborted to protect the file. Check the server log.", status: 500);
-        if (auth.Outcome == AuthOutcome.Denied) return new Verdict(VerdictKind.NotApplicable); // core 401/403/404 as without Archive on Delete
+        if (auth.Outcome == AuthOutcome.Denied)
+        {
+            // B2 defense: the claim set above is a SUPERSET of Jellyfin core's (v12.4
+            // source-verified: InternalClaimTypes.UserId = "Jellyfin-UserId"). If core
+            // ever renames it, the plugin stops resolving the user and falls through to
+            // native - fail-safe, because core enforces its own auth. A WARNING makes
+            // the drift visible in the server log instead of silent.
+            if (auth.Reason != null && auth.Reason.StartsWith("no uid claim", StringComparison.Ordinal))
+                http.RequestServices.GetRequiredService<ILogger<StubOnDeleteFilter>>()
+                    .LogWarning("Archive on Delete: an authenticated delete request carried none of the user-id claims [{Claims}] - falling through to the native delete (possible Jellyfin claim drift)", string.Join(",", UserIdClaims));
+            return new Verdict(VerdictKind.NotApplicable); // core 401/403/404 as without Archive on Delete
+        }
         var item = auth.Item;
 
         var isContainer = StubService.IsContainerLike(item);
@@ -674,10 +704,15 @@ public class StubOnDeleteFilter : IAsyncActionFilter
                 && string.Equals(entry.Path, path, StubRegistry.PathCmp)
                 && !( !string.IsNullOrEmpty(entry.OpId) && insp.Kind == StubFormat.Kind.Confirmed
                      && (string.IsNullOrEmpty(insp.OpId) || !string.Equals(entry.OpId, insp.OpId, StringComparison.Ordinal)) );
-            return verified
-                ? new Verdict(VerdictKind.Purge, item.Name, path, itemId).WithItem(item)
-                : new Verdict(VerdictKind.Refused, item.Name, path, itemId,
+            if (!verified)
+                return new Verdict(VerdictKind.Refused, item.Name, path, itemId,
                     "the file at this item's path is a placeholder, but Archive on Delete cannot verify it as this item's archive (no matching registry record or op-id mismatch) - delete refused, file kept.", 409);
+            // A5: a stub younger than the gate is never purged - a delayed HTTP retry of
+            // the FIRST delete must not destroy the placeholder it just caused.
+            if (IsTooYoung(entry.StubbedAt))
+                return new Verdict(VerdictKind.Refused, item.Name, path, itemId,
+                    "this archive is younger than one minute - a placeholder this fresh is never purged (a delayed retry of the first delete must not destroy it). Wait a moment and delete again.", 409);
+            return new Verdict(VerdictKind.Purge, item.Name, path, itemId).WithItem(item);
         }
 
         if (insp.Kind == StubFormat.Kind.Ambiguous)
