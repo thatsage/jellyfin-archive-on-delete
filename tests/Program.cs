@@ -741,15 +741,36 @@ Test("D1a empty selection covers every library", () =>
     var r = e2.Svc.StubItemCore(item);
     Check("D1a core archives", r.ok, r.message);
 });
-Test("D1b invalid library ids are ignored -> coverage stays 'every library'", () =>
+Test("D1b A1: typo'd library id lists fail CLOSED (never cover-everything, never silently lost)", () =>
 {
     var data = Path.Combine(tmpRoot, "d1b-" + Guid.NewGuid().ToString("N"));
     Directory.CreateDirectory(data);
     var item = MovieFile(BigFile(Path.Combine(data, "d1b.mkv"), 400000));
-    var e2 = MakeEnv(item: item, data: data, cfg: c => { c.UseLibrarySelection = true; c.EnabledLibraryIds = "not-a-guid, 42, ,x"; });
-    var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
-    Check("D1b filter: covered -> Stub", Evaluate(e2.Svc, http, item.Id.ToString()).Kind == "Stub");
-    Check("D1b core archives", e2.Svc.StubItemCore(item).ok);
+    var libId = Guid.NewGuid();
+    var vf = new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = libId.ToString(), Locations = new[] { data } };
+    Func<MethodInfo, object[], object> ov = (m, a) =>
+    {
+        if (m.Name == "GetVirtualFolders") return new List<MediaBrowser.Model.Entities.VirtualFolderInfo> { vf };
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g && g == item.Id ? item : null;
+        return null;
+    };
+    // baseline: with a VALID list the item IS covered - otherwise the pins below prove nothing
+    var e0 = MakeEnv(item: item, data: data, cfg: c => { c.UseLibrarySelection = true; c.EnabledLibraryIds = libId.ToString(); }, libOverride: ov);
+    Check("D1b baseline valid allow-list -> Stub", Evaluate(e0.Svc, MakeHttpContext(e0.Svc, "/Items/" + item.Id, "DELETE", userId: e0.User.Id), item.Id.ToString()).Kind == "Stub");
+    // typo'd allow-list: must NOT read as "cover everything" (the empty-list default)
+    var e2 = MakeEnv(item: item, data: data, cfg: c => { c.UseLibrarySelection = true; c.EnabledLibraryIds = "not-a-guid, 42, ,x"; }, libOverride: ov);
+    var v = Evaluate(e2.Svc, MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id), item.Id.ToString());
+    Check("D1b A1 typo'd allow-list -> Indeterminate (delete refused, never cover-everything)", v.Kind == "Indeterminate", v.Kind);
+    Check("D1b A1 file intact", File.Exists(item.Path));
+    var r = e2.Svc.StubItemCore(item);
+    Check("D1b A1 core refuses with scope-unresolved wording", !r.ok && r.message.Contains("Cannot verify library scope"), r.message);
+    // typo'd EXCLUSION: must not vanish silently either (a typo'd exclusion used to mean "no exclusion")
+    var e3 = MakeEnv(item: item, data: data, cfg: c => { c.UseLibrarySelection = true; c.EnabledLibraryIds = libId.ToString(); c.ExcludedLibraryIds = "oops"; }, libOverride: ov);
+    Check("D1b A1 typo'd exclusion -> Indeterminate (exclusion never silently lost)", Evaluate(e3.Svc, MakeHttpContext(e3.Svc, "/Items/" + item.Id, "DELETE", userId: e3.User.Id), item.Id.ToString()).Kind == "Indeterminate");
+    // one bad token among valid GUIDs: the WHOLE list fails closed - no partial drop
+    var e4 = MakeEnv(item: item, data: data, cfg: c => { c.UseLibrarySelection = true; c.EnabledLibraryIds = libId + ",42"; }, libOverride: ov);
+    Check("D1b A1 valid GUID + typo -> still fails closed (no partial drop)", Evaluate(e4.Svc, MakeHttpContext(e4.Svc, "/Items/" + item.Id, "DELETE", userId: e4.User.Id), item.Id.ToString()).Kind == "Indeterminate");
+    // empty lists keep the fresh-default "cover every library" semantics (D1a pins that); a typo is not emptiness
 });
 Test("D1c unresolved scope REFUSES the delete (failed resolution != out-of-scope)", () =>
 {
@@ -10166,6 +10187,75 @@ Test("A5 purge-age gate: a fresh stub is never purged; an aged (or unparseable) 
         // unparseable stamp: no evidence of youth -> allow
         e2.Reg.Mutate(id, x => x.StubbedAt = "not-a-date");
         Check("A5 unparseable stamp is not youth evidence -> Purge", Evaluate(e2.Svc, http, id).Kind == "Purge");
+    }
+    finally { StubOnDeleteFilter.MinStubAge = TimeSpan.Zero; }
+});
+
+Test("A5 container: a delayed retry of a container delete never purges the fresh stubs the first delete made", () =>
+{
+    StubOnDeleteFilter.MinStubAge = TimeSpan.FromSeconds(60);
+    try
+    {
+        var data = Path.Combine(tmpRoot, "a5c-" + Guid.NewGuid().ToString("N"));
+        var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+        var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 3"; season.Path = showDir;
+        var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id;
+        e1.Path = Path.Combine(showDir, "S03E01.mkv"); WriteStub(e1.Path, "opC1");
+        var e2 = new FakeEpisode(); e2.Id = Guid.NewGuid(); e2.Name = "E2"; e2.ParentId = season.Id;
+        e2.Path = Path.Combine(showDir, "S03E02.mkv"); WriteStub(e2.Path, "opC2");
+        var children = new List<BaseItem> { e1, e2 };
+        var env = MakeEnv(item: season, data: data, libOverride: (m, a) =>
+        {
+            if (m.Name == "GetItemList") return children;
+            if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(c => c.Id == g) : null;
+            if (m.Name == "GetVirtualFolders") return VFs(data);
+            return null;
+        });
+        PutEntry(env.Reg, e1.Id.ToString(), e1.Path, "stubbed", "opC1"); // FRESH stamps (UtcNow)
+        PutEntry(env.Reg, e2.Id.ToString(), e2.Path, "stubbed", "opC2");
+        // second delete of the season while the first delete's stubs are still fresh:
+        // purge mode is vetoed, the batch is held, every stub is preserved
+        var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString(), allowPurge: true);
+        Check("A5c fresh container retry HELD (purged 0, kept 2, one honest skip line)", pu == 0 && a == 0 && al == 2 && sk.Count == 1 && fl.Count == 0 && sk[0].Contains("purge-age gate"),
+            "pu=" + pu + " a=" + a + " al=" + al + " sk=" + string.Join("|", sk) + " fl=" + string.Join("|", fl));
+        Check("A5c fresh stubs untouched", StubFormat.Inspect(e1.Path).IsConfirmedStub && StubFormat.Inspect(e2.Path).IsConfirmedStub);
+        // age past the gate -> the very same retry purges
+        env.Reg.Mutate(e1.Id.ToString(), x => x.StubbedAt = DateTime.UtcNow.AddMinutes(-5).ToString("o"));
+        env.Reg.Mutate(e2.Id.ToString(), x => x.StubbedAt = DateTime.UtcNow.AddMinutes(-5).ToString("o"));
+        var (a2, al2, pu2, sk2, fl2, pp2) = env.Svc.ArchiveContainer(season, env.User.Id.ToString(), allowPurge: true);
+        Check("A5c aged container retry purges (2)", pu2 == 2 && a2 == 0 && al2 == 0 && fl2.Count == 0 && sk2.Count == 0,
+            "pu=" + pu2 + " al=" + al2 + " fl=" + string.Join("|", fl2) + " sk=" + string.Join("|", sk2));
+        Check("A5c aged stubs gone", !File.Exists(e1.Path) && !File.Exists(e2.Path));
+        Check("A5c season dir preserved", Directory.Exists(showDir));
+    }
+    finally { StubOnDeleteFilter.MinStubAge = TimeSpan.Zero; }
+});
+
+Test("A5 purge-layer backstop: every user-initiated purge inherits the age gate; the admin API bypasses it by design", () =>
+{
+    StubOnDeleteFilter.MinStubAge = TimeSpan.FromSeconds(60);
+    try
+    {
+        var data = Path.Combine(tmpRoot, "a5b-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(data);
+        var pth = BigFile(Path.Combine(data, "a5b.mkv"), 400000);
+        var item = MovieFile(pth, "A5B");
+        var pth2 = BigFile(Path.Combine(data, "a5adm.mkv"), 400000);
+        var item2 = MovieFile(pth2, "A5ADM");
+        var e2 = MakeEnv(item: item, data: data);
+        Check("A5b first delete archives", e2.Svc.StubItemCore(item).ok);
+        var id = item.Id.ToString();
+        var (ok1, m1) = e2.Svc.PurgeItemForUser(id, e2.User.Id.ToString());
+        Check("A5b fresh USER purge refused by the backstop", !ok1 && (m1 ?? "").Contains("younger"), m1);
+        Check("A5b fresh stub untouched", StubFormat.Inspect(pth).IsConfirmedStub);
+        e2.Reg.Mutate(id, x => x.StubbedAt = DateTime.UtcNow.AddMinutes(-5).ToString("o"));
+        var (ok2, _) = e2.Svc.PurgeItemForUser(id, e2.User.Id.ToString());
+        Check("A5b aged user purge proceeds", ok2);
+        // the admin path (dashboard "Purge (really delete)" / API) is an explicit,
+        // confirmed operator action - documented, deliberate gate bypass
+        Check("A5b admin item archives", e2.Svc.StubItemCore(item2).ok);
+        var (okA, mA) = e2.Svc.PurgeItem(item2.Id.ToString());
+        Check("A5b admin PurgeItem purges a FRESH stub (documented bypass)", okA, mA);
     }
     finally { StubOnDeleteFilter.MinStubAge = TimeSpan.Zero; }
 });

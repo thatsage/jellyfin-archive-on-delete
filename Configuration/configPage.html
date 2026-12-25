@@ -31,10 +31,12 @@
                     <div class="inputContainer" style="display:none">
                         <label class="inputLabel inputLabelUnfocused" for="EnabledLibraryIds">Library ids (comma separated)</label>
                         <input id="EnabledLibraryIds" name="EnabledLibraryIds" type="text" is="emby-input" />
+                        <div class="fieldDescription">Blank covers every library. A non-GUID entry makes archiving fail closed (deletes blocked with a server-log warning) until it is fixed - it is never ignored.</div>
                     </div>
                     <div class="inputContainer" style="display:none">
                         <label class="inputLabel inputLabelUnfocused" for="ExcludedLibraryIds">Excluded library ids (comma separated)</label>
                         <input id="ExcludedLibraryIds" name="ExcludedLibraryIds" type="text" is="emby-input" />
+                        <div class="fieldDescription">A non-GUID entry here is never silently dropped either - it blocks archiving until fixed.</div>
                     </div>
 
                     <h2 style="margin:18px 0 4px 0">Appearance</h2>

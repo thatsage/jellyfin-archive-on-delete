@@ -793,7 +793,9 @@ public class StubService
             if (itemPath.Length == 0) return "";
             var norm = NormalizePath(itemPath);
             var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-            var (roots, allResolved, _) = ResolveLibraryRoots(EnabledLibraryIdList());
+            // A1: a typo'd id list makes the scope key unresolvable - fail closed ("" matches nothing).
+            if (!TrySplitIdList(Cfg.EnabledLibraryIds, out var ids) || !TrySplitIdList(Cfg.ExcludedLibraryIds, out var excludedIds)) return "";
+            var (roots, allResolved, _) = ResolveLibraryRoots(ids, excludedIds);
             if (!allResolved) return "";
             foreach (var root in roots)
                 if (norm.Equals(root, cmp) || norm.StartsWith(root + "/", cmp)) return root;
@@ -2395,15 +2397,26 @@ public class StubService
         return kind;
     }
 
-    private string[] EnabledLibraryIdList()
-        => (Cfg.EnabledLibraryIds ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Where(x => Guid.TryParse(x, out _)).Distinct().ToArray();
-
     private static string NormLibId(string id) => Guid.TryParse(id, out var g) ? g.ToString("D") : id.Trim();
 
-    private string[] ExcludedLibraryIdList()
-        => (Cfg.ExcludedLibraryIds ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Where(x => Guid.TryParse(x, out _)).Select(NormLibId).Distinct().ToArray();
+    /// <summary>A1: split a comma-separated library-id list into distinct, GUID-normalized
+    /// ids. Returns FALSE when ANY token is not a GUID (a typo): silently dropping invalid
+    /// entries turned a typo'd allow-list into "cover everything" (empty list = the default)
+    /// and a typo'd exclusion into "no exclusion". Callers fail closed (scope unresolved)
+    /// instead of guessing.</summary>
+    private static bool TrySplitIdList(string raw, out string[] ids)
+    {
+        var tokens = (raw ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var result = new List<string>(tokens.Length);
+        foreach (var t in tokens)
+        {
+            if (!Guid.TryParse(t, out var g)) { ids = Array.Empty<string>(); return false; }
+            var n = g.ToString("D");
+            if (!result.Contains(n)) result.Add(n);
+        }
+        ids = result.ToArray();
+        return true;
+    }
 
     /// <summary>Scope result of the library policy for one item.</summary>
     public enum ScopeVerdict { OutOfScope, InScope, Unresolved }
@@ -2420,8 +2433,15 @@ public class StubService
     public ScopeVerdict ResolveScope(BaseItem item)
     {
         if (!Cfg.UseLibrarySelection) return ScopeVerdict.InScope; // legacy mode: kind toggles gate
-        var ids = EnabledLibraryIdList(); // empty = every library (fresh default); invalid entries ignored
-        var (roots, allResolved, excludedRoots) = ResolveLibraryRoots(ids);
+        // A1: empty = every library (fresh default). A typo'd (non-GUID) entry in EITHER
+        // list fails closed - it used to mean "cover everything" (allow-list) or vanish
+        // silently (exclusion), the exact opposite of the admin's intent.
+        if (!TrySplitIdList(Cfg.EnabledLibraryIds, out var ids) || !TrySplitIdList(Cfg.ExcludedLibraryIds, out var excludedIds))
+        {
+            _log.LogWarning("Archive on Delete: library selection contains an invalid (non-GUID) entry - scope unresolved until EnabledLibraryIds/ExcludedLibraryIds are fixed (destructive operations refuse)");
+            return ScopeVerdict.Unresolved;
+        }
+        var (roots, allResolved, excludedRoots) = ResolveLibraryRoots(ids, excludedIds);
         if (!allResolved)
         {
             _log.LogWarning("Archive on Delete: library scope could not be fully resolved - destructive operations on ambiguous items must refuse");
@@ -2450,7 +2470,7 @@ public class StubService
     /// allow-list. Resolved fresh on every call - no permanent cache, so settings or
     /// library-location changes take effect immediately. AllResolved is false when a covered
     /// library could not be mapped (partial resolution = unresolved, fail closed).</summary>
-    private (List<string> Roots, bool AllResolved, List<string> ExcludedRoots) ResolveLibraryRoots(string[] ids)
+    private (List<string> Roots, bool AllResolved, List<string> ExcludedRoots) ResolveLibraryRoots(string[] ids, string[] excludedIds)
     {
         var roots = new List<string>();
         var exclRoots = new List<string>();
@@ -2469,7 +2489,7 @@ public class StubService
                 }
                 folders = new List<MediaBrowser.Model.Entities.VirtualFolderInfo>();
             }
-            var excluded = new HashSet<string>(ExcludedLibraryIdList());
+            var excluded = new HashSet<string>(excludedIds);
             var matched = new HashSet<string>();
             foreach (var vf in folders)
             {
@@ -4052,6 +4072,14 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
     public (bool ok, string message) PurgeItemForUser(string itemId, string initiatedBy)
     {
         _log.LogInformation("Archive on Delete: purge of {ItemId} initiated by user {User}", itemId, initiatedBy ?? "unknown");
+        // A5 backstop at the purge layer: EVERY user-initiated purge (single/bulk filter
+        // verdicts, container children, any future caller) inherits the age gate here, so a
+        // delayed delete-retry can never destroy a fresh placeholder. The admin API
+        // (PurgeItem) deliberately bypasses the gate - an explicit, confirmed operator
+        // action is not an ambiguous client retry.
+        var freshEntry = _registry.FindByItem(itemId);
+        if (freshEntry != null && StubOnDeleteFilter.IsTooYoung(freshEntry.StubbedAt))
+            return (false, "this archive is younger than one minute - a placeholder this fresh is never purged (a delayed retry of the first delete must not destroy it). Wait a moment and delete again.");
         if (!string.IsNullOrEmpty(initiatedBy) && initiatedBy != "api-key" && initiatedBy != "unknown")
         {
             User user = null;
@@ -4075,6 +4103,11 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
         return PurgeItem(itemId);
     }
 
+    /// <summary>EXACT purge logic (signature + op-id re-verified under the per-file lock).
+    /// ADMIN-ONLY entry point - deliberately BYPASSES the A5 purge-age gate: an explicit,
+    /// confirmed operator action (dashboard "Purge (really delete)" with its confirm dialog,
+    /// admin API) is not an ambiguous client retry. User-initiated paths go through
+    /// PurgeItemForUser, which enforces the gate.</summary>
     public (bool ok, string message) PurgeItem(string itemId)
     {
         if (_registry.DestructiveOpsBlocked) return (false, RegistryBlockedMessage() + " first");
@@ -4171,6 +4204,18 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
         // protected, skipped, failed or unvouched child makes the selection mixed: the
         // regular videos archive and the stubs are PRESERVED.
         var purgeMode = allowPurge && AllChildrenPurgeEligible(plan);
+        // A5 (container side): a delayed retry of a container DELETE carries the same
+        // ambiguity as the single-item case - it must not purge the very stubs the first
+        // (just-finished) delete created. A FRESH vouched stub vetoes purge mode: the
+        // batch is held (children kept, one honest skipped line explains why). The
+        // per-child PurgeItemForUser backstop enforces the same gate for every other
+        // user-initiated path; the admin API (PurgeItem) deliberately bypasses it.
+        if (purgeMode && plan.Any(x => x.Class == ClsArchived && StubTooYoung(x.Child)))
+        {
+            purgeMode = false;
+            skipped.Add("batch held by the purge-age gate: at least one archive is younger than the gate - a delayed retry of a just-completed delete must not purge fresh placeholders; wait a moment and delete again");
+            _log.LogWarning("Archive on Delete: container '{Name}' purge held by the purge-age gate (fresh child stub) - stubs preserved", container.Name);
+        }
 
         // One provider-lookup cache for the whole batch: the children of a season/series
         // share the same Radarr/Sonarr listings - re-scanning them per child is the single
@@ -4209,6 +4254,15 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
         _log.LogInformation("Archive on Delete: container '{Name}' batch - archived {A}, already {Al}, purged {Pu}, skipped {S}, failed {F}, pending {P}",
             container.Name, archived, already, purged, skipped.Count, failed.Count, pending.Count);
         return (archived, already, purged, skipped, failed, pending);
+    }
+
+    /// <summary>A5 shared age gate: true when the child's registry stamp says its stub is
+    /// younger than StubOnDeleteFilter.MinStubAge (single source of truth - the filter
+    /// verdicts use the same predicate). A missing entry is never young.</summary>
+    private bool StubTooYoung(BaseItem child)
+    {
+        var e = child == null ? null : FindEntry(child.Id.ToString());
+        return e != null && StubOnDeleteFilter.IsTooYoung(e.StubbedAt);
     }
 
     /// <summary>Shared purge-eligibility predicate: at least one vouched stub AND every

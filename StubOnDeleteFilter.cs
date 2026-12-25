@@ -68,8 +68,11 @@ public class StubOnDeleteFilter : IAsyncActionFilter
     /// <summary>True when the registry stamp says the stub is younger than MinStubAge.
     /// A missing or unparseable stamp is NOT evidence of youth (allow): the record
     /// predates the field or was hand-edited - fail open on the age gate (the purge
-    /// itself still re-verifies signature + op-id under the per-file lock).</summary>
-    private static bool IsTooYoung(string stubbedAt)
+    /// itself still re-verifies signature + op-id under the per-file lock).
+    /// INTERNAL SHARED GATE: StubService enforces the same gate at the purge layer
+    /// (PurgeItemForUser backstop + ArchiveContainer purge-mode veto) so container,
+    /// bulk and single delete paths cannot diverge on it.</summary>
+    internal static bool IsTooYoung(string stubbedAt)
     {
         var min = MinStubAge;
         if (min <= TimeSpan.Zero) return false;
