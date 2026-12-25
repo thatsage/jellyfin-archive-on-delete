@@ -1,14 +1,14 @@
 {
     "category":  "General",
-    "changelog":  "Reliability and safety improvements\n\n- Improved protection for currently playing and recently watched media.\n- Safer handling of restored files, multi-episode titles and interrupted archive operations.\n- More reliable archive indicators and repair results.\n- Improved preservation of user-added tags and archive records.\n- Fixed several edge cases involving library exclusions and container deletion.",
+    "changelog":  "Behaviour changes\n\n- Request-restore-when-playing is now opt-in (off) for new installs; existing settings keep their previous value. In multi-user setups, enabling it means ANY user who can play an archived title triggers a restore and spends provider quota.\n- Invalid (non-GUID) entries in the library coverage/exclusion settings now block archiving (deletes are refused) instead of being ignored.\n- A second delete never purges a placeholder younger than about a minute - a delayed retry of the first delete cannot destroy a fresh placeholder (single, bulk and season/series deletes alike; the dashboard's admin Purge is unaffected).\n\nFixes\n\n- A registry or journal file whose top level is JSON null is now treated as corruption (quarantined, destructive operations blocked) instead of loading empty.\n- Lockout resolution reports failure when the corruption lockout marker cannot be removed.\n- Legacy data-folder migration merges both historical folders and records completion when the target already holds data.\n- Operation identity is typed: a user whose name collides with a system sentinel can no longer skip per-child delete-permission checks.",
     "description":  "Replaces deleted media with tiny placeholders, keeping titles, metadata and watch history in your Jellyfin library. Supports movies, episodes and entire series. Works standalone, with optional Radarr, Sonarr and Seerr integration.\n\nArchiving removes the original media file. This is not a backup.",
     "guid":  "7c9f2a1e-9b3d-4f6a-b8e1-2d5a8c4e9f17",
     "name":  "Archive on Delete",
     "overview":  "Free up disk space without losing your Jellyfin collection.",
     "owner":  "thatsage",
     "targetAbi":  "12.4.0.0",
-    "timestamp":  "2026-12-23T03:03:11Z",
-    "version": "1.3.1.0",
+    "timestamp":  "2026-12-25T07:08:06Z",
+    "version": "1.4.0.0",
     "status":  "Active",
     "autoUpdate":  false,
     "assemblies":  [
