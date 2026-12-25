@@ -10292,7 +10292,7 @@ Test("transient IO failure refuses for the run without quarantining (registry + 
 
 Test("purge-age gate: a fresh stub is never purged; an aged (or unparseable) one is", () =>
 {
-    StubOnDeleteFilter.MinStubAge = TimeSpan.FromSeconds(10);
+    StubOnDeleteFilter.MinStubAge = TimeSpan.FromSeconds(3);
     try
     {
         var data = Path.Combine(tmpRoot, "a5-" + Guid.NewGuid().ToString("N"));
@@ -10318,7 +10318,7 @@ Test("purge-age gate: a fresh stub is never purged; an aged (or unparseable) one
 
 Test("container: a delayed retry of a container delete never purges the fresh stubs the first delete made", () =>
 {
-    StubOnDeleteFilter.MinStubAge = TimeSpan.FromSeconds(10);
+    StubOnDeleteFilter.MinStubAge = TimeSpan.FromSeconds(3);
     try
     {
         var data = Path.Combine(tmpRoot, "a5c-" + Guid.NewGuid().ToString("N"));
@@ -10358,7 +10358,7 @@ Test("container: a delayed retry of a container delete never purges the fresh st
 
 Test("purge-layer backstop: every user-initiated purge inherits the age gate; the admin API bypasses it by design", () =>
 {
-    StubOnDeleteFilter.MinStubAge = TimeSpan.FromSeconds(10);
+    StubOnDeleteFilter.MinStubAge = TimeSpan.FromSeconds(3);
     try
     {
         var data = Path.Combine(tmpRoot, "a5b-" + Guid.NewGuid().ToString("N"));
