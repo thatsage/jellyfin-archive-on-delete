@@ -79,12 +79,22 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         if (target.Length == 0) target = Path.Combine(AppContext.BaseDirectory ?? "", "archive-on-delete-data");
         if (File.Exists(Path.Combine(target, MigrationMarker))) return target; // already migrated once - never re-run
         var baseDir = AppContext.BaseDirectory ?? "";
+        // Whether the target ALREADY held data before this pass. Captured once: a legacy
+        // folder migrated during this same pass must not make the second legacy folder
+        // look stale - both are merged into the target, file by file.
+        var targetHadRegistry = File.Exists(Path.Combine(target, "registry.json"));
         foreach (var legacyName in new[] { "stubber-data", "archive-on-delete-data" })
         {
             var legacy = Path.Combine(baseDir, legacyName);
             if (string.Equals(legacy, target, StubRegistry.PathCmp)) continue;
             if (!Directory.Exists(legacy)) continue;
-            if (File.Exists(Path.Combine(target, "registry.json"))) break; // the target already holds data - it wins
+            if (targetHadRegistry)
+            {
+                // The target holds the real data - it wins, the legacy folders are stale.
+                // Record the pass as complete (best effort) so later starts do not rescan.
+                WriteMigrationMarker(target);
+                break;
+            }
             try
             {
                 Directory.CreateDirectory(target);
@@ -100,10 +110,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
                     File.Copy(f, tmp, true);    // full content under a temp name...
                     File.Move(tmp, dest, true); //... then ONE rename lands it atomically
                 }
-                var marker = Path.Combine(target, MigrationMarker);
-                var markerTmp = marker + ".migrating";
-                File.WriteAllBytes(markerTmp, Array.Empty<byte>());
-                File.Move(markerTmp, marker, true); // marker last: it exists only when EVERYTHING landed
+                WriteMigrationMarker(target); // marker last: it exists only when EVERYTHING landed
             }
             catch
             {
@@ -111,6 +118,18 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             }
         }
         return target;
+    }
+
+    private static void WriteMigrationMarker(string target)
+    {
+        try
+        {
+            var marker = Path.Combine(target, MigrationMarker);
+            var markerTmp = marker + ".migrating";
+            File.WriteAllBytes(markerTmp, Array.Empty<byte>());
+            File.Move(markerTmp, marker, true);
+        }
+        catch { /* best effort: a missing marker only means the (no-op) pass is rescanned next start */ }
     }
 
     private sealed class StubServiceWarmup : IHostedService

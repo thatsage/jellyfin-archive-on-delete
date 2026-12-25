@@ -178,10 +178,12 @@ public class StubRegistry
         try
         {
             var raw = File.ReadAllText(RegistryPath);
-            var list = JsonConvert.DeserializeObject<List<StubEntry>>(raw) ?? new List<StubEntry>();
-            // A3: sanitize BEFORE migrate/recount - a null element is corruption (the
-            // quarantine path below); duplicate item ids / paths collapse to the LAST
+            var list = JsonConvert.DeserializeObject<List<StubEntry>>(raw);
+            // Sanitize BEFORE migrate/recount: a top-level null is corruption (not an
+            // invented empty registry), and so is a null element - both take the
+            // quarantine path below. Duplicate item ids / paths collapse to the LAST
             // record so the live list never holds two claims on one item/file.
+            if (list == null) throw new JsonException("null registry document");
             if (list.Any(e => e == null)) throw new JsonException("null registry entry");
             _entries = DedupeEntries(list);
         }

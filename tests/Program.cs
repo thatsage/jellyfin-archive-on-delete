@@ -432,7 +432,7 @@ Test("R2 non-admin WITH delete rights -> Stub, attributed archive succeeds", () 
     var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
     var v = Evaluate(e2.Svc, http, item.Id.ToString());
     Check("R2 Stub", v.Kind == "Stub", v.Kind);
-    var (ok, msg) = e2.Svc.StubItemCoreForUser(item, e2.User.Id.ToString());
+    var (ok, msg) = e2.Svc.StubItemCoreForUser(item, Initiator.FromUser(e2.User.Id.ToString()));
     Check("R2 archived", ok, msg);
     Check("R2 stub on disk", StubFormat.Inspect(item.Path).IsConfirmedStub);
 });
@@ -481,12 +481,12 @@ Test("R6 second delete of a verified archive purges it (tombstone, re-requestabl
     var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
     var v1 = Evaluate(e2.Svc, http, id);
     Check("R6 first delete -> Stub verdict", v1.Kind == "Stub", v1.Kind);
-    var (ok1, m1) = e2.Svc.StubItemCoreForUser(item, e2.User.Id.ToString());
+    var (ok1, m1) = e2.Svc.StubItemCoreForUser(item, Initiator.FromUser(e2.User.Id.ToString()));
     Check("R6 first delete archived", ok1 && StubFormat.Inspect(pth).IsConfirmedStub, m1);
     // second delete of the VERIFIED archive purges it (reuses the purge logic)
     var v2 = Evaluate(e2.Svc, http, id);
     Check("R6 second delete -> Purge verdict", v2.Kind == "Purge", v2.Kind);
-    var (ok2, m2) = e2.Svc.PurgeItemForUser(id, e2.User.Id.ToString());
+    var (ok2, m2) = e2.Svc.PurgeItemForUser(id, Initiator.FromUser(e2.User.Id.ToString()));
     Check("R6 purged", ok2 && !File.Exists(pth), m2);
     Check("R6 tombstoned (re-requestable)", EntryState(e2.Reg, pth) == "deleted", EntryState(e2.Reg, pth) ?? "null");
     Check("R6 registry record retained", e2.Reg.FindByItem(id) != null);
@@ -990,7 +990,7 @@ Test("D2 library + watched policy enforced in the shared core (every entry point
                 : null);
     var r1 = e2.Svc.StubItemCore(item);
     Check("D2 StubItemCore refuses out-of-scope", !r1.ok && r1.message.Contains("scope policy"), r1.message);
-    var r2 = e2.Svc.StubItemCoreForUser(item, "someone");
+    var r2 = e2.Svc.StubItemCoreForUser(item, Initiator.FromUser("someone"));
     Check("D2 ForUser refuses out-of-scope", !r2.ok && r2.message.Contains("scope policy"), r2.message);
     var r3 = e2.Svc.StubItem(item.Id.ToString());
     Check("D2 admin endpoint refuses out-of-scope", !r3.ok && r3.message.Contains("scope policy"), r3.message);
@@ -2928,7 +2928,7 @@ Test("S1 season delete batches eligible episodes; ambiguous/no-file children ski
         if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
-    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString());
+    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, Initiator.FromUser(env.User.Id.ToString()));
     Check("S1 nothing pending", pp.Count == 0, string.Join(" | ", pp));
     Check("S1 one archived", a == 1, "a=" + a);
     Check("S1 none already", al == 0, "al=" + al);
@@ -3017,7 +3017,7 @@ Test("S12 mixed container (archived + real episode skipped by safety rule) keeps
         if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
-    var (ok1, _) = env.Svc.StubItemCoreForUser(e1, env.User.Id.ToString());
+    var (ok1, _) = env.Svc.StubItemCoreForUser(e1, Initiator.FromUser(env.User.Id.ToString()));
     Check("S12 E1 archived", ok1 && StubFormat.Inspect(e1.Path).IsConfirmedStub);
     var http = MakeHttpContext(env.Svc, "/Items/" + season.Id, "DELETE", userId: env.User.Id);
     var r = RunFilterDelete(env.Svc, http, "DELETE");
@@ -3244,7 +3244,7 @@ Test("S19 tombstoned/missing-file retry removes the leftover entry entry-only - 
     var r1 = RunFilterDelete(env.Svc, h1, "DELETE");
     Check("S19 archived", r1.Status == 204 && StubFormat.Inspect(pth).IsConfirmedStub);
     // Simulate: purged (file gone + tombstoned) but the entry removal did NOT complete (entry still in library)
-    var (pok, pmsg) = env.Svc.PurgeItemForUser(mv.Id.ToString(), env.User.Id.ToString());
+    var (pok, pmsg) = env.Svc.PurgeItemForUser(mv.Id.ToString(), Initiator.FromUser(env.User.Id.ToString()));
     if (!pok) throw new Exception("S19 precondition purge failed: " + pmsg);
     Check("S19 precondition: tombstoned, file gone, entry still present", EntryState(env.Reg, pth) == "deleted" && !File.Exists(pth));
     var h2 = MakeHttpContext(env.Svc, "/Items/" + mv.Id, "DELETE", userId: env.User.Id);
@@ -3311,7 +3311,7 @@ Test("S18 nested container media enumerated recursively - real nested video arch
         if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
-    var (ok1, _) = env.Svc.StubItemCoreForUser(nestedStub, env.User.Id.ToString());
+    var (ok1, _) = env.Svc.StubItemCoreForUser(nestedStub, Initiator.FromUser(env.User.Id.ToString()));
     Check("S18 nested stub archived", ok1);
     var h1 = MakeHttpContext(env.Svc, "/Items/" + folder.Id, "DELETE", userId: env.User.Id);
     var r1 = RunFilterDelete(env.Svc, h1, "DELETE");
@@ -3443,9 +3443,9 @@ Test("S22 bulk tombstoned retry - leftover entry removed entry-only, never nativ
         if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
-    var (ok1, m1) = env.Svc.StubItemCoreForUser(mv, env.User.Id.ToString());
+    var (ok1, m1) = env.Svc.StubItemCoreForUser(mv, Initiator.FromUser(env.User.Id.ToString()));
     Check("S22 archived", ok1 && StubFormat.Inspect(pth).IsConfirmedStub, m1);
-    var (ok2, m2) = env.Svc.PurgeItemForUser(mv.Id.ToString(), env.User.Id.ToString());
+    var (ok2, m2) = env.Svc.PurgeItemForUser(mv.Id.ToString(), Initiator.FromUser(env.User.Id.ToString()));
     Check("S22 purged (tombstoned, file gone, entry still in library)", ok2 && !File.Exists(pth) && EntryState(env.Reg, pth) == "deleted", m2);
     var http = MakeHttpContext(env.Svc, "/Items/", "DELETE", mv.Id.ToString(), userId: env.User.Id);
     var r = RunFilterDelete(env.Svc, http, "DELETE");
@@ -3472,8 +3472,8 @@ Test("S23 bulk mixed - regular archives while the tombstoned selection member ge
         if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
-    var (ok1, _) = env.Svc.StubItemCoreForUser(mv1, env.User.Id.ToString());
-    var (ok2, _) = env.Svc.PurgeItemForUser(mv1.Id.ToString(), env.User.Id.ToString());
+    var (ok1, _) = env.Svc.StubItemCoreForUser(mv1, Initiator.FromUser(env.User.Id.ToString()));
+    var (ok2, _) = env.Svc.PurgeItemForUser(mv1.Id.ToString(), Initiator.FromUser(env.User.Id.ToString()));
     Check("S23 setup: mv1 tombstoned, mv2 real", ok1 && ok2 && !File.Exists(pth1) && EntryState(env.Reg, pth1) == "deleted");
     var http = MakeHttpContext(env.Svc, "/Items/", "DELETE", mv1.Id + "," + mv2.Id, userId: env.User.Id);
     var r = RunFilterDelete(env.Svc, http, "DELETE");
@@ -3496,8 +3496,8 @@ Test("S24 bulk entry-removal failure reported honestly (200 with details, tombst
         if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
-    var (ok1, _) = env.Svc.StubItemCoreForUser(mv, env.User.Id.ToString());
-    var (ok2, _) = env.Svc.PurgeItemForUser(mv.Id.ToString(), env.User.Id.ToString());
+    var (ok1, _) = env.Svc.StubItemCoreForUser(mv, Initiator.FromUser(env.User.Id.ToString()));
+    var (ok2, _) = env.Svc.PurgeItemForUser(mv.Id.ToString(), Initiator.FromUser(env.User.Id.ToString()));
     Check("S24 setup purged", ok1 && ok2);
     var http = MakeHttpContext(env.Svc, "/Items/", "DELETE", mv.Id.ToString(), userId: env.User.Id);
     var r = RunFilterDelete(env.Svc, http, "DELETE");
@@ -3524,9 +3524,9 @@ Test("S27 ClsGone is neutral - a tombstoned/file-gone child does not veto purgin
         if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
-    var (ok1, _) = env.Svc.StubItemCoreForUser(e1, env.User.Id.ToString());
-    var (ok2, _) = env.Svc.StubItemCoreForUser(e2, env.User.Id.ToString());
-    var (ok3, _) = env.Svc.PurgeItemForUser(e2.Id.ToString(), env.User.Id.ToString()); // e2 -> tombstoned, file gone
+    var (ok1, _) = env.Svc.StubItemCoreForUser(e1, Initiator.FromUser(env.User.Id.ToString()));
+    var (ok2, _) = env.Svc.StubItemCoreForUser(e2, Initiator.FromUser(env.User.Id.ToString()));
+    var (ok3, _) = env.Svc.PurgeItemForUser(e2.Id.ToString(), Initiator.FromUser(env.User.Id.ToString())); // e2 -> tombstoned, file gone
     Check("S27 setup: e1 vouched stub, e2 tombstoned/file-gone", ok1 && ok2 && ok3 && StubFormat.Inspect(e1.Path).IsConfirmedStub && !File.Exists(e2.Path) && EntryState(env.Reg, e2.Path) == "deleted");
     var http = MakeHttpContext(env.Svc, "/Items/" + season.Id, "DELETE", userId: env.User.Id);
     var r = RunFilterDelete(env.Svc, http, "DELETE");
@@ -3603,9 +3603,9 @@ Test("S30 bulk equivalent of S27 - a gone child does not veto purging; stub+gone
         if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
-    var (ok1, _) = env.Svc.StubItemCoreForUser(e1, env.User.Id.ToString());
-    var (ok2, _) = env.Svc.StubItemCoreForUser(e2, env.User.Id.ToString());
-    var (ok3, _) = env.Svc.PurgeItemForUser(e2.Id.ToString(), env.User.Id.ToString()); // e2 -> tombstoned, file gone
+    var (ok1, _) = env.Svc.StubItemCoreForUser(e1, Initiator.FromUser(env.User.Id.ToString()));
+    var (ok2, _) = env.Svc.StubItemCoreForUser(e2, Initiator.FromUser(env.User.Id.ToString()));
+    var (ok3, _) = env.Svc.PurgeItemForUser(e2.Id.ToString(), Initiator.FromUser(env.User.Id.ToString())); // e2 -> tombstoned, file gone
     Check("S30 setup: e1 vouched stub, e2 tombstoned/file-gone", ok1 && ok2 && ok3 && StubFormat.Inspect(e1.Path).IsConfirmedStub && !File.Exists(e2.Path) && EntryState(env.Reg, e2.Path) == "deleted");
     var http = MakeHttpContext(env.Svc, "/Items/", "DELETE", season.Id.ToString(), userId: env.User.Id);
     var r = RunFilterDelete(env.Svc, http, "DELETE");
@@ -3815,7 +3815,7 @@ Test("S3 series delete batches all seasons: archive + already-archived + shared-
         if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
-    var (arc, alr, pu3, sk3, fl3, pp3) = env.Svc.ArchiveContainer(series, env.User.Id.ToString());
+    var (arc, alr, pu3, sk3, fl3, pp3) = env.Svc.ArchiveContainer(series, Initiator.FromUser(env.User.Id.ToString()));
     Check("S3 nothing pending", pp3.Count == 0, string.Join(" | ", pp3));
     Check("S3 two archived", arc == 2, "a=" + arc);
     Check("S3 one already", alr == 1, "al=" + alr);
@@ -3879,12 +3879,12 @@ Test("S7 batch reuses the authenticated user: unresolvable named identity FAILS 
         if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
-    var (a0, al0, pu0, sk0, fl0, pp0) = env.Svc.ArchiveContainer(season, Guid.NewGuid().ToString());
+    var (a0, al0, pu0, sk0, fl0, pp0) = env.Svc.ArchiveContainer(season, Initiator.FromUser(Guid.NewGuid().ToString()));
     Check("S7 unresolved user -> nothing archived", a0 == 0 && al0 == 0 && pp0.Count == 0 && sk0.Count == 0, "a=" + a0 + " sk=" + string.Join("|", sk0));
     Check("S7 unresolved user -> honest refusal", fl0.Count == 1 && fl0[0].Contains("could not be resolved") && fl0[0].Contains("refused"), string.Join(" | ", fl0));
     Check("S7 unresolved user -> files untouched", new FileInfo(e1.Path).Length == 400000 && new FileInfo(e2.Path).Length == 400000 && !StubFormat.Inspect(e1.Path).IsConfirmedStub);
     Check("S7 unresolved user -> no registry writes", env.Reg.Snapshot().Count == 0);
-    var (a1, al1, pu1, sk1, fl1, pp1) = env.Svc.ArchiveContainer(season, env.User.Id.ToString());
+    var (a1, al1, pu1, sk1, fl1, pp1) = env.Svc.ArchiveContainer(season, Initiator.FromUser(env.User.Id.ToString()));
     Check("S7 resolvable user -> both archived", a1 == 2 && fl1.Count == 0 && pp1.Count == 0, "a=" + a1 + " fl=" + string.Join(" | ", fl1));
     Check("S7 resolvable user -> stubs on disk", StubFormat.Inspect(e1.Path).IsConfirmedStub && StubFormat.Inspect(e2.Path).IsConfirmedStub);
 });
@@ -3907,12 +3907,40 @@ Test("S8 per-child user-scoped access: every child goes through the user-scoped 
         if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
-    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString());
+    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, Initiator.FromUser(env.User.Id.ToString()));
     Check("S8 only the fully-permitted child archived", a == 1 && fl.Count == 0 && pp.Count == 0 && StubFormat.Inspect(e1.Path).IsConfirmedStub, "a=" + a + " fl=" + string.Join("|", fl));
     Check("S8 user-invisible child skipped WITHOUT leaking its name", !sk.Any(s => s.Contains("E2")) && sk.Any(s => s.Contains("(inaccessible child)") && s.Contains("not accessible")), string.Join(" | ", sk));
     Check("S8 CanDelete=false skipped with reason", sk.Any(s => s.Contains("E3") && s.Contains("cannot delete")), string.Join(" | ", sk));
     Check("S8 CanDelete probe failure skipped, not archived", sk.Any(s => s.Contains("E4") && s.Contains("could not be verified")), string.Join(" | ", sk));
     Check("S8 protected files untouched", new FileInfo(e2.Path).Length == 400000 && new FileInfo(e3.Path).Length == 400000 && new FileInfo(e4.Path).Length == 400000);
+});
+
+Test("A user named like the old system sentinels is resolved as a user, never treated as one", () =>
+{
+    var data = Path.Combine(tmpRoot, "sent-" + Guid.NewGuid().ToString("N"));
+    var showDir = Path.Combine(data, "Show"); Directory.CreateDirectory(showDir);
+    var season = new FakeSeason(); season.Id = Guid.NewGuid(); season.Name = "Season 1"; season.Path = showDir;
+    var e1 = new FakeEpisode(); e1.Id = Guid.NewGuid(); e1.Name = "E1"; e1.ParentId = season.Id; e1.Path = BigFile(Path.Combine(showDir, "S01E01.mkv"), 400000);
+    var e3 = new FakeEpisode(); e3.Id = Guid.NewGuid(); e3.Name = "E3"; e3.ParentId = season.Id; e3.CanDeleteResult = false; e3.Path = BigFile(Path.Combine(showDir, "S01E03.mkv"), 400000);
+    var children = new List<BaseItem> { e1, e3 };
+    Func<MethodInfo, object[], object> libOv = (m, a) =>
+    {
+        if (m.Name == "GetItemList") return children;
+        if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? children.FirstOrDefault(c => c.Id == g) : null;
+        if (m.Name == "GetVirtualFolders") return VFs(data);
+        return null;
+    };
+    // no user by that name: the batch FAILS CLOSED - the old string sentinel ran it unrestricted
+    var env1 = MakeEnv(item: season, data: data, libOverride: libOv);
+    var (a1, al1, pu1, sk1, fl1, pp1) = env1.Svc.ArchiveContainer(season, Initiator.FromUser("api-key"));
+    Check("sentinel-named identity without a matching user refuses the batch (fail closed)", a1 == 0 && fl1.Count == 1 && fl1[0].Contains("could not be resolved") && !StubFormat.Inspect(e1.Path).IsConfirmedStub,
+        "a=" + a1 + " fl=" + string.Join("|", fl1));
+    // a user NAMED "api-key" exists: per-child delete rights are enforced against THAT user
+    var env2 = MakeEnv(item: season, data: data, users: new[] { HU.NewUser("api-key") }, libOverride: libOv);
+    var (a2, al2, pu2, sk2, fl2, pp2) = env2.Svc.ArchiveContainer(season, Initiator.FromUser("api-key"));
+    Check("sentinel-named user is user-scoped: permitted child archived, CanDelete=false child skipped", a2 == 1 && StubFormat.Inspect(e1.Path).IsConfirmedStub && sk2.Any(s => s.Contains("E3") && s.Contains("cannot delete")),
+        "a=" + a2 + " sk=" + string.Join("|", sk2) + " fl=" + string.Join("|", fl2));
+    Check("sentinel-named user cannot delete the protected file", new FileInfo(e3.Path).Length == 400000 && !StubFormat.Inspect(e3.Path).IsConfirmedStub);
 });
 
 Test("S9 replaced-but-not-persisted stays honest: batch says persistence pending (file WAS replaced, never 'kept'); journal retained", () =>
@@ -3931,7 +3959,7 @@ Test("S9 replaced-but-not-persisted stays honest: batch says persistence pending
         if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
-    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString());
+    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, Initiator.FromUser(env.User.Id.ToString()));
     Check("S9 first child: archived + pending reported separately", a == 1 && pp.Count == 1 && pp[0].Contains("E1"), "a=" + a + " pp=" + string.Join("|", pp));
     Check("S9 pending wording honest (replaced, NOT kept, recovery)", pp.Count == 1 && pp[0].Contains("replaced") && pp[0].Contains("NOT kept") && pp[0].Contains("recovery"), string.Join(" | ", pp));
     Check("S9 pending file really is a stub on disk", StubFormat.Inspect(e1.Path).IsConfirmedStub && new FileInfo(e1.Path).Length < 400000);
@@ -3941,7 +3969,7 @@ Test("S9 replaced-but-not-persisted stays honest: batch says persistence pending
     var reg2 = new FailAfterSave(data2) { FailFrom = 2 };
     var mv = MovieFile(BigFile(Path.Combine(data2, "T", "T.mkv"), 400000));
     var env2 = MakeEnv(item: mv, data: data2, reg: reg2);
-    var (ok, msg) = env2.Svc.StubItemCoreForUser(mv, env2.User.Id.ToString());
+    var (ok, msg) = env2.Svc.StubItemCoreForUser(mv, Initiator.FromUser(env2.User.Id.ToString()));
     Check("S9 single-item core: ok + persist-pending marker + stub on disk", ok && StubService.IsPersistPending(msg) && StubFormat.Inspect(mv.Path).IsConfirmedStub, msg);
 });
 
@@ -3951,7 +3979,7 @@ Test("MS1 repair preserves archive indicators for missing-stub entries (not rest
     var data = Path.Combine(tmpRoot, "ms1-" + Guid.NewGuid().ToString("N"));
     var item = MovieFile(BigFile(Path.Combine(data, "M.mkv"), 400000));
     var env = MakeEnv(item: item, data: data, persistResult: true);
-    var (ok, msg) = env.Svc.StubItemCoreForUser(item, env.User.Id.ToString());
+    var (ok, msg) = env.Svc.StubItemCoreForUser(item, Initiator.FromUser(env.User.Id.ToString()));
     Check("MS1 setup archived", ok && StubFormat.Inspect(item.Path).IsConfirmedStub, msg);
     // simulate missing stub file: entry becomes missing, markers still on item
     env.Reg.Mutate(item.Id.ToString(), e => e.State = "missing");
@@ -3973,7 +4001,7 @@ Test("RP10 failed metadata persist must not record TagAdded ownership", () =>
     var data = Path.Combine(tmpRoot, "rp10-" + Guid.NewGuid().ToString("N"));
     var item = MovieFile(BigFile(Path.Combine(data, "M.mkv"), 400000));
     var env = MakeEnv(item: item, data: data, persistResult: true);
-    env.Svc.StubItemCoreForUser(item, env.User.Id.ToString());
+    env.Svc.StubItemCoreForUser(item, Initiator.FromUser(env.User.Id.ToString()));
     // simulate: tag missing in metadata and ownership not yet recorded
     item.Tags = Array.Empty<string>();
     env.Reg.Mutate(item.Id.ToString(), e => e.TagAdded = false);
@@ -3996,7 +4024,7 @@ Test("RP10b same-session retry after failed persist records tag ownership and al
     var data = Path.Combine(tmpRoot, "rp10b-" + Guid.NewGuid().ToString("N"));
     var item = MovieFile(BigFile(Path.Combine(data, "M.mkv"), 400000));
     var env = MakeEnv(item: item, data: data, persistResult: true);
-    env.Svc.StubItemCoreForUser(item, env.User.Id.ToString());
+    env.Svc.StubItemCoreForUser(item, Initiator.FromUser(env.User.Id.ToString()));
     // force a re-apply path: tag missing, ownership not recorded
     item.Tags = Array.Empty<string>();
     env.Reg.Mutate(item.Id.ToString(), e => { e.TagAdded = false; e.ApplyPending = false; });
@@ -4217,7 +4245,7 @@ Test("RG1 initial registry save failure restores previous in-memory entry and re
     var prev = new StubEntry { ItemId = item.Id.ToString(), Path = item.Path, State = "restored", Kind = "movie", Title = item.Name, StubbedAt = DateTime.UtcNow.AddDays(-2).ToString("o") };
     reg.Put(prev); reg.Save();
     reg.FailFrom = reg.SaveCalls + 1; // fail the next save (pre-swap intent)
-    var (ok, msg) = env.Svc.StubItemCoreForUser(item, env.User.Id.ToString());
+    var (ok, msg) = env.Svc.StubItemCoreForUser(item, Initiator.FromUser(env.User.Id.ToString()));
     Check("RG1 archive fails honestly", !ok && msg.Contains("Registry save failed"), msg);
     Check("RG1 original media untouched", File.Exists(item.Path) && !StubFormat.Inspect(item.Path).IsConfirmedStub && new FileInfo(item.Path).Length == 400000);
     var j = System.IO.Directory.GetFiles(data, "journal.json*").Where(n => !n.Contains(".corrupt-")).ToList();
@@ -4226,7 +4254,7 @@ Test("RG1 initial registry save failure restores previous in-memory entry and re
     var after = reg.FindByItem(item.Id.ToString());
     Check("RG1 previous in-memory entry restored", after != null && after.State == "restored" && after.Title == item.Name, after == null ? "null" : after.State);
     reg.FailFrom = int.MaxValue;
-    var (ok2, msg2) = env.Svc.StubItemCoreForUser(item, env.User.Id.ToString());
+    var (ok2, msg2) = env.Svc.StubItemCoreForUser(item, Initiator.FromUser(env.User.Id.ToString()));
     Check("RG1 immediate retry succeeds without restart", ok2 && StubFormat.Inspect(item.Path).IsConfirmedStub, msg2);
     var after2 = reg.FindByItem(item.Id.ToString());
     Check("RG1 retry committed stubbed entry", after2 != null && after2.State == "stubbed", after2 == null ? "null" : after2.State);
@@ -5228,7 +5256,7 @@ Test("PD165a one batch request never archives AND purges the same file (duplicat
     Check("PD165a both occurrences blocked into the batch", BulkBlocked(e2.Svc, h).Count == 2);
     var v1 = Evaluate(e2.Svc, h, id);
     Check("PD165a first occurrence -> Stub", v1.Kind == "Stub", v1.Kind);
-    var (ok1, m1) = e2.Svc.StubItemCoreForUser(item, e2.User.Id.ToString());
+    var (ok1, m1) = e2.Svc.StubItemCoreForUser(item, Initiator.FromUser(e2.User.Id.ToString()));
     Check("PD165a archived", ok1, m1);
     var v2 = Evaluate(e2.Svc, h, id);
     Check("PD165a second occurrence sees the fresh stub", v2.Kind == "Purge", v2.Kind);
@@ -5250,7 +5278,7 @@ Test("PD165b bulk selection with a verified stub purges it (tombstoned, honest)"
     Check("PD165b verified stub blocks the bulk (never native)", BulkBlocked(e2.Svc, h).Count == 1);
     var v = Evaluate(e2.Svc, h, id);
     Check("PD165b -> Purge verdict", v.Kind == "Purge", v.Kind);
-    var (ok, msg) = e2.Svc.PurgeItemForUser(id, e2.User.Id.ToString());
+    var (ok, msg) = e2.Svc.PurgeItemForUser(id, Initiator.FromUser(e2.User.Id.ToString()));
     Check("PD165b purged + tombstoned", ok && !File.Exists(pth) && EntryState(e2.Reg, pth) == "deleted", msg);
 });
 
@@ -5328,7 +5356,7 @@ Test("WD165a default gate OFF: unwatched single delete archives (watched or not)
     var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
     var v = Evaluate(e2.Svc, http, item.Id.ToString());
     Check("WD165a unwatched -> Stub verdict", v.Kind == "Stub", v.Kind);
-    var (ok, _) = e2.Svc.StubItemCoreForUser(item, e2.User.Id.ToString());
+    var (ok, _) = e2.Svc.StubItemCoreForUser(item, Initiator.FromUser(e2.User.Id.ToString()));
     Check("WD165a unwatched archived", ok && StubFormat.Inspect(pth).IsConfirmedStub);
 });
 
@@ -5349,7 +5377,7 @@ Test("WD165b season batch archives UNWATCHED episodes by default", () =>
         if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
-    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString());
+    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, Initiator.FromUser(env.User.Id.ToString()));
     Check("WD165b season: 2 unwatched archived, none skipped", a == 2 && al == 0 && sk.Count == 0 && fl.Count == 0 && pp.Count == 0,
         "a=" + a + " al=" + al + " sk=" + string.Join("|", sk) + " fl=" + string.Join("|", fl));
 });
@@ -5369,7 +5397,7 @@ Test("WD165c series batch archives UNWATCHED episodes by default", () =>
         if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
-    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(series, env.User.Id.ToString());
+    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(series, Initiator.FromUser(env.User.Id.ToString()));
     Check("WD165c series: 1 unwatched archived, none skipped", a == 1 && al == 0 && sk.Count == 0 && fl.Count == 0 && pp.Count == 0,
         "a=" + a + " al=" + al + " sk=" + string.Join("|", sk) + " fl=" + string.Join("|", fl));
 });
@@ -5400,7 +5428,7 @@ Test("WD165e explicit RequireWatched=true still gates season batches (preference
         if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
-    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString());
+    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, Initiator.FromUser(env.User.Id.ToString()));
     Check("WD165e unwatched episode skipped, nothing archived", a == 0 && al == 0 && fl.Count == 0 && sk.Count == 1 && sk[0].Contains("not watched"),
         "a=" + a + " sk=" + string.Join("|", sk));
     Check("WD165e file kept", File.Exists(ep.Path));
@@ -5427,7 +5455,7 @@ Test("BM166a season all-regular -> archive all", () =>
         if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
-    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString());
+    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, Initiator.FromUser(env.User.Id.ToString()));
     Check("BM166a archived 2, kept 0, purged 0", a == 2 && al == 0 && pu == 0 && sk.Count == 0 && fl.Count == 0 && pp.Count == 0,
         "a=" + a + " al=" + al + " pu=" + pu + " sk=" + string.Join("|", sk) + " fl=" + string.Join("|", fl));
     Check("BM166a both stubbed", StubFormat.Inspect(e1.Path).IsConfirmedStub && StubFormat.Inspect(e2.Path).IsConfirmedStub);
@@ -5452,7 +5480,7 @@ Test("BM166b season mixed (regular + archived) -> archive regular, PRESERVE the 
         return null;
     });
     PutEntry(env.Reg, e2.Id.ToString(), e2.Path, "stubbed", "opB166");
-    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString());
+    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, Initiator.FromUser(env.User.Id.ToString()));
     Check("BM166b 1 archived, 1 kept, 0 purged", a == 1 && al == 1 && pu == 0 && fl.Count == 0,
         "a=" + a + " al=" + al + " pu=" + pu + " fl=" + string.Join("|", fl));
     Check("BM166b stub preserved on disk + state", StubFormat.Inspect(e2.Path).IsConfirmedStub && EntryState(env.Reg, e2.Path) == "stubbed");
@@ -5478,7 +5506,7 @@ Test("BM166c season all-archived -> purge all eligible stubs (single-container s
     });
     PutEntry(env.Reg, e1.Id.ToString(), e1.Path, "stubbed", "opC1");
     PutEntry(env.Reg, e2.Id.ToString(), e2.Path, "stubbed", "opC2");
-    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString(), allowPurge: true);
+    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, Initiator.FromUser(env.User.Id.ToString()), allowPurge: true);
     Check("BM166c purged 2, archived 0, kept 0", pu == 2 && a == 0 && al == 0 && fl.Count == 0 && sk.Count == 0,
         "pu=" + pu + " a=" + a + " al=" + al + " fl=" + string.Join("|", fl));
     Check("BM166c stub files gone", !File.Exists(e1.Path) && !File.Exists(e2.Path));
@@ -5965,7 +5993,7 @@ Test("SR169d tombstone Reacquire uses the agreed Seerr fallback (episode season 
             return null;
         });
     PutEntry(e2.Reg, mv.Id.ToString(), pth2, "stubbed", "opST2");
-    var (okP, mP) = e2.Svc.PurgeItemForUser(mv.Id.ToString(), e2.User.Id.ToString());
+    var (okP, mP) = e2.Svc.PurgeItemForUser(mv.Id.ToString(), Initiator.FromUser(e2.User.Id.ToString()));
     var ent2 = e2.Reg.FindByItem(mv.Id.ToString());
     Check("SR169d purge persists the identity before the tombstone", okP && ent2 != null && ent2.State == "deleted" && ent2.SeerrTmdbId == "8888", mP + " tmdb=" + ent2?.SeerrTmdbId);
     gone2 = true;
@@ -6029,7 +6057,7 @@ Test("SR169f a vouched stub the user cannot delete is never purged by a containe
     });
     PutEntry(env.Reg, e1.Id.ToString(), e1.Path, "stubbed", "opAF1");
     PutEntry(env.Reg, e2.Id.ToString(), e2.Path, "stubbed", "opAF2");
-    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString(), allowPurge: true);
+    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, Initiator.FromUser(env.User.Id.ToString()), allowPurge: true);
     Check("SR169f nothing purged: the undelete-able stub vetoes purge-only mode", pu == 0 && a == 0, "pu=" + pu + " a=" + a);
     Check("SR169f the undelete-able child skipped with the honest reason", sk.Any(s => s.Contains("E2") && s.Contains("cannot delete")), string.Join(" | ", sk));
     Check("SR169f the deletable sibling PRESERVED (mixed selection)", al == 1 && File.Exists(e1.Path) && StubFormat.Inspect(e1.Path).IsConfirmedStub && EntryState(env.Reg, e1.Path) == "stubbed", "al=" + al);
@@ -6046,15 +6074,15 @@ Test("SR169g PurgeItemForUser never relies solely on the caller - access + CanDe
     var envA = MakeEnv(item: mv, data: data);
     PutEntry(envA.Reg, id, pth, "stubbed", "opPG");
     mv.CanDeleteResult = false;
-    var (okA, mA) = envA.Svc.PurgeItemForUser(id, envA.User.Id.ToString());
+    var (okA, mA) = envA.Svc.PurgeItemForUser(id, Initiator.FromUser(envA.User.Id.ToString()));
     Check("SR169g CanDelete=false user refused, file + state intact", !okA && (mA ?? "").Contains("purge refused") && File.Exists(pth) && EntryState(envA.Reg, pth) == "stubbed", mA);
-    var (okB, mB) = envA.Svc.PurgeItemForUser(id, "no-such-user");
+    var (okB, mB) = envA.Svc.PurgeItemForUser(id, Initiator.FromUser("no-such-user"));
     Check("SR169g unresolvable identity refused (fail closed)", !okB && (mB ?? "").Contains("purge refused"), mB);
     var envC = MakeEnv(item: mv, data: envA.Data, sees: _ => false);
-    var (okC, mC) = envC.Svc.PurgeItemForUser(id, envC.User.Id.ToString());
+    var (okC, mC) = envC.Svc.PurgeItemForUser(id, Initiator.FromUser(envC.User.Id.ToString()));
     Check("SR169g user without scoped access refused", !okC && (mC ?? "").Contains("purge refused"), mC);
     mv.CanDeleteResult = true;
-    var (okD, mD) = envA.Svc.PurgeItemForUser(id, envA.User.Id.ToString());
+    var (okD, mD) = envA.Svc.PurgeItemForUser(id, Initiator.FromUser(envA.User.Id.ToString()));
     Check("SR169g the authorized user still purges (tombstoned)", okD && !File.Exists(pth) && EntryState(envA.Reg, pth) == "deleted", mD);
 });
 
@@ -6077,7 +6105,7 @@ Test("SR169h protected regular videos veto purge-only mode - container + bulk ke
         return null;
     });
     PutEntry(env.Reg, e1.Id.ToString(), e1.Path, "stubbed", "opMX1");
-    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString(), allowPurge: true);
+    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, Initiator.FromUser(env.User.Id.ToString()), allowPurge: true);
     Check("SR169h container: stub KEPT, protected regular skipped, nothing purged", pu == 0 && al == 1 && a == 0 && sk.Any(s => s.Contains("E2") && s.Contains("not watched")), "pu=" + pu + " al=" + al + " a=" + a + " sk=" + string.Join("|", sk));
     Check("SR169h container: stub file + state intact", File.Exists(e1.Path) && StubFormat.Inspect(e1.Path).IsConfirmedStub && EntryState(env.Reg, e1.Path) == "stubbed");
     // bulk: [stub, unwatched regular] -> Refused vetoes purge-only -> KEPT line
@@ -6122,7 +6150,7 @@ Test("SR169i same-file dedupe inside an all-archived container is NOT a mixed se
     });
     PutEntry(env.Reg, e1.Id.ToString(), pth, "stubbed", "opDP");
     PutEntry(env.Reg, e2.Id.ToString(), shortPth, "stubbed", "opDP");
-    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString(), allowPurge: true);
+    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, Initiator.FromUser(env.User.Id.ToString()), allowPurge: true);
     Check("SR169i purged exactly once, dedupe reported, never two actions on one file", pu == 1 && a == 0 && sk.Any(s => s.Contains("already handled")), "pu=" + pu + " sk=" + string.Join("|", sk));
     Check("SR169i file gone + purged entry tombstoned (dedupe-skipped entry untouched)",
         !File.Exists(pth) && env.Reg.FindByItem(e1.Id.ToString())?.State == "deleted"
@@ -6344,6 +6372,43 @@ Test("CP1b legacy migration (registry + journal + artwork) is atomic and restart
     try { Directory.Delete(tmp, true); } catch { }
     try { Directory.Delete(tmp2, true); } catch { }
     try { Directory.Delete(legacy, true); } catch { }
+});
+
+Test("Migration merges BOTH legacy folders; a pre-populated target records the completed pass", () =>
+{
+    var tmp = Path.Combine(Path.GetTempPath(), "aod-cp1c-" + Guid.NewGuid().ToString("N"));
+    var paths = (MediaBrowser.Common.Configuration.IApplicationPaths)MakeProxy(typeof(MediaBrowser.Common.Configuration.IApplicationPaths), (m, a) => m.Name == "get_PluginsPath" ? tmp : null);
+    var legacy1 = Path.Combine(AppContext.BaseDirectory, "stubber-data");
+    var legacy2 = Path.Combine(AppContext.BaseDirectory, "archive-on-delete-data");
+    Directory.CreateDirectory(legacy1); Directory.CreateDirectory(legacy2);
+    File.WriteAllText(Path.Combine(legacy1, "registry.json"), "[{\"ItemId\":\"L1\"}]");
+    File.WriteAllText(Path.Combine(legacy2, "journal.json"), "[{\"OpId\":\"L2\"}]");
+    Directory.CreateDirectory(Path.Combine(legacy2, "images"));
+    File.WriteAllText(Path.Combine(legacy2, "images", "art.orig"), "bytes2");
+    var target = Path.Combine(tmp, "Jellyfin.Plugin.ArchiveOnDelete");
+    var f = PluginServiceRegistrator.ResolveDataFolder(paths);
+    Check("both legacy folders merge into the target (registry + journal + artwork)", f == target
+        && File.ReadAllText(Path.Combine(target, "registry.json")).Contains("L1")
+        && File.ReadAllText(Path.Combine(target, "journal.json")).Contains("L2")
+        && File.ReadAllText(Path.Combine(target, "images", "art.orig")) == "bytes2"
+        && File.Exists(Path.Combine(target, PluginServiceRegistrator.MigrationMarker)));
+    // pre-populated target (real data, no marker): the pass is recorded, legacy folders stay stale/untouched
+    var tmp2 = Path.Combine(Path.GetTempPath(), "aod-cp1c2-" + Guid.NewGuid().ToString("N"));
+    var paths2 = (MediaBrowser.Common.Configuration.IApplicationPaths)MakeProxy(typeof(MediaBrowser.Common.Configuration.IApplicationPaths), (m, a) => m.Name == "get_PluginsPath" ? tmp2 : null);
+    var target2 = Path.Combine(tmp2, "Jellyfin.Plugin.ArchiveOnDelete");
+    Directory.CreateDirectory(target2);
+    File.WriteAllText(Path.Combine(target2, "registry.json"), "[{\"ItemId\":\"REAL\"}]");
+    File.WriteAllText(Path.Combine(legacy1, "registry.json"), "[{\"ItemId\":\"STALE-L1\"}]");
+    File.WriteAllText(Path.Combine(legacy2, "stale.txt"), "stale");
+    var f2 = PluginServiceRegistrator.ResolveDataFolder(paths2);
+    Check("pre-populated target wins AND the completed pass is recorded", f2 == target2
+        && File.ReadAllText(Path.Combine(target2, "registry.json")).Contains("REAL")
+        && !File.Exists(Path.Combine(target2, "stale.txt"))
+        && File.Exists(Path.Combine(target2, PluginServiceRegistrator.MigrationMarker)));
+    try { Directory.Delete(tmp, true); } catch { }
+    try { Directory.Delete(tmp2, true); } catch { }
+    try { Directory.Delete(legacy1, true); } catch { }
+    try { Directory.Delete(legacy2, true); } catch { }
 });
 
 Test("CP2 path comparisons follow the operating system", () =>
@@ -6785,7 +6850,7 @@ Test("AC8 batch provider caches: one listing scan per batch, not per child", () 
         if (m == "PUT") return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.NoContent);
         return ArrOk("[]");
     };
-    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString());
+    var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, Initiator.FromUser(env.User.Id.ToString()));
     Check("AC8a all three episodes archived", a == 3 && fl.Count == 0, "a=" + a + " fl=" + string.Join("|", fl));
     Check("AC8a series listing scanned exactly once for the batch", seriesGets == 1, "seriesGets=" + seriesGets);
     Check("AC8a episode listing scanned exactly once per series", epGets == 1, "epGets=" + epGets);
@@ -8476,7 +8541,7 @@ Test("TAG1 failed tag persist + restore before retry leaves no archived tag on r
     Directory.CreateDirectory(data);
     var item = MovieFile(BigFile(Path.Combine(data, "M.mkv"), 400000));
     var env = MakeEnv(item: item, data: data, persistResult: false); // every metadata persist fails
-    env.Svc.StubItemCoreForUser(item, env.User.Id.ToString());
+    env.Svc.StubItemCoreForUser(item, Initiator.FromUser(env.User.Id.ToString()));
     Check("TAG1 tag present in memory after failed apply", item.Tags != null && item.Tags.Any(t => string.Equals(t, StubService.ArchiveTag, StringComparison.Ordinal)), string.Join(",", item.Tags ?? Array.Empty<string>()));
     // restoration lands BEFORE any retry could record ownership
     env.Reg.Mutate(item.Id.ToString(), e => e.State = "restored");
@@ -8490,7 +8555,7 @@ Test("TAG2 user replaces tags after failed apply: repair never claims them, rest
     Directory.CreateDirectory(data);
     var item = MovieFile(BigFile(Path.Combine(data, "M.mkv"), 400000));
     var env = MakeEnv(item: item, data: data, persistResult: true);
-    env.Svc.StubItemCoreForUser(item, env.User.Id.ToString());
+    env.Svc.StubItemCoreForUser(item, Initiator.FromUser(env.User.Id.ToString()));
     // force the failed-apply precondition: tag missing in metadata, ownership not recorded
     item.Tags = Array.Empty<string>();
     env.Reg.Mutate(item.Id.ToString(), e => { e.TagAdded = false; e.ApplyPending = false; e.MarkersPending = false; });
@@ -8544,7 +8609,7 @@ Test("JRNL1 conclusive absence resolves the journal record; stubbing entry never
     var item = MovieFile(BigFile(pth, 400000), "M");
     var reg = new FailAfterSave(data) { FailFrom = 2 }; // pre-swap intent save OK, COMMIT save fails
     var env = MakeEnv(item: item, data: data, reg: reg);
-    var (ok, msg) = env.Svc.StubItemCoreForUser(item, "api-key");
+    var (ok, msg) = env.Svc.StubItemCoreForUser(item, Initiator.ApiKey);
     Check("JRNL1 archive reported persist-pending", ok && StubService.IsPersistPending(msg), msg ?? "null");
     File.Delete(pth); // stub vanishes (OS delete / storage loss) before any restart
     var reg2 = new StubRegistry(data); // disk still says "stubbing"
@@ -8559,7 +8624,7 @@ Test("JRNL1 conclusive absence resolves the journal record; stubbing entry never
     var itemB = MovieFile(BigFile(pthB, 400000), "M");
     var regB = new FailAfterSave(dataB) { FailFrom = 2 };
     var envB = MakeEnv(item: itemB, data: dataB, reg: regB);
-    var (okB, msgB) = envB.Svc.StubItemCoreForUser(itemB, "api-key");
+    var (okB, msgB) = envB.Svc.StubItemCoreForUser(itemB, Initiator.ApiKey);
     Check("JRNL1B archive reported persist-pending", okB && StubService.IsPersistPending(msgB), msgB ?? "null");
     regB.FailFrom = int.MaxValue;
     var (pok, pmsg) = envB.Svc.PurgeItem(itemB.Id.ToString());
@@ -8609,7 +8674,7 @@ Test("ROLL1 stub-failure paths keep displaced records (tombstone + prior)", () =
     {
         using (var blocker = new FileStream(pth, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Write))
         {
-            var (ok, msg) = env.Svc.StubItemCoreForUser(item, env.User.Id.ToString());
+            var (ok, msg) = env.Svc.StubItemCoreForUser(item, Initiator.FromUser(env.User.Id.ToString()));
             Check("ROLL1 swap failed honestly", !ok && msg.Contains("swap failed"), msg ?? "null");
         }
     }
@@ -8618,7 +8683,7 @@ Test("ROLL1 stub-failure paths keep displaced records (tombstone + prior)", () =
         File.SetUnixFileMode(mediaDir, UnixFileMode.UserRead | UnixFileMode.UserExecute);
         try
         {
-            var (ok, msg) = env.Svc.StubItemCoreForUser(item, env.User.Id.ToString());
+            var (ok, msg) = env.Svc.StubItemCoreForUser(item, Initiator.FromUser(env.User.Id.ToString()));
             Check("ROLL1 staging failed honestly", !ok && msg.Contains("prepare stub"), msg ?? "null");
         }
         finally { File.SetUnixFileMode(mediaDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
@@ -8707,9 +8772,9 @@ Test("A2-1 container cascade: media reappearing before the action keeps the entr
     });
     // Archive + purge the ONLY child: the container batch is fully clean and every
     // descendant is CONFIRMED absent - the exact state the clean branch acts on.
-    var (aok, amsg) = env.Svc.StubItemCoreForUser(e1, env.User.Id.ToString());
+    var (aok, amsg) = env.Svc.StubItemCoreForUser(e1, Initiator.FromUser(env.User.Id.ToString()));
     Check("A2-1 precondition: child archived", aok, amsg ?? "null");
-    var (pok, pmsg) = env.Svc.PurgeItemForUser(e1.Id.ToString(), env.User.Id.ToString());
+    var (pok, pmsg) = env.Svc.PurgeItemForUser(e1.Id.ToString(), Initiator.FromUser(env.User.Id.ToString()));
     Check("A2-1 precondition: child purged (tombstoned, file gone)", pok && !File.Exists(e1.Path), pmsg ?? "null");
     Check("A2-1 precondition: descendant guard passes (all confirmed absent)", !env.Svc.HasRestoredDescendant(season), "guard");
     // RACE: a provider import / manual drop lands AFTER the guard - the action-time
@@ -8738,7 +8803,7 @@ Test("A2-1b container cascade: uncertain descendant storage fails closed at acti
         if (m.Name == "GetVirtualFolders") return VFs(data);
         return null;
     });
-    var (aok, amsg) = env.Svc.StubItemCoreForUser(e1, env.User.Id.ToString());
+    var (aok, amsg) = env.Svc.StubItemCoreForUser(e1, Initiator.FromUser(env.User.Id.ToString()));
     Check("A2-1b precondition: child archived", aok, amsg ?? "null");
     File.Delete(e1.Path); // stub removed since: child CONFIRMED absent on disk ...
     // ... but storage now answers UNCERTAIN (offline volume / access denied / IO blip):
@@ -10135,6 +10200,66 @@ Test("A3 sanitize: null elements are corruption; duplicate claims collapse last-
     Check("A3 journal duplicate OpId last-wins", !c2 && l2.Count == 1 && l2[0].Path == "new", "count=" + l2.Count);
 });
 
+Test("Top-level null registry/journal documents are corruption, never an invented empty record", () =>
+{
+    var data = Path.Combine(tmpRoot, "nulldoc-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    File.WriteAllText(Path.Combine(data, "registry.json"), "null");
+    var reg = new StubRegistry(data);
+    Check("registry top-level null quarantined + locked out", reg.CorruptionDetected && reg.Count == 0
+        && Directory.GetFiles(data, "registry.json.corrupt-*").Length == 1
+        && File.Exists(Path.Combine(data, "registry.corruption.lock")));
+    var jdir = Path.Combine(tmpRoot, "nulldocj-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(jdir);
+    File.WriteAllText(Path.Combine(jdir, "journal.json"), "null");
+    var l = StubJournal.Load(jdir, out var corrupted);
+    Check("journal top-level null quarantined + lockout", corrupted && l.Count == 0 && StubJournal.IsLockedOut(jdir)
+        && Directory.GetFiles(jdir, "journal.json.corrupt-*").Length == 1);
+    // Write over a null document must REFUSE and quarantine - never overwrite with a fresh journal
+    var jdir2 = Path.Combine(tmpRoot, "nulldocw-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(jdir2);
+    File.WriteAllText(Path.Combine(jdir2, "journal.json"), "null");
+    Check("journal Write refuses over a null document", !StubJournal.Write(jdir2, new List<JournalEntry> { new JournalEntry { OpId = "opX" } }));
+    Check("journal Write quarantined the null document (nothing overwritten)", !File.Exists(Path.Combine(jdir2, "journal.json"))
+        && Directory.GetFiles(jdir2, "journal.json.corrupt-*").Length == 1 && StubJournal.IsLockedOut(jdir2));
+    // Resolve follows the same rule: a null document is not restorable
+    var jdir3 = Path.Combine(tmpRoot, "nulldocr-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(jdir3);
+    File.WriteAllText(Path.Combine(jdir3, "journal.json"), "null");
+    File.WriteAllText(Path.Combine(jdir3, "journal.corruption.lock"), "x");
+    Check("journal Resolve refuses a null document (lockout stands)", !StubJournal.Resolve(jdir3) && StubJournal.IsLockedOut(jdir3));
+});
+
+Test("journal Resolve reports failure when the lockout marker cannot be removed (the lockout stands)", () =>
+{
+    var dir = Path.Combine(tmpRoot, "resolvere-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    File.WriteAllText(Path.Combine(dir, "journal.json"), "[]");
+    var marker = Path.Combine(dir, "journal.corruption.lock");
+    File.WriteAllText(marker, "x");
+    Check("control: resolve lifts a removable lockout", StubJournal.Resolve(dir) && !StubJournal.IsLockedOut(dir));
+    File.WriteAllText(marker, "x"); // re-lock for the failure branch
+    if (OperatingSystem.IsWindows())
+    {
+        using (new FileStream(marker, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Check("resolve FAILS while the marker cannot be deleted (Windows)", !StubJournal.Resolve(dir) && StubJournal.IsLockedOut(dir));
+        }
+    }
+    else
+    {
+        // POSIX: unlink needs write permission on the DIRECTORY - drop it, restore after
+        RunChmod(dir, "555");
+        try { Check("resolve FAILS while the marker cannot be deleted (POSIX)", !StubJournal.Resolve(dir) && StubJournal.IsLockedOut(dir)); }
+        finally { RunChmod(dir, "755"); }
+    }
+    void RunChmod(string path, string mode)
+    {
+        using var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("chmod", mode + " '" + path + "'") { RedirectStandardError = true });
+        p.WaitForExit();
+    }
+});
+
 Test("A4 transient IO failure refuses for the run without quarantining (registry + journal)", () =>
 {
     var data = Path.Combine(tmpRoot, "a4-" + Guid.NewGuid().ToString("N"));
@@ -10215,14 +10340,14 @@ Test("A5 container: a delayed retry of a container delete never purges the fresh
         PutEntry(env.Reg, e2.Id.ToString(), e2.Path, "stubbed", "opC2");
         // second delete of the season while the first delete's stubs are still fresh:
         // purge mode is vetoed, the batch is held, every stub is preserved
-        var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, env.User.Id.ToString(), allowPurge: true);
+        var (a, al, pu, sk, fl, pp) = env.Svc.ArchiveContainer(season, Initiator.FromUser(env.User.Id.ToString()), allowPurge: true);
         Check("A5c fresh container retry HELD (purged 0, kept 2, one honest skip line)", pu == 0 && a == 0 && al == 2 && sk.Count == 1 && fl.Count == 0 && sk[0].Contains("purge-age gate"),
             "pu=" + pu + " a=" + a + " al=" + al + " sk=" + string.Join("|", sk) + " fl=" + string.Join("|", fl));
         Check("A5c fresh stubs untouched", StubFormat.Inspect(e1.Path).IsConfirmedStub && StubFormat.Inspect(e2.Path).IsConfirmedStub);
         // age past the gate -> the very same retry purges
         env.Reg.Mutate(e1.Id.ToString(), x => x.StubbedAt = DateTime.UtcNow.AddMinutes(-5).ToString("o"));
         env.Reg.Mutate(e2.Id.ToString(), x => x.StubbedAt = DateTime.UtcNow.AddMinutes(-5).ToString("o"));
-        var (a2, al2, pu2, sk2, fl2, pp2) = env.Svc.ArchiveContainer(season, env.User.Id.ToString(), allowPurge: true);
+        var (a2, al2, pu2, sk2, fl2, pp2) = env.Svc.ArchiveContainer(season, Initiator.FromUser(env.User.Id.ToString()), allowPurge: true);
         Check("A5c aged container retry purges (2)", pu2 == 2 && a2 == 0 && al2 == 0 && fl2.Count == 0 && sk2.Count == 0,
             "pu=" + pu2 + " al=" + al2 + " fl=" + string.Join("|", fl2) + " sk=" + string.Join("|", sk2));
         Check("A5c aged stubs gone", !File.Exists(e1.Path) && !File.Exists(e2.Path));
@@ -10245,11 +10370,11 @@ Test("A5 purge-layer backstop: every user-initiated purge inherits the age gate;
         var e2 = MakeEnv(item: item, data: data);
         Check("A5b first delete archives", e2.Svc.StubItemCore(item).ok);
         var id = item.Id.ToString();
-        var (ok1, m1) = e2.Svc.PurgeItemForUser(id, e2.User.Id.ToString());
+        var (ok1, m1) = e2.Svc.PurgeItemForUser(id, Initiator.FromUser(e2.User.Id.ToString()));
         Check("A5b fresh USER purge refused by the backstop", !ok1 && (m1 ?? "").Contains("younger"), m1);
         Check("A5b fresh stub untouched", StubFormat.Inspect(pth).IsConfirmedStub);
         e2.Reg.Mutate(id, x => x.StubbedAt = DateTime.UtcNow.AddMinutes(-5).ToString("o"));
-        var (ok2, _) = e2.Svc.PurgeItemForUser(id, e2.User.Id.ToString());
+        var (ok2, _) = e2.Svc.PurgeItemForUser(id, Initiator.FromUser(e2.User.Id.ToString()));
         Check("A5b aged user purge proceeds", ok2);
         // the admin path (dashboard "Purge (really delete)" / API) is an explicit,
         // confirmed operator action - documented, deliberate gate bypass

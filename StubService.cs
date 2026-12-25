@@ -4069,26 +4069,26 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
     /// fail closed). Then the exact purge logic - signature + op-id re-verified under the
     /// per-file lock, tombstone kept for re-acquisition. Restored real media can never
     /// reach it (not a confirmed stub).</summary>
-    public (bool ok, string message) PurgeItemForUser(string itemId, string initiatedBy)
+    public (bool ok, string message) PurgeItemForUser(string itemId, Initiator who)
     {
-        _log.LogInformation("Archive on Delete: purge of {ItemId} initiated by user {User}", itemId, initiatedBy ?? "unknown");
-        // A5 backstop at the purge layer: EVERY user-initiated purge (single/bulk filter
-        // verdicts, container children, any future caller) inherits the age gate here, so a
+        _log.LogInformation("Archive on Delete: purge of {ItemId} initiated by {Initiator}", itemId, who);
+        // Purge-layer age gate: EVERY user-initiated purge (single/bulk filter
+        // verdicts, container children, any future caller) inherits it here, so a
         // delayed delete-retry can never destroy a fresh placeholder. The admin API
         // (PurgeItem) deliberately bypasses the gate - an explicit, confirmed operator
         // action is not an ambiguous client retry.
         var freshEntry = _registry.FindByItem(itemId);
         if (freshEntry != null && StubOnDeleteFilter.IsTooYoung(freshEntry.StubbedAt))
             return (false, "this archive is younger than one minute - a placeholder this fresh is never purged (a delayed retry of the first delete must not destroy it). Wait a moment and delete again.");
-        if (!string.IsNullOrEmpty(initiatedBy) && initiatedBy != "api-key" && initiatedBy != "unknown")
+        if (who.IsUser)
         {
             User user = null;
-            try { user = Guid.TryParse(initiatedBy, out var ug) ? FindUser(ug) : FindUserByName(initiatedBy); }
+            try { user = Guid.TryParse(who.Value, out var ug) ? FindUser(ug) : FindUserByName(who.Value); }
             catch { user = null; }
             if (user == null)
             {
-                _log.LogWarning("Archive on Delete: purge of {ItemId} refused - initiating user '{InitiatedBy}' could not be resolved (fail closed)", itemId, initiatedBy);
-                return (false, "the initiating user could not be resolved (" + initiatedBy + ") - purge refused");
+                _log.LogWarning("Archive on Delete: purge of {ItemId} refused - initiating user '{InitiatedBy}' could not be resolved (fail closed)", itemId, who.Value);
+                return (false, "the initiating user could not be resolved (" + who.Value + ") - purge refused");
             }
             if (!Guid.TryParse(itemId, out var gid)) return (false, "bad item id - purge refused");
             BaseItem scoped;
@@ -4128,10 +4128,10 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
     }
 
     /// <summary>Delete-filter entry point: attributes the archive operation to the initiating user.</summary>
-    public (bool ok, string message) StubItemCoreForUser(BaseItem item, string initiatedBy)
+    public (bool ok, string message) StubItemCoreForUser(BaseItem item, Initiator who)
     {
         if (item == null) return (false, "Item not found");
-        _log.LogInformation("Archive on Delete: archive of '{Title}' initiated by user {User}", item.Name, initiatedBy ?? "unknown");
+        _log.LogInformation("Archive on Delete: archive of '{Title}' initiated by {Initiator}", item.Name, who);
         return StubItemCore(item);
     }
 
@@ -4159,7 +4159,7 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
 /// before this batch may purge them (PurgeItemForUser re-checks access + delete right -
 /// never caller-only authorization), and ANY protected/skipped/unverifiable child vetoes
 /// purge-only mode: the stubs are then preserved, exactly as in a mixed selection.</summary>
-    public (int Archived, int AlreadyArchived, int Purged, List<string> Skipped, List<string> Failed, List<string> PersistPending) ArchiveContainer(BaseItem container, string initiatedBy, bool allowPurge = false)
+    public (int Archived, int AlreadyArchived, int Purged, List<string> Skipped, List<string> Failed, List<string> PersistPending) ArchiveContainer(BaseItem container, Initiator who, bool allowPurge = false)
     {
         var archived = 0; var already = 0; var purged = 0;
         var skipped = new List<string>(); var failed = new List<string>(); var pending = new List<string>();
@@ -4168,17 +4168,17 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
         // child passes that user's CanDelete. A named identity that cannot be resolved FAILS
         // CLOSED (batch refused) - it must never degrade to unrestricted access.
         User user = null;
-        if (!string.IsNullOrEmpty(initiatedBy) && initiatedBy != "api-key" && initiatedBy != "unknown")
+        if (who.IsUser)
         {
             try
             {
-                user = Guid.TryParse(initiatedBy, out var ug) ? FindUser(ug) : FindUserByName(initiatedBy);
+                user = Guid.TryParse(who.Value, out var ug) ? FindUser(ug) : FindUserByName(who.Value);
             }
-            catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: user lookup threw for '{InitiatedBy}' - batch refused", initiatedBy); }
+            catch (Exception ex) { _log.LogWarning(ex, "Archive on Delete: user lookup threw for '{InitiatedBy}' - batch refused", who.Value); }
             if (user == null)
             {
-                _log.LogWarning("Archive on Delete: container '{Name}' batch refused - initiating user '{InitiatedBy}' could not be resolved (fail closed)", container.Name, initiatedBy);
-                failed.Add("the initiating user could not be resolved (" + initiatedBy + ") - batch refused; archiving without user-scoped access is not allowed");
+                _log.LogWarning("Archive on Delete: container '{Name}' batch refused - initiating user '{InitiatedBy}' could not be resolved (fail closed)", container.Name, who.Value);
+                failed.Add("the initiating user could not be resolved (" + who.Value + ") - batch refused; archiving without user-scoped access is not allowed");
                 return (archived, already, purged, skipped, failed, pending);
             }
         }
@@ -4232,12 +4232,12 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
                 if (cls == ClsArchived)
                 {
                     if (!purgeMode) { already++; continue; } // mixed/regular mode: PRESERVE existing stubs
-                    var (pok, pmsg) = PurgeItemForUser(child.Id.ToString(), initiatedBy);
+                    var (pok, pmsg) = PurgeItemForUser(child.Id.ToString(), who);
                     if (pok) purged++;
                     else failed.Add(label + ": " + pmsg);
                     continue;
                 }
-                var (ok, msg) = StubItemCoreForUser(child, initiatedBy);
+                var (ok, msg) = StubItemCoreForUser(child, who);
                 if (ok)
                 {
                     archived++;
@@ -4463,13 +4463,13 @@ private string JournalPath() => Path.GetDirectoryName(_registry.RegistryPath);
     /// selection mixed and the stubs must be preserved. Never mutates anything - the bulk
     /// path decides the operation mode before touching a file. An identity that cannot be
     /// resolved refuses classification (fail closed -> false).</summary>
-    public bool ContainerAllArchived(BaseItem container, string initiatedBy)
+    public bool ContainerAllArchived(BaseItem container, Initiator who)
     {
         if (container == null) return false;
         User user = null;
-        if (!string.IsNullOrEmpty(initiatedBy) && initiatedBy != "api-key" && initiatedBy != "unknown")
+        if (who.IsUser)
         {
-            try { user = Guid.TryParse(initiatedBy, out var ug) ? FindUser(ug) : FindUserByName(initiatedBy); }
+            try { user = Guid.TryParse(who.Value, out var ug) ? FindUser(ug) : FindUserByName(who.Value); }
             catch { return false; }
             if (user == null) return false;
         }

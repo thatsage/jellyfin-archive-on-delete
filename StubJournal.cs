@@ -58,11 +58,13 @@ public static class StubJournal
             if (!File.Exists(f)) return new List<JournalEntry>();
             try
             {
-                var list = JsonConvert.DeserializeObject<List<JournalEntry>>(File.ReadAllText(f)) ?? new List<JournalEntry>();
-                // A3: a null element is corruption, not an empty record - quarantine, never
-                // hand nulls to callers that dereference OpId/Path on every record.
+                var list = JsonConvert.DeserializeObject<List<JournalEntry>>(File.ReadAllText(f));
+                // A top-level null is NOT an empty record - it is corruption: quarantine
+                // it, never hand callers an invented empty journal. Within the array, a
+                // null element is corruption too (callers dereference OpId/Path).
+                if (list == null) throw new JsonException("null journal document");
                 if (list.Any(e => e == null)) throw new JsonException("null journal entry");
-                return DedupeByOpId(list); // A3: duplicate OpIds - the LAST record wins
+                return DedupeByOpId(list); // duplicate OpIds: the LAST record wins
             }
             catch (JsonException)
             {
@@ -108,7 +110,9 @@ public static class StubJournal
                 if (list.Any(e => e == null)) return false; // A3: a null element is not a restorable journal
             }
             catch { return false; }
-            try { if (File.Exists(LockFileFor(dataFolder))) File.Delete(LockFileFor(dataFolder)); } catch { }
+            var lf = LockFileFor(dataFolder);
+            try { if (File.Exists(lf)) File.Delete(lf); }
+            catch { return false; } // the marker could not be removed: the lockout STANDS - report failure, never a lie
             return true;
         }
     }
@@ -132,7 +136,10 @@ public static class StubJournal
                     try
                     {
                         var existing = JsonConvert.DeserializeObject<List<JournalEntry>>(File.ReadAllText(f));
-                        if (existing != null && existing.Any(e => e == null)) throw new JsonException("null journal entry"); // A3
+                        // a top-level null is corrupt like any other unreadable document:
+                        // quarantine it - never overwrite it with a fresh empty journal
+                        if (existing == null) throw new JsonException("null journal document");
+                        if (existing.Any(e => e == null)) throw new JsonException("null journal entry");
                     }
                     catch (JsonException) { QuarantineCorrupt(dataFolder, f); return false; } // corrupt existing: quarantine + lock, refuse
                     catch { return false; } // A4: transient IO failure: refuse this write, quarantine NOTHING

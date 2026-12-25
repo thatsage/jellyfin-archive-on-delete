@@ -188,7 +188,7 @@ public class StubOnDeleteFilter : IAsyncActionFilter
                 // record. Native delete permissions were already checked (Authorize); no admin.
                 try
                 {
-                    var (ok, message) = svc.PurgeItemForUser(verdict.ItemId, CurrentUserId(http));
+                    var (ok, message) = svc.PurgeItemForUser(verdict.ItemId, CurrentInitiator(http));
                     if (ok)
                     {
                         // Purged: the stub file is gone and the registry entry is tombstoned
@@ -228,7 +228,7 @@ public class StubOnDeleteFilter : IAsyncActionFilter
             case VerdictKind.Stub:
                 try
                 {
-                    var (ok, message) = svc.StubItemCoreForUser(verdict.Item, CurrentUserId(http));
+                    var (ok, message) = svc.StubItemCoreForUser(verdict.Item, CurrentInitiator(http));
                     if (ok && StubService.IsPersistPending(message))
                     {
                         log.LogWarning("Archive on Delete: delete intercepted for '{Name}' - file replaced but {Message}", verdict.Name, message);
@@ -259,7 +259,7 @@ public class StubOnDeleteFilter : IAsyncActionFilter
                 {
                     // A single container delete is its own selection - allowPurge: the
                     // container purges only when ALL its eligible children are verified stubs
-                    var (a, al, pu, sk, fl, pp) = svc.ArchiveContainer(verdict.Item, CurrentUserId(http), allowPurge: true);
+                    var (a, al, pu, sk, fl, pp) = svc.ArchiveContainer(verdict.Item, CurrentInitiator(http), allowPurge: true);
                     var cname = verdict.Name ?? itemId;
                     var nothingManaged = a == 0 && al == 0 && pu == 0;
                     if (ContainerBatchClean(a, al, sk, fl, pp))
@@ -348,11 +348,17 @@ public class StubOnDeleteFilter : IAsyncActionFilter
         return null;
     }
 
-    private static string CurrentUserId(HttpContext http)
+    private static Initiator CurrentInitiator(HttpContext http)
     {
         var id = FirstClaimValue(http, UserIdClaims);
-        if (id != null && Guid.TryParse(id, out var g)) return g.ToString();
-        return id ?? (IsApiKey(http) ? "api-key" : "unknown");
+        if (id != null)
+        {
+            // A custom auth proxy may put a username (not a GUID) in an id claim -
+            // it stays a USER identity and is resolved (or refused) like any other.
+            if (Guid.TryParse(id, out var g)) return Initiator.FromUser(g.ToString());
+            return Initiator.FromUser(id);
+        }
+        return IsApiKey(http) ? Initiator.ApiKey : Initiator.Anonymous;
     }
 
     /// <summary>API-key caller detection: Jellyfin.Api.dll ships
@@ -466,7 +472,7 @@ public class StubOnDeleteFilter : IAsyncActionFilter
                 case VerdictKind.Refused:
                 case VerdictKind.Indeterminate: blocked++; break;
                 case VerdictKind.ArchiveContainer:
-                    if (svc.ContainerAllArchived(v.Item, CurrentUserId(http))) archivedSel++;
+                    if (svc.ContainerAllArchived(v.Item, CurrentInitiator(http))) archivedSel++;
                     else regular++; // regular/mixed container: its regulars archive, stubs are kept
                     break;
             }
@@ -489,7 +495,7 @@ public class StubOnDeleteFilter : IAsyncActionFilter
                     if (string.IsNullOrEmpty(v.Path) || !seenPaths.Add(StubService.NormalizePath(v.Path))) { report.Add(name + ": same file already handled in this selection"); break; }
                     try
                     {
-                        var (ok, msg) = svc.StubItemCoreForUser(v.Item, CurrentUserId(http));
+                        var (ok, msg) = svc.StubItemCoreForUser(v.Item, CurrentInitiator(http));
                         if (ok)
                         {
                             archived++;
@@ -510,7 +516,7 @@ public class StubOnDeleteFilter : IAsyncActionFilter
                     if (string.IsNullOrEmpty(v.Path) || !seenPaths.Add(StubService.NormalizePath(v.Path))) { report.Add(name + ": same file already handled in this selection"); break; }
                     try
                     {
-                        var (ok, msg) = svc.PurgeItemForUser(v.ItemId, CurrentUserId(http));
+                        var (ok, msg) = svc.PurgeItemForUser(v.ItemId, CurrentInitiator(http));
                         if (ok)
                         {
                             purged++;
@@ -524,7 +530,7 @@ public class StubOnDeleteFilter : IAsyncActionFilter
                     catch (Exception ex) { failed++; report.Add(name + ": " + ex.Message); }
                     break;
                 case VerdictKind.ArchiveContainer:
-                    var (a, al, pu, sk, fl, pp) = svc.ArchiveContainer(v.Item, CurrentUserId(http), allowPurge: purgeSelection);
+                    var (a, al, pu, sk, fl, pp) = svc.ArchiveContainer(v.Item, CurrentInitiator(http), allowPurge: purgeSelection);
                     archived += a; already += al; purged += pu; failed += fl.Count; pending += pp.Count;
                     foreach (var line in sk) report.Add(name + " > " + line);
                     foreach (var line in fl) report.Add(name + " > " + line);
