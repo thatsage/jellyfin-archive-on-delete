@@ -156,6 +156,10 @@ string EntryState(StubRegistry reg, string path)
 void CheckRepairMsg(string name, (int Checked, int Repaired, int Partial, int Unresolved, string Message) r)
     => Check(name + " summary message pinned", r.Message == $"Checked {r.Checked} item(s) - {r.Repaired} repaired, {r.Partial} partially archived, {r.Unresolved} unresolved", r.Message);
 
+// A5 purge-age gate: OFF for the suite - the immediate re-delete tests (R6, PD165a/f)
+// pin purge semantics, not the gate; the dedicated A5 pin test sets the real value.
+StubOnDeleteFilter.MinStubAge = TimeSpan.Zero;
+
 // ---- HTTP fakes ----
 HttpContext MakeHttpContext(StubService svc, string urlPath, string method, string queryIds = null, bool apiKey = false, bool authed = true, Guid? userId = null, string userName = "tester", bool nameIdOnly = false)
 {
@@ -4678,7 +4682,10 @@ Test("fs163 File.Exists==false never greenlights native deletion; uncertainty fa
     var pth = BigFile(Path.Combine(data, "real.mkv"), 400000);
     Check("fs163 real probe: file -> Exists", ArchiveFileProbe.ProbeReal(pth) == ArchiveFileState.Exists);
     Check("fs163 real probe: absent file -> VerifiedMissing", ArchiveFileProbe.ProbeReal(Path.Combine(data, "nope.mkv")) == ArchiveFileState.VerifiedMissing);
-    Check("fs163 real probe: directory -> VerifiedMissing", ArchiveFileProbe.ProbeReal(data) == ArchiveFileState.VerifiedMissing);
+    // A7: a DIRECTORY at a media path is Uncertain, never VerifiedMissing - the native
+    // delete resolves delete paths that can include containing directories, so "the path
+    // is a folder" must never green-light the native fall-through.
+    Check("fs163 real probe: directory -> Uncertain (never a green light)", ArchiveFileProbe.ProbeReal(data) == ArchiveFileState.Uncertain);
     var unc = Path.Combine(data, "unc.mkv");
     var mv = MovieFile(BigFile(unc, 400000), "Unc");
     var env = MakeEnv(item: mv, data: data);
@@ -10035,6 +10042,240 @@ Test("DL3 a gate-busy event-driven strip (restore detection under a command appl
     captured?.Invoke(null, new ItemChangeEventArgs { Item = item });
     var ent2 = reg.FindByItem(item.Id.ToString());
     Check("DL3 deferred strip converged (MarkersPending cleared)", ent2 != null && !ent2.MarkersPending);
+});
+
+// ================= bug-fix pins (final bug-review handoff: Section A + verified B items) =================
+
+Test("A2 registry entries never alias across the boundary (Put/reads deep-copy) + evidence counter exact", () =>
+{
+    var data = Path.Combine(tmpRoot, "a2-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var reg = new StubRegistry(data);
+    var id1 = Guid.NewGuid();
+    var e1 = new StubEntry { ItemId = id1.ToString(), Title = "T1", Path = Path.Combine(data, "a.mkv"), State = "stubbed", IdentityLibraryRoot = "r1", IdentityProviderIds = new Dictionary<string, string> { ["Tmdb"] = "1" } };
+    reg.Put(e1);
+    var id2 = Guid.NewGuid();
+    reg.Put(new StubEntry { ItemId = id2.ToString(), Title = "T2", Path = Path.Combine(data, "b.mkv"), State = "stubbed" }); // no evidence
+    Check("A2 counter: one evidence record counted", reg.AnyIdentityEvidence);
+    // mutate the ORIGINAL after Put: the live entry must not change (f0408e4 counter machinery intact)
+    e1.Title = "mutated";
+    e1.IdentityProviderIds["Tmdb"] = "999";
+    e1.IdentityLibraryRoot = null;
+    var snap = reg.Snapshot();
+    var s1 = snap.First(x => x.ItemId == id1.ToString());
+    Check("A2 Put deep-copies (original mutations stay out)", s1.Title == "T1" && s1.IdentityProviderIds["Tmdb"] == "1" && s1.IdentityLibraryRoot == "r1", s1.Title + "|" + s1.IdentityLibraryRoot);
+    // mutate a RETURNED copy: the live entry must not change either
+    s1.IdentityProviderIds["Tmdb"] = "777";
+    var live = reg.FindByItem(id1.ToString());
+    Check("A2 reads deep-copy (copy mutations stay out)", live.IdentityProviderIds["Tmdb"] == "1", live.IdentityProviderIds["Tmdb"]);
+    // counter equivalence: retiring the evidence record drops the fast-path gate
+    reg.Remove(id1.ToString());
+    Check("A2 counter equivalence after remove", !reg.AnyIdentityEvidence);
+});
+
+Test("A3 sanitize: null elements are corruption; duplicate claims collapse last-wins (registry + journal)", () =>
+{
+    var data = Path.Combine(tmpRoot, "a3-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    // registry: a null element quarantines exactly like malformed JSON
+    File.WriteAllText(Path.Combine(data, "registry.json"), "[{\"ItemId\":\"a\"},null,{\"ItemId\":\"b\"}]");
+    var reg = new StubRegistry(data);
+    Check("A3 registry null element quarantined", reg.CorruptionDetected && Directory.GetFiles(data, "registry.json.corrupt-*").Length == 1 && File.Exists(Path.Combine(data, "registry.corruption.lock")));
+    // registry: duplicate item ids collapse to the LAST record
+    var data2 = Path.Combine(tmpRoot, "a3b-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data2);
+    var gid = Guid.NewGuid();
+    var p1 = data2.Replace("\\", "/") + "/x.mkv";
+    var p2 = data2.Replace("\\", "/") + "/y.mkv";
+    File.WriteAllText(Path.Combine(data2, "registry.json"),
+        "[{\"ItemId\":\"" + gid + "\",\"Title\":\"first\",\"Path\":\"" + p1 + "\",\"State\":\"stubbed\"}," +
+        "{\"ItemId\":\"" + gid + "\",\"Title\":\"last\",\"Path\":\"" + p2 + "\",\"State\":\"stubbed\"}]");
+    var reg2 = new StubRegistry(data2);
+    var kept = reg2.FindByItem(gid.ToString());
+    Check("A3 duplicate item id collapses last-wins", !reg2.CorruptionDetected && kept != null && kept.Title == "last" && reg2.Count == 1, "count=" + reg2.Count + " title=" + kept?.Title);
+    // journal: null element quarantines; duplicate OpIds collapse last-wins
+    var jdir = Path.Combine(tmpRoot, "a3j-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(jdir);
+    File.WriteAllText(Path.Combine(jdir, "journal.json"), "[{\"OpId\":\"op1\",\"Path\":\"p\"},null]");
+    var l1 = StubJournal.Load(jdir, out var c1);
+    Check("A3 journal null element quarantined", c1 && l1.Count == 0 && StubJournal.IsLockedOut(jdir));
+    var jdir2 = Path.Combine(tmpRoot, "a3j2-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(jdir2);
+    File.WriteAllText(Path.Combine(jdir2, "journal.json"), "[{\"OpId\":\"op1\",\"Path\":\"old\"},{\"OpId\":\"op1\",\"Path\":\"new\"}]");
+    var l2 = StubJournal.Load(jdir2, out var c2);
+    Check("A3 journal duplicate OpId last-wins", !c2 && l2.Count == 1 && l2[0].Path == "new", "count=" + l2.Count);
+});
+
+Test("A4 transient IO failure refuses for the run without quarantining (registry + journal)", () =>
+{
+    var data = Path.Combine(tmpRoot, "a4-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var rp = Path.Combine(data, "registry.json");
+    File.WriteAllText(rp, "[]");
+    // lock the file exclusively: the ctor's read fails with IOException (NOT JsonException)
+    using (new FileStream(rp, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+    {
+        var reg = new StubRegistry(data);
+        Check("A4 LoadFailed set, not corruption", reg.LoadFailed && !reg.CorruptionDetected && reg.DestructiveOpsBlocked);
+        Check("A4 nothing quarantined, no marker", Directory.GetFiles(data, "*.corrupt-*").Length == 0 && !File.Exists(Path.Combine(data, "registry.corruption.lock")));
+        Check("A4 Save refused while entries unknown", !reg.Save());
+    }
+    Check("A4 file untouched", File.ReadAllText(rp) == "[]");
+    // restart: the read succeeds again - no persistent damage
+    var reg2 = new StubRegistry(data);
+    Check("A4 restart reads clean", !reg2.LoadFailed && !reg2.CorruptionDetected && !reg2.DestructiveOpsBlocked);
+    // journal: locked file -> refuse this run, quarantine nothing
+    var jdir = Path.Combine(tmpRoot, "a4j-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(jdir);
+    var jf = Path.Combine(jdir, "journal.json");
+    File.WriteAllText(jf, "[]");
+    using (new FileStream(jf, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+    {
+        var l = StubJournal.Load(jdir, out var corrupted);
+        Check("A4 journal IO failure refuses without quarantine", corrupted && l.Count == 0 && !StubJournal.IsLockedOut(jdir) && Directory.GetFiles(jdir, "*.corrupt-*").Length == 0);
+    }
+});
+
+Test("A5 purge-age gate: a fresh stub is never purged; an aged (or unparseable) one is", () =>
+{
+    StubOnDeleteFilter.MinStubAge = TimeSpan.FromSeconds(60);
+    try
+    {
+        var data = Path.Combine(tmpRoot, "a5-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(data);
+        var pth = BigFile(Path.Combine(data, "a5.mkv"), 400000);
+        var item = MovieFile(pth);
+        var e2 = MakeEnv(item: item, data: data);
+        var id = item.Id.ToString();
+        Check("A5 first delete archives", e2.Svc.StubItemCore(item).ok);
+        var http = MakeHttpContext(e2.Svc, "/Items/" + item.Id, "DELETE", userId: e2.User.Id);
+        var v1 = Evaluate(e2.Svc, http, id);
+        Check("A5 second delete of the FRESH stub is refused, file kept", v1.Kind == "Refused" && (v1.Message ?? "").Contains("younger"), v1.Kind + " " + v1.Message);
+        Check("A5 fresh stub untouched", StubFormat.Inspect(pth).IsConfirmedStub);
+        // age the record past the gate -> purge verdict
+        e2.Reg.Mutate(id, x => x.StubbedAt = DateTime.UtcNow.AddMinutes(-5).ToString("o"));
+        Check("A5 aged stub -> Purge verdict", Evaluate(e2.Svc, http, id).Kind == "Purge");
+        // unparseable stamp: no evidence of youth -> allow
+        e2.Reg.Mutate(id, x => x.StubbedAt = "not-a-date");
+        Check("A5 unparseable stamp is not youth evidence -> Purge", Evaluate(e2.Svc, http, id).Kind == "Purge");
+    }
+    finally { StubOnDeleteFilter.MinStubAge = TimeSpan.Zero; }
+});
+
+Test("A6 Seerr URL validation + the key never leaves the admin-typed URL", () =>
+{
+    Check("A6 http/https usable", SeerrClient.IsUsableSeerrUrl("http://seerr.test:5055") && SeerrClient.IsUsableSeerrUrl("https://Seerr.Example/"));
+    Check("A6 other schemes / relative rejected", !SeerrClient.IsUsableSeerrUrl("ftp://seerr.test") && !SeerrClient.IsUsableSeerrUrl("file:///x") && !SeerrClient.IsUsableSeerrUrl("seerr.test"));
+    Check("A6 userinfo rejected", !SeerrClient.IsUsableSeerrUrl("http://user:pass@seerr.test") && !SeerrClient.IsUsableSeerrUrl("https://u@seerr.test"));
+    Check("A6 null/blank rejected", !SeerrClient.IsUsableSeerrUrl(null) && !SeerrClient.IsUsableSeerrUrl("   "));
+    Check("A6 resolver treats unusable config as unset", SeerrClient.ResolveSeerrUrl("ftp://x", "http://hint:2", true) == "http://hint:2" && SeerrClient.ResolveSeerrUrl("http://u:p@h", null, true) == null);
+
+    var data = Path.Combine(tmpRoot, "a6-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var mv = MovieFile(BigFile(Path.Combine(data, "a6.mkv"), 100000));
+    var mi = typeof(StubService).GetMethod("SeerrClientForOps", BindingFlags.NonPublic | BindingFlags.Instance);
+    // auto-discovered endpoint (Moonfin hint): the client must NOT be created with the key
+    var hintDir = Path.Combine(AppContext.BaseDirectory, "configurations");
+    var hintFile = Path.Combine(hintDir, "Moonfin.Server.xml");
+    Directory.CreateDirectory(hintDir);
+    File.WriteAllText(hintFile, "<PluginConfiguration><SeerrUrl>http://127.0.0.1:59999</SeerrUrl><SeerrEnabled>true</SeerrEnabled></PluginConfiguration>");
+    try
+    {
+        var envH = MakeEnv(item: mv, data: data, cfg: c => { c.SeerrEnabled = true; c.SeerrUrl = ""; c.SeerrApiKey = "sk"; });
+        Check("A6 auto-discovered (moonfin) endpoint never receives the key", mi.Invoke(envH.Svc, null) == null);
+    }
+    finally { try { File.Delete(hintFile); } catch { } }
+    // typed config URL: the key flows as before
+    var envC = MakeEnv(item: mv, data: data, cfg: c => { c.SeerrEnabled = true; c.SeerrUrl = "http://seerr.test"; c.SeerrApiKey = "sk"; });
+    var client = (SeerrClient)mi.Invoke(envC.Svc, null);
+    Check("A6 typed config URL keeps the key", client != null && client.BaseUrl == "http://seerr.test" && client.ApiKey == "sk");
+});
+
+Test("A9 excluded library without locations resolves via the folder fallback; unresolvable fails closed", () =>
+{
+    var data = Path.Combine(tmpRoot, "a9-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var libDir = Path.Combine(data, "Lib");
+    var exclDir = Path.Combine(libDir, "Excluded"); // nested INSIDE the covered root: the classic exclusion-wins case
+    Directory.CreateDirectory(exclDir);
+    var mv = MovieFile(BigFile(Path.Combine(exclDir, "x.mkv"), 100000));
+    var exclId = Guid.NewGuid();
+    var coveredId = Guid.NewGuid();
+    var folder = new Folder(); folder.Id = exclId; folder.Path = exclDir;
+    List<MediaBrowser.Model.Entities.VirtualFolderInfo> VFs2() => new()
+    {
+        new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = coveredId.ToString(), Name = "Covered", Locations = new[] { libDir } },
+        new MediaBrowser.Model.Entities.VirtualFolderInfo { ItemId = exclId.ToString(), Name = "Excluded", Locations = Array.Empty<string>() },
+    };
+    var env = MakeEnv(item: mv, data: data, cfg: c => { c.UseLibrarySelection = true; c.ExcludedLibraryIds = exclId.ToString(); },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "GetVirtualFolders") return VFs2();
+            if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == exclId ? (object)folder : g == mv.Id ? mv : null) : null;
+            return null;
+        });
+    var http = MakeHttpContext(env.Svc, "/Items/" + mv.Id, "DELETE", userId: env.User.Id);
+    Check("A9 nested excluded library (folder fallback) wins -> OutOfScope", Evaluate(env.Svc, http, mv.Id.ToString()).Kind == "NotApplicable");
+    // control: without the exclusion the same nested path is in scope (explicit cfg:
+    // Plugin.Config is global - the env above leaked its exclusion in)
+    var env0 = MakeEnv(item: mv, data: data, cfg: c => { c.UseLibrarySelection = true; c.ExcludedLibraryIds = ""; },
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "GetVirtualFolders") return VFs2();
+            if (m.Name == "GetItemById") return a.Length > 0 && a[0] is Guid g ? (g == exclId ? (object)folder : g == mv.Id ? mv : null) : null;
+            return null;
+        });
+    var http0 = MakeHttpContext(env0.Svc, "/Items/" + mv.Id, "DELETE", userId: env0.User.Id);
+    Check("A9 control: nested path without exclusion is in scope", Evaluate(env0.Svc, http0, mv.Id.ToString()).Kind == "Stub");
+    // unresolvable exclusion (no locations, no folder) -> fail closed
+    var env2 = MakeEnv(item: mv, data: data, cfg: c => { c.UseLibrarySelection = true; c.ExcludedLibraryIds = exclId.ToString(); },
+        libOverride: (m, a) => m.Name == "GetVirtualFolders" ? VFs2()
+            : m.Name == "GetItemById" && a.Length > 0 && a[0] is Guid g && g == mv.Id ? mv : null);
+    var http2 = MakeHttpContext(env2.Svc, "/Items/" + mv.Id, "DELETE", userId: env2.User.Id);
+    Check("A9 unresolvable exclusion fails closed (Indeterminate)", Evaluate(env2.Svc, http2, mv.Id.ToString()).Kind == "Indeterminate");
+});
+
+Test("A11/A13/B3/B14 pins: config escaping, CI triggers+timeouts, POSIX paths, missing-file inspect", () =>
+{
+    string html = FindConfigPage();
+    Check("A11 aodEsc escapes single quotes", html != null && html.Contains(".replace(/'/g, '&#39;')"));
+    string repoFile(string rel)
+    {
+        var d = AppContext.BaseDirectory;
+        for (int i = 0; i < 8 && d != null; i++) { var c = Path.Combine(d, rel); if (File.Exists(c)) return File.ReadAllText(c); d = Path.GetDirectoryName(d); }
+        return null;
+    }
+    var ci = repoFile(".github/workflows/ci.yml");
+    Check("A13 ci.yml found", ci != null);
+    Check("A13 test branch triggers push+PR", ci != null && System.Text.RegularExpressions.Regex.Matches(ci, @"branches: \[main, test\]").Count == 2);
+    Check("A13 job timeouts set", ci != null && ci.Contains("timeout-minutes: 15") && ci.Contains("timeout-minutes: 30"));
+    Check("B3 ci.yml zip glob is POSIX-safe", ci != null && ci.Contains("dist/*.zip") && !ci.Contains("dist\\*.zip"));
+    var build = repoFile("build.ps1");
+    Check("B3 build.ps1 path literals are POSIX-safe", build != null && build.Contains("'bin/Release/net10.0/") && build.Contains("'licenses/GPL-3.0.txt'") && !build.Contains("'bin\\Release") && !build.Contains("'licenses\\"));
+    // A14: a missing file is Ambiguous - never "definitely real" (IsDefinitelyReal contract)
+    var data = Path.Combine(tmpRoot, "a14-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var missing = Path.Combine(data, "nope.mkv");
+    var insp = StubFormat.Inspect(missing);
+    Check("A14 missing file inspects Ambiguous", insp.Kind == StubFormat.Kind.Ambiguous && !insp.IsConfirmedStub);
+});
+
+Test("B1 the Series child query carries Recursive (consistency with the AncestorIds branch)", () =>
+{
+    var data = Path.Combine(tmpRoot, "b1-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(data);
+    var s = new FakeSeries(); s.Id = Guid.NewGuid(); s.Name = "Show"; s.Path = Path.Combine(data, "Show");
+    Directory.CreateDirectory(s.Path);
+    InternalItemsQuery captured = null;
+    var env = MakeEnv(item: s, data: data,
+        libOverride: (m, a) =>
+        {
+            if (m.Name == "GetItemList") { captured = a[0] as InternalItemsQuery; return new List<BaseItem>(); }
+            return null;
+        });
+    env.Svc.HasRestoredDescendant(s);
+    Check("B1 Series query uses AncestorIds + Recursive", captured != null && captured.Recursive && captured.AncestorIds != null && captured.AncestorIds.Length == 1 && captured.AncestorIds[0] == s.Id,
+        "recursive=" + captured?.Recursive + " anc=" + (captured?.AncestorIds == null ? "null" : captured.AncestorIds.Length.ToString()));
 });
 
 Console.WriteLine($"=== {pass} passed, {fail} failed ===");
