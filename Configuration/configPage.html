@@ -200,8 +200,10 @@
                 return h;
             }
             function aodEsc(s) {
-                // A11: single quotes escaped too - values flow into single-quoted JS
-                // string literals inside onclick attributes (dashboard row actions).
+                // A11: single quotes escaped too - values flow into double-quoted HTML
+                // attributes (data-item-id on dashboard row actions); the quote escaping
+                // is defense-in-depth for the attribute quoting. Row actions no longer
+                // interpolate values into inline JS at all (see the delegated listener).
                 return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
             }
             // This plugin's own fixed GUID (Plugin.Id - unchanged since before the rename).
@@ -389,17 +391,22 @@
                         var id = aodEsc(e.ItemId);
                         var btn = 'margin-top:8px;padding:6px 14px;border-radius:6px;border:1px solid rgba(128,128,128,.5);background:rgba(128,128,128,.15);cursor:pointer';
                         var hint = '';
+                        // A11: row actions carry the endpoint + item id as DATA ATTRIBUTES,
+                        // handled by one delegated listener (see aodAct wiring below) - never
+                        // inline JS. Entity escaping alone cannot protect an onclick string
+                        // literal: the HTML parser decodes &#39; back to a quote before the
+                        // handler is compiled, so a quote would still break out.
                         if (e.State === 'stubbed') {
-                            html += '<button type="button" style="' + btn + '" onclick="aodAct(\'ArchiveOnDelete/Unstub\',\'' + id + '\')">Unarchive</button> ';
-                            html += '<button type="button" style="' + btn + ';border:1px solid rgba(229,57,53,.5);background:rgba(229,57,53,.12)" onclick="aodAct(\'ArchiveOnDelete/Purge\',\'' + id + '\')">Purge (really delete)</button> ';
+                            html += '<button type="button" style="' + btn + '" data-aod-act="ArchiveOnDelete/Unstub" data-item-id="' + id + '">Unarchive</button> ';
+                            html += '<button type="button" style="' + btn + ';border:1px solid rgba(229,57,53,.5);background:rgba(229,57,53,.12)" data-aod-act="ArchiveOnDelete/Purge" data-item-id="' + id + '">Purge (really delete)</button> ';
                         } else if (e.State === 'awaiting-restoration') {
-                            html += '<button type="button" style="' + btn + '" onclick="aodAct(\'ArchiveOnDelete/Unstub\',\'' + id + '\')">Retry unarchive</button> ';
+                            html += '<button type="button" style="' + btn + '" data-aod-act="ArchiveOnDelete/Unstub" data-item-id="' + id + '">Retry unarchive</button> ';
                             hint = 'Waiting for the real file at the original path and filename shown above - drop it back by hand, or let the provider re-grab it.';
                         } else if (e.State === 'missing') {
-                            html += '<button type="button" style="' + btn + '" onclick="aodAct(\'ArchiveOnDelete/Reacquire\',\'' + id + '\')">Request again</button> ';
+                            html += '<button type="button" style="' + btn + '" data-aod-act="ArchiveOnDelete/Reacquire" data-item-id="' + id + '">Request again</button> ';
                             hint = 'The file is gone and no placeholder remains. Request it again, or drop the real file back at the original path and filename shown above.';
                         } else if (e.State === 'deleted') {
-                            html += '<button type="button" style="' + btn + '" onclick="aodAct(\'ArchiveOnDelete/Reacquire\',\'' + id + '\')">Request again</button>';
+                            html += '<button type="button" style="' + btn + '" data-aod-act="ArchiveOnDelete/Reacquire" data-item-id="' + id + '">Request again</button>';
                         } else if (e.State === 're-requested') {
                             hint = 'A re-request is already outstanding - the title restores by itself once the file arrives.';
                         }
@@ -409,6 +416,12 @@
                 });
                 return html + '</ul>';
             }
+            // A11: one delegated listener for all row actions - the value reaches the
+            // handler through the DOM (getAttribute), never through JS source parsing.
+            document.addEventListener('click', function (ev) {
+                var el = ev.target && ev.target.closest ? ev.target.closest('[data-aod-act]') : null;
+                if (el) aodAct(el.getAttribute('data-aod-act'), el.getAttribute('data-item-id') || '');
+            });
             function aodAct(endpoint, itemId) {
                 if (endpoint.indexOf('Purge') >= 0 && !confirm('Really delete this archive permanently? The placeholder goes for good. The Jellyfin item, its history and the archive markers stay - delete the item natively in Jellyfin to remove it too.')) return;
                 fetch(API + endpoint, { method: 'POST', headers: aodHdr(true), body: JSON.stringify({ ItemId: itemId }) })
