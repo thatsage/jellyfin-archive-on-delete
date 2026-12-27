@@ -1,7 +1,7 @@
 # Archive on Delete
 
 [![Release](https://img.shields.io/github/v/release/thatsage/jellyfin-archive-on-delete?label=release)](https://github.com/thatsage/jellyfin-archive-on-delete/releases/latest)
-[![CI](https://img.shields.io/github/actions/workflows/ci.yml/badge.svg)](https://github.com/thatsage/jellyfin-archive-on-delete/actions/workflows/ci.yml)
+[![CI](https://github.com/thatsage/jellyfin-archive-on-delete/actions/workflows/ci.yml/badge.svg)](https://github.com/thatsage/jellyfin-archive-on-delete/actions/workflows/ci.yml)
 [![License: MIT (source)](https://img.shields.io/badge/license-MIT-blue)](LICENSE) [![Binaries: GPL-3.0](https://img.shields.io/badge/binaries-GPL--3.0-blue)](licenses/GPL-3.0.txt)
 [![Jellyfin 12.4+ / 13](https://img.shields.io/badge/Jellyfin-12.4%2B%20%C2%B7%20tested%20on%2013-success)](#compatibility-and-limits)
 
